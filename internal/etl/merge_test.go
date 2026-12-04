@@ -362,11 +362,11 @@ func TestMergeAffected_FallbackKeyWhenRangeRawEmpty(t *testing.T) {
 		{Source: "osv", Vendor: "nodejs", Product: "node", VersionStart: "1.0.0", VersionEnd: "2.0.0", RangeKind: "semver"},
 	}
 	incoming := []domain.AffectedProduct{
-		{Source: "osv", Vendor: "nodejs", Product: "node", VersionStart: "1.0.0", VersionEnd: "2.0.0", Ecosystem: "npm"},
+		{Source: "osv", Vendor: "nodejs", Product: "node", VersionStart: "1.0.0", VersionEnd: "2.0.0", RangeKind: "semver", Ecosystem: "npm"},
 	}
 	got := etl.MergeAffected(existing, incoming)
 	if len(got) != 1 {
-		t.Fatalf("version_range_raw 为空时应按 start|end|exact 去重, 实际 %d 条", len(got))
+		t.Fatalf("version_range_raw 为空时应按 7 段兜底键去重, 实际 %d 条", len(got))
 	}
 	if got[0].Ecosystem != "npm" {
 		t.Fatalf("Ecosystem = %q, 期望从 incoming 补齐", got[0].Ecosystem)
@@ -374,7 +374,7 @@ func TestMergeAffected_FallbackKeyWhenRangeRawEmpty(t *testing.T) {
 
 	// 兜底键不同（版本区间不同）时不合并。
 	incoming = []domain.AffectedProduct{
-		{Source: "osv", Vendor: "nodejs", Product: "node", VersionStart: "2.0.0", VersionEnd: "3.0.0"},
+		{Source: "osv", Vendor: "nodejs", Product: "node", VersionStart: "2.0.0", VersionEnd: "3.0.0", RangeKind: "semver"},
 	}
 	got = etl.MergeAffected(existing, incoming)
 	if len(got) != 2 {
@@ -741,5 +741,139 @@ func TestMergeAffected_MergesLastAffected(t *testing.T) {
 	}
 	if out[0].LastAffected != "1.5.0" {
 		t.Errorf("LastAffected = %q，期望 %q", out[0].LastAffected, "1.5.0")
+	}
+}
+
+// TestMergeAffected_KeyFieldsAreDistinct 锁定 affectedKey 的字段构成：
+// 去重键由 source|vendor|product|version_range_raw 四段构成，
+// 只在某一维度不同的两条记录不得被合并成一条。
+//
+// 这条用例是"少拼一段字段"的回归防线：若 affectedKey 漏掉任一段，
+// 对应维度就会误判为重复，用例必然失败。
+func TestMergeAffected_KeyFieldsAreDistinct(t *testing.T) {
+	base := domain.AffectedProduct{
+		Source:          "osv",
+		Vendor:          "example",
+		Product:         "pkg",
+		VersionRangeRaw: ">=1.0.0",
+	}
+	withSource := base
+	withSource.Source = "nvd"
+	withVendor := base
+	withVendor.Vendor = "other-vendor"
+	withProduct := base
+	withProduct.Product = "other-pkg"
+	withRange := base
+	withRange.VersionRangeRaw = ">=2.0.0"
+
+	cases := []struct {
+		name   string
+		first  domain.AffectedProduct
+		second domain.AffectedProduct
+	}{
+		{"source 不同", base, withSource},
+		{"vendor 不同", base, withVendor},
+		{"product 不同", base, withProduct},
+		{"version_range_raw 不同", base, withRange},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := etl.MergeAffected(
+				[]domain.AffectedProduct{tc.first},
+				[]domain.AffectedProduct{tc.second},
+			)
+			if len(got) != 2 {
+				t.Fatalf("仅 %s 不同不应被合并，实际得到 %d 条: %+v", tc.name, len(got), got)
+			}
+		})
+	}
+}
+
+// TestMergeAffected_FallbackKeyDistinguishesLastAffected 断言：
+// version_start / version_end 相同但 last_affected 不同的两条记录不得合并，
+// 否则后者的上界标志会丢失（这是 7 段兜底键纳入 last_affected 的原因）。
+func TestMergeAffected_FallbackKeyDistinguishesLastAffected(t *testing.T) {
+	base := domain.AffectedProduct{
+		Source:       "osv",
+		Vendor:       "example",
+		Product:      "pkg",
+		RangeKind:    "semver",
+		VersionStart: "1.0.0",
+		VersionEnd:   "2.0.0",
+	}
+	withLast := base
+	withLast.LastAffected = "1.5.0"
+
+	got := etl.MergeAffected(
+		[]domain.AffectedProduct{base},
+		[]domain.AffectedProduct{withLast},
+	)
+	if len(got) != 2 {
+		t.Fatalf("last_affected 不同的两条记录不应被合并，实际得到 %d 条: %+v", len(got), got)
+	}
+	seen := map[string]bool{}
+	for _, p := range got {
+		seen[p.LastAffected] = true
+	}
+	if !seen[""] || !seen["1.5.0"] {
+		t.Fatalf("两条记录的 last_affected 应各自保留: %+v", got)
+	}
+}
+
+// TestMergeAffected_FallbackKeyDistinguishesEndInclusive 断言：
+// version_start / version_end 相同但 version_end_inclusive 不同的两条记录不得合并，
+// 否则后者的端点语义标志会丢失。
+func TestMergeAffected_FallbackKeyDistinguishesEndInclusive(t *testing.T) {
+	base := domain.AffectedProduct{
+		Source:       "osv",
+		Vendor:       "example",
+		Product:      "pkg",
+		RangeKind:    "semver",
+		VersionStart: "1.0.0",
+		VersionEnd:   "2.0.0",
+	}
+	withInclusive := base
+	withInclusive.VersionEndInclusive = true
+
+	got := etl.MergeAffected(
+		[]domain.AffectedProduct{base},
+		[]domain.AffectedProduct{withInclusive},
+	)
+	if len(got) != 2 {
+		t.Fatalf("version_end_inclusive 不同的两条记录不应被合并，实际得到 %d 条: %+v", len(got), got)
+	}
+
+	// 端点标志相同时仍应合并为一条（保证兜底键不过度区分）。
+	same := etl.MergeAffected(
+		[]domain.AffectedProduct{withInclusive},
+		[]domain.AffectedProduct{withInclusive},
+	)
+	if len(same) != 1 {
+		t.Fatalf("端点标志相同的两条记录应合并为 1 条，实际得到 %d 条: %+v", len(same), same)
+	}
+}
+
+// TestMergeAffected_CrossVulnerabilityMisMerge 固化"跨漏洞传入会误去重"这一调用契约事实：
+// 去重键不含 vulnerability_id（它是隐含的外层上下文），
+// 因此把漏洞 A 的 existing 与漏洞 B 的 incoming 一起传入时会被判为重复，
+// 后者的 CPE 等字段被前者覆盖而丢失。
+//
+// 调用方契约见 MergeAffected 的注释：Task 5 的入库层必须按漏洞逐个调用。
+// 本用例记录当前行为，防止实现漂移时无人察觉；若将来把 vulnerability_id
+// 纳入去重键，需要同步修改本用例与 MergeAffected 的注释。
+func TestMergeAffected_CrossVulnerabilityMisMerge(t *testing.T) {
+	existing := []domain.AffectedProduct{
+		{Source: "nvd", Vendor: "example", Product: "pkg", VersionRangeRaw: ">=1.0.0", CPE: "cpe:/a:example:pkg"},
+	}
+	incoming := []domain.AffectedProduct{
+		{Source: "nvd", Vendor: "example", Product: "pkg", VersionRangeRaw: ">=1.0.0", CPE: "cpe:/a:example:other"},
+	}
+
+	got := etl.MergeAffected(existing, incoming)
+	if len(got) != 1 {
+		t.Fatalf("跨漏洞传入当前会被误判为重复，期望合并为 1 条，实际 %d 条: %+v", len(got), got)
+	}
+	if got[0].CPE != "cpe:/a:example:pkg" {
+		t.Fatalf("现有记录的 CPE 应被保留（后者字段被覆盖），实际 %q", got[0].CPE)
 	}
 }

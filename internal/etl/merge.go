@@ -122,8 +122,15 @@ func MergeVulnerability(sources []domain.SourceRecord) domain.Vulnerability {
 // (source, vendor, product, version_range_raw) 去重，
 // 与数据库唯一键 UNIQUE (vulnerability_id, source, vendor, product, version_range_raw) 同口径。
 //
+// 调用契约：每次调用只处理同一漏洞的受影响产品记录。
+// 去重键不含 vulnerability_id（它是隐含的外层上下文），
+// 因此跨漏洞传入 existing 与 incoming 会把不同漏洞的记录误判为重复：
+// 后者的 CPE 等字段会被前者覆盖而丢失。
+// Task 5 的入库层必须按漏洞逐个调用本函数。
+//
 // version_range_raw 为空时由 domain.EnsureVersionRangeRaw 回填稳定兜底键
-// （version_start|version_end|version_exact，三者皆空时为 unspecified），
+// （固定 7 段：version_start|version_end|version_exact|last_affected|
+// range_kind|start_exclusive|end_inclusive，7 段全空时为 unspecified），
 // 保证输出恒满足 version_range_raw NOT NULL 不变量。
 // source / vendor / product 在输出前归一化（去空白、转小写），
 // 使内存去重键与数据库中实际落库的值逐字一致。
@@ -360,8 +367,13 @@ func primaryIDCandidates(ordered []domain.SourceRecord) []string {
 
 // affectedKey 计算受影响产品的去重键，
 // 与数据库唯一键 (vulnerability_id, source, vendor, product, version_range_raw) 同口径
-// （vulnerability_id 在内存合并阶段是隐含的外层上下文）。
-// 各字段均取归一化后的实际落库值，保证内存判定与数据库判定一致。
+// （vulnerability_id 在内存合并阶段是隐含的外层上下文，
+// 参见 MergeAffected 的调用契约：每次只处理同一漏洞的记录）。
+// 键由 4 段构成，顺序固定、不得省略任何一段：
+// source|vendor|product|version_range_raw。
+// 各字段均取归一化后的实际落库值，保证内存判定与数据库判定一致；
+// version_range_raw 缺失时回退到 domain.VersionRangeFallbackKey（7 段兜底键），
+// 与数据库唯一键列口径一致。
 func affectedKey(p domain.AffectedProduct) string {
 	rangeKey := strings.TrimSpace(p.VersionRangeRaw)
 	if rangeKey == "" {

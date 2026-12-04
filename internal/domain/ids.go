@@ -67,10 +67,12 @@ func HasCNVDID(id string) bool {
 // 候选中的空串与纯空白串会被忽略；返回值已去除首尾空白。
 // 全部候选为空时返回空串（调用方必须显式跳过空 primary_id）。
 //
-// 大小写归一：CVE- / CNNVD- / CNVD- 前缀的 ID 统一转大写
-// （"cve-2024-0001" → "CVE-2024-0001"），
-// 与数据库 primary_id 的大小写敏感 UNIQUE 约束口径一致，
-// 避免同一漏洞因大小写不同产生重复行。
+// 大小写归一：只把 CVE- / CNNVD- / CNVD- 前缀转大写，其余部分保持原样
+// （"cve-2024-0001" → "CVE-2024-0001"，"cve-2024-abc" → "CVE-2024-abc"）。
+// 只归一前缀而非整串，是为了让编号主体保持来源原貌，
+// 避免把并非编号的字符一并改写；真实 CVE 编号主体为数字，不受影响。
+// 前缀归一后与数据库 primary_id 的大小写敏感 UNIQUE 约束口径一致，
+// 同一漏洞因前缀大小写不同不会产生重复行。
 // 其它来源的 ID（GHSA-…、OSV-…、AVD-… 等）保持原样，仅去除首尾空白。
 func ChoosePrimaryID(candidates []string) string {
 	var cnnvd, cnvd, other string
@@ -82,14 +84,14 @@ func ChoosePrimaryID(candidates []string) string {
 		switch {
 		case HasCVEID(c):
 			// CVE 优先级最高，命中即返回。
-			return strings.ToUpper(c)
+			return upperKnownPrefix(c, "CVE-")
 		case HasCNNVDID(c):
 			if cnnvd == "" {
-				cnnvd = strings.ToUpper(c)
+				cnnvd = upperKnownPrefix(c, "CNNVD-")
 			}
 		case HasCNVDID(c):
 			if cnvd == "" {
-				cnvd = strings.ToUpper(c)
+				cnvd = upperKnownPrefix(c, "CNVD-")
 			}
 		default:
 			if other == "" {
@@ -104,6 +106,15 @@ func ChoosePrimaryID(candidates []string) string {
 		return cnvd
 	}
 	return other
+}
+
+// upperKnownPrefix 只把 s 的已知前缀转大写，其余部分保持原样：
+// "cve-2024-abc" → "CVE-2024-abc"；前缀不匹配时原样返回。
+func upperKnownPrefix(s, prefix string) string {
+	if len(s) < len(prefix) || !strings.EqualFold(s[:len(prefix)], prefix) {
+		return s
+	}
+	return strings.ToUpper(prefix) + s[len(prefix):]
 }
 
 // hasPrefixFold 判断 s 是否以 prefix 开头（大小写不敏感），比较前去除首尾空白。

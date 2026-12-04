@@ -1,8 +1,22 @@
 package domain
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+)
 
-// UnspecifiedVersionRangeRaw 是版本区间三字段全空时使用的兜底键常量。
+// aliasKeptSymbols 是别名归一后仍予保留的符号字符：
+// 仅 '+' 与 '#'（C++、C#、F# 等产品名中具有区分意义）。
+const aliasKeptSymbols = "+#"
+
+// aliasSeparators 是别名归一时删除的分隔符字符集：
+// ASCII 标点全集（保留 '+' 与 '#'），至少覆盖 spec §6.7 与数据库
+// product_aliases.alias_norm 注释所述口径里的 '-', '_', '.', '/', ':', ',', '(' , ')'，
+// 并补齐同类常见分隔符（; [ ] { } < > | ~ = ^ & $ @ ! ? * ' " ` \ %）。
+const aliasSeparators = "!\"$%&'()*,-./:;<=>?@[\\]^_`{|}~"
+
+// UnspecifiedVersionRangeRaw 是版本区间各维度全空时使用的兜底键常量
+// （兜底键固定 7 段，全部为空时才回落到本常量）。
 //
 // 数据库唯一键为 UNIQUE (vulnerability_id, source, vendor, product, version_range_raw)，
 // 且 version_range_raw 为 NOT NULL，因此受影响产品必须始终带有一个非空的版本区间键。
@@ -59,10 +73,47 @@ func NormalizeProduct(s string) string {
 	return strings.ToLower(strings.TrimSpace(s))
 }
 
-// NormalizeAlias 归一化别名：去除首尾空白、转小写，并把内部连续空白折叠为单个空格。
-// 数据库的 alias_norm 唯一键要求别名归一化且分隔符规范。
+// NormalizeAlias 归一化别名：转小写 → 删除所有空白字符 → 删除分隔符字符
+// → 去掉首尾残留符号。
+//
+// 口径与 spec §6.7 及数据库 product_aliases.alias_norm 列注释一致
+// （"lower + 去掉空白与分隔符"）：折叠空白无法跨分隔符收敛，
+// 而别名归一的目的正是让同一产品的不同写法落到同一个唯一键，
+// 因此 "Apache HTTP Server" / "apache-http-server" / "Apache_HTTP_Server"
+// 三种写法归一后同为 "apachehttpserver"。
+//
+// 保留字符：字母、数字，以及 '+' 与 '#'（C++、C#、F# 等产品名中有区分意义）；
+// ASCII 标点字符（分隔符）一律删除，非 ASCII 的残留符号只在首尾裁掉。
+//
+// 空结果保护：归一后为空串表示该别名不可用（原文只有空白或符号），
+// 函数返回空串而不返回任何占位值，由调用方显式跳过该别名。
 func NormalizeAlias(s string) string {
-	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(s))), " ")
+	lower := strings.ToLower(s)
+	var b strings.Builder
+	b.Grow(len(lower))
+	for _, r := range lower {
+		switch {
+		case unicode.IsSpace(r):
+			// 空白字符一律删除（"Apache HTTP Server" → "apachehttpserver"）。
+			continue
+		case strings.ContainsRune(aliasSeparators, r):
+			// 分隔符字符一律删除（"apache-http-server" → "apachehttpserver"）。
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	// 去掉首尾残留符号（如 "《nginx》" → "nginx"）；
+	// '+' 与 '#' 保留（产品名中有区分意义）。
+	return strings.TrimFunc(b.String(), func(r rune) bool {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return false
+		}
+		if strings.ContainsRune(aliasKeptSymbols, r) {
+			return false
+		}
+		return unicode.IsPunct(r) || unicode.IsSymbol(r)
+	})
 }
 
 // NormalizeSource 归一化来源标识：去除首尾空白并转小写。
@@ -73,25 +124,61 @@ func NormalizeSource(s string) string {
 }
 
 // VersionRangeFallbackKey 计算 version_range_raw 缺失时使用的稳定兜底键：
-// version_start|version_end|version_exact 三段以竖线连接；
-// 三者皆空时返回常量 UnspecifiedVersionRangeRaw。
+// 固定 7 段，以竖线连接，顺序固定、缺失用空串：
 //
-// 该键只由版本区间字段决定，与调用顺序无关，因此可重复计算（幂等）。
+//	version_start|version_end|version_exact|last_affected|range_kind|start_exclusive|end_inclusive
+//
+// 7 段全空时返回常量 UnspecifiedVersionRangeRaw（"unspecified"）。
+//
+// 维度取全的理由：这些字段共同决定版本区间的语义，
+// 只纳入 start/end/exact 会把语义不同的区间（如 end_inclusive 不同、
+// 或带 last_affected 上界）判为同一行，导致后者标志丢失。
+// 各维度的归一口径：
+//   - version_start / version_end / version_exact / last_affected：去首尾空白；
+//   - range_kind：去首尾空白，取值 "unknown" 视为未声明（空串），
+//     因为数据库列默认即为 'unknown'，与未声明同义；
+//   - start_exclusive / end_inclusive：布尔标志，为真时写 "true"，为假时写空串
+//     （假即"未声明更严格的端点语义"，与缺失同义）。
+//
+// 该键只由受影响产品的字段决定，与调用顺序无关，因此可重复计算（幂等）。
 func VersionRangeFallbackKey(p AffectedProduct) string {
-	key := strings.Join([]string{
+	segments := []string{
 		strings.TrimSpace(p.VersionStart),
 		strings.TrimSpace(p.VersionEnd),
 		strings.TrimSpace(p.VersionExact),
-	}, "|")
+		strings.TrimSpace(p.LastAffected),
+		normalizeRangeKind(p.RangeKind),
+		boolSegment(p.VersionStartExclusive),
+		boolSegment(p.VersionEndInclusive),
+	}
+	key := strings.Join(segments, "|")
 	if strings.Trim(key, "|") == "" {
 		return UnspecifiedVersionRangeRaw
 	}
 	return key
 }
 
+// normalizeRangeKind 归一 range_kind：去首尾空白，"unknown" 视为未声明（空串）。
+func normalizeRangeKind(kind string) string {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	if k == "" || k == "unknown" {
+		return ""
+	}
+	return k
+}
+
+// boolSegment 把布尔标志转成兜底键的一段：为真写 "true"，为假写空串。
+func boolSegment(b bool) string {
+	if b {
+		return "true"
+	}
+	return ""
+}
+
 // EnsureVersionRangeRaw 返回规范化后的受影响产品副本：
 //   - source 去除首尾空白并转小写，vendor/product 归一化为小写；
-//   - version_range_raw 为空时回填稳定兜底键，保证非空不变量；
+//   - version_range_raw 为空时回填稳定兜底键（固定 7 段，
+//     7 段全空时为 unspecified），保证非空不变量；
 //   - 兜底键与数据库唯一键
 //     UNIQUE (vulnerability_id, source, vendor, product, version_range_raw)
 //     同口径，使 domain 的输出可以直接落库并命中唯一约束。
