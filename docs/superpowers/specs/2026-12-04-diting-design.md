@@ -418,6 +418,9 @@ CREATE INDEX idx_embedding_jobs_pending ON embedding_jobs(status, id) WHERE stat
 ### 6.4 归一化与合并规则
 
 - **`primary_id` 回退链（C1）**：CVE 编号 > CNNVD/CNVD 编号（国内源）> 源自身 ID（`GHSA-…` / OSV ID / `AVD-…`）。所有源内 ID 都记在 `vulnerability_sources`，因此任意编号都能反查到唯一漏洞。`primary_id` **允许变更**（见下方生命周期）。
+- **规范 ID 的归一只有一处（2026-12-04 裁定）**：大小写归一由 `domain.NormalizePrimaryID` 承担（去首尾空白 + 只大写 `CVE-` / `CNNVD-` / `CNVD-` 前缀；`GHSA-` / OSV / `AVD-` 等视为大小写敏感的不透明 ID）。**查、写、快照三处必须共用同一口径** —— 只写不查会让小写候选命中不了库里的大写主键，导致插入撞唯一约束、整条事务回滚、记录丢失。
+- **规范 ID 的取值来源（2026-12-04 裁定）**：写入侧的规范 ID **只取记录自身的 `primary_id`**；为空时才回落 `source_id`。回落时必须区分 ID 家族：属于**全局唯一家族**（`CVE-` / `CNNVD-` / `CNVD-` / `GHSA-` / `OSV-` / `AVD-`）的编号可直接作为规范 ID（跨源同名即同一漏洞，合并是正确行为）；**源内局部编号**（无已知家族前缀，如纯数字短编号）必须**加源命名空间** `"<source>:<source_id>"`（例如 `osv:12345`），否则两个来源的同号记录会被静默合并成一条不相干的漏洞。家族判定规则放在 domain 层，供 ETL 与适配器共用。
+- **`source_id` 大小写敏感**：明细表 `vulnerability_sources.source_id` 保留来源原样，因此同一漏洞用两种大小写写入会产生 2 行明细（漏洞行仍是 1 行）——属预期行为。
 - **`is_domestic_only`（C1）** = 来源属于国内源（cnnvd / cnvd）**且**没有任何 CVE 关联。OSV/GHSA 无 CVE 属于正常情况，不标记为国内专属。AVD 条目若有关联 CVE 则合并进对应 CVE 记录；无 CVE 的 AVD 打 `source=avd`，同样不计入 `is_domestic_only`（PRD 2.1）。
 - 字段冲突：标题与描述按源优先级 `cvelistv5 > nvd > cnnvd > osv > avd` 取第一个非空值；CVSS 优先 NVD，缺失时用 cvelistV5；`published_at` 取最早，`modified_at` 取最晚。raw JSON 永远保留在明细表。
 - 幂等：`(source, source_id)` 唯一，重复拉取走 upsert；仅当来源记录内容变化（比较 `modified` 与 raw 哈希）时才更新主表并重新入向量队列。
