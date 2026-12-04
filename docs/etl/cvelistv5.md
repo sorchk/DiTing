@@ -1,114 +1,75 @@
-# cvelistV5 数据源
+# cvelistV5 数据源说明
 
-本文说明谛听从 [CVEProject/cvelistV5](https://github.com/CVEProject/cvelistV5) 导入漏洞的两种通道：
-**增量通道**（定时同步，走 `internal/etl/adapters/cvelistv5`）与**全量通道**（一次性导入，走 `diting import cvelistv5`）。
-两者最终落到**同一条入库通道**（`internal/etl/importer.go` → `upsertRecord`），因此可重入、可中断。
+cvelistV5 是 CVE 项目的权威公开仓库，谛听用它拿 CVE 记录本体（标题、描述、CVSS、CWE、受影响产品）。
 
-## 上游实测结构（2026-12-04 控制器 curl 实测）
+## 清单接口
 
-| 项目 | 实测结论 |
-| --- | --- |
-| 增量清单路径 | `https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/deltaLog.json`（25,040,175 字节，200） |
-| `cves/deltaLog.json` / `cves/deltaLog_prev.json` | **404** —— 上游没有"上一周期清单"文件，**不得**请求 |
-| 清单顶层结构 | **JSON 数组**（实测 3694 个批次），不是对象 |
-| 批次元素 | `{"fetchTime":"…","numberOfChanges":19,"new":[…],"updated":[…],"error":[]}`，`error` 恒为 `[]` |
-| 条目元素 | `{"cveId":"CVE-2026-120376","cveOrgLink":"…","githubLink":"…","dateUpdated":"2026-12-04T08:28:44.538Z"}` —— 实测 82270 条目**每条都有** `githubLink` 与 `dateUpdated` |
-| 时间窗口 | `dateUpdated` 最小 2026-11-04、最大 2026-12-04 ⇒ 上游只保留**约 30 天滚动窗口** |
-| 记录文件目录规则 | `cves/<年份>/<编号去掉末3位>xxx/<CVE-ID>.json`（仅供交叉校验，**不得据此拼 URL**） |
-| 全量归档 | GitHub Releases 每日发布：`YYYY-MM-DD_all_CVEs_at_midnight.zip.zip`（**双 .zip**，684.5 MB，约 35 万条）与 `YYYY-MM-DD_delta_CVEs_at_0800Z.zip`（0.7 MB） |
-| Releases API | `GET https://api.github.com/repos/CVEProject/cvelistV5/releases?per_page=1` 可取资产 `browser_download_url` 与 `size` |
-| `git/trees?recursive=1` | 实测 `truncated=true`（77310 条目不完整）⇒ **不得**用它枚举全量 |
+```
+GET https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/deltaLog.json
+```
 
-## 增量通道（适配器）
+实测（2026-12-04）：HTTP 200，**25,040,175 字节（约 25MB）**，顶层是 **JSON 数组**，长度约 3694 个批次。
 
-清单路径固定为 `<BaseURL>/cves/deltaLog.json`，按 JSON 数组解析：
+每个批次对象：
 
-```go
-type deltaBatch struct {
-	FetchTime       string        `json:"fetchTime"`
-	NumberOfChanges int           `json:"numberOfChanges"`
-	New             []deltaEntry  `json:"new"`
-	Updated         []deltaEntry  `json:"updated"`
-	Error           []any         `json:"error"`
-}
-
-type deltaEntry struct {
-	CVEID      string `json:"cveId"`
-	CVEOrgLink string `json:"cveOrgLink"`
-	GitHubLink string `json:"githubLink"`
-	DateUpdated string `json:"dateUpdated"`
+```json
+{
+  "fetchTime": "2026-12-04T08:36:03.580Z",
+  "numberOfChanges": 19,
+  "new":    [ { "cveId": "...", "cveOrgLink": "...", "githubLink": "...", "dateUpdated": "..." } ],
+  "updated":[ { "cveId": "...", "cveOrgLink": "...", "githubLink": "...", "dateUpdated": "..." } ],
+  "error":  []
 }
 ```
 
-### 取记录地址
+条目里的 `githubLink` 就是该 CVE 记录的直链（例：`https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/120xxx/CVE-2026-120376.json`）——**直接用它，不要自己拼目录规则**。
 
-记录 URL **直接取条目自带的 `githubLink`**，适配器不拼任何路径。
+## 增量窗口
 
-### 水位线语义
+- 清单是**变更记录集合**，不是待办队列：上游只保留滚动 30 天窗口。
+- 适配器用 `dateUpdated` 与本地水位线比较，**水位线含等号**（`>=`）—— 同毫秒并列的条目会被整片漏掉。
+- 零水位线（首次同步）→ 取窗口内**全部**条目，不做差集。
+- 水位线推进到**本轮实际选中的条目的最大 `dateUpdated`**（不是 `max+ε`，否则边界条目会永久漏抓）。
+- 失败隔离：单条抓取失败只跳过该条，失败 ID 记进 `failed_ids`，**下一轮无条件重试**。
+- `ETag` / `If-None-Match` 优先，回落 `Last-Modified` / `If-Modified-Since`；**不用 GitHub blob SHA 冒充 sha256**。
+- 命中 304 时：**只重试上一轮失败的条目**，已成功的条目不再重复下载（否则每轮都要重下十万级记录）。
 
-* 游标 `Cursor.LastModified` = 已处理条目 `dateUpdated` 的最大值。
-* 选取条件是 `dateUpdated >= cur.LastModified`（**含等号**）：同毫秒并列的条目必须一起取，
-  否则用 `>` 会漏抓。
-* **零水位线（首次运行）取窗口内全部条目** —— 不是"与上一周期清单做差集"（上游根本没有上一周期清单文件）。
-* 水位线推进 = 本轮**所选**条目 `dateUpdated` 的最大值（**不抬到 max+ε**，抬了就永远漏同刻条目）。
+## 全量导入
 
-### 失败隔离（防"毒丸"死锁）
-
-* 单条记录获取/解析失败 ⇒ **跳过该条**，不中断整批。
-* 失败 ID 写入 `Next.Extra["failed_ids"]`（JSON 数组），失败条目（含 `githubLink`）写入 `Next.Extra["failed_entries"]`，**下一轮无条件重试**。
-* 本轮失败率超过阈值（默认 20%，`Adapter.MaxFailRatio`）才返回整批错误。
-* 被跳过的条数经 `Next.Extra["skipped_count"]` 传给入库层。
-
-### HTTP 纪律
-
-* `http.Client` 必须设置 `Timeout`（默认 60s）；**禁止**直接使用无超时的 `http.DefaultClient`。
-* 记录级并发上限默认 8（`Adapter.Concurrency`）。
-* 单条记录失败重试 3 次，指数退避；404/410 不重试。
-* 条件请求优先 `ETag` + `If-None-Match`，无 ETag 时用 `Last-Modified` + `If-Modified-Since`；
-  **不得**把 GitHub blob SHA 当作 `sha256:` 校验值。
-* 命中 304 时**必须保留上一轮的变更 ID 集合** —— `Next.Extra` 只做合并，绝不整体覆盖清空。
-
-### 记录解析要点
-
-| 主题 | 规则 |
-| --- | --- |
-| CVSS 优先级 | `cvssV3_1` > `cvssV3_0` > `cvssV4_0`；**只有 cvssV4_0 的记录也必须写 severity**（否则整批 severity=unknown） |
-| severity | 取 `baseSeverity`，交 `domain.NormalizeSeverity` |
-| `affected[].defaultStatus` | `affected` 且 `versions[]` 无对应条目 ⇒ **仍产出受影响行**（`range_kind=unknown`、`version_exact` 留空、`version_range_raw` 由 `domain.EnsureVersionRangeRaw` 兜底）；`unaffected` ⇒ 不产出（除非 `versions[]` 有 `status=affected`）；**缺失 ⇒ 保守按 unaffected** |
-| `versions[].version` | 内比较前缀**必须解析**（实测存在 `">= 8.0.0, < 8.10.2"`）：拆出 start/end 与 inclusive 标志；`lessThan="*"`（实测 22 例）⇒ **无上界**；整串比较表达式不得写进 `version_exact` / `version_range_raw`（会污染 `affected_products` 唯一键） |
-| vendor | CNA 与 ADP 写法可能不同（实测 `"Pure Storage"` vs `"purestorage"`）⇒ 统一走 `domain.NormalizeVendor` |
-| 标题 | `cna.title` 缺失时回退 ADP title（实测约 15% 的 CNA 无 title） |
-| 描述 | `descriptions[]` 取 `lang=="en"` 的**纯文本**；HTML 在 `supportingMedia[]`，不要当描述正文 |
-
-## 全量通道（`diting import cvelistv5`）
+历史 CVE 不在 30 天窗口里，需要单独走全量通道：
 
 ```
-diting import cvelistv5 [--archive <路径> | --url <资产地址>] [--timeout <时长>]
+diting import cvelistv5 --archive <本地 zip 路径>
+diting import cvelistv5 --url <GitHub Releases 资产地址>
 ```
 
-* `--archive`：读本地归档（注意上游资产是**双层 zip**：`*_all_CVEs_at_midnight.zip.zip`，解压后里面还有一个 zip）。
-* `--url`：直接给全量资产的 `browser_download_url`。
-* 两个都不给：调用 GitHub Releases API 找最新的「全量」资产（名字含 `all_CVEs_at_midnight`）并下载。
-* 走的是与增量管线**同一条入库通道**（`etl.ImportCVEArchive` → `upsertRecord`），**可重入**（重复导入行数不变），可随时 Ctrl-C 中断。
-* 本命令**不会**执行数据库迁移，请先运行 `diting migrate`。
+不带参数时自动从 GitHub Releases API 找 `*_all_CVEs_at_midnight.zip.zip`。
 
-### 代价提示
+- 产物是**双层 zip**（外层装内层），实现里已处理。
+- 可重入、可中断：中断后重跑不会重复写、不会留半截数据。
+- 代价：约 685MB 压缩包、解开后约 1.4GB、约 35 万条记录。
 
-| 阶段 | 量级 |
+## 字段映射
+
+| cvelistV5 | 谛听字段 |
 | --- | --- |
-| 下载全量资产 | **约 685 MB**（`YYYY-MM-DD_all_CVEs_at_midnight.zip.zip`） |
-| 解压后 | **约 1.4 GB** |
-| 记录条数 | **约 35 万条** CVE |
-| 增量资产（对照） | `YYYY-MM-DD_delta_CVEs_at_0800Z.zip` 约 0.7 MB |
+| `cveMetadata.state` | `status`：`REJECTED` → `rejected`，`PUBLISHED` → `active` |
+| `containers.cna.title` | `title`（缺失时回落 ADP 的 title） |
+| `containers.cna.descriptions[lang=en].value` | `description` |
+| `containers.cna.metrics[].cvssV3_1` | `cvss_v3_score` / `cvss_v3_vector` |
+| `containers.cna.metrics[].cvssV3_0` | 同上（V3_1 缺失时） |
+| `containers.cna.metrics[].cvssV4_0` | `cvss_v4_score` / `cvss_v4_vector`，**并补写 severity** |
+| `containers.cna.problemTypes[].descriptions[].description` | `cwe_ids`（`CWE-xxx` 形态） |
+| `containers.cna.references[].url` | `ref_urls` |
+| `containers.cna.affected[]` | `affected_products` |
 
-导入耗时取决于机器与数据库写入速度；M1 验收**不要求**跑完 35 万条全量。
+### 细节
 
-## 相关代码
-
-| 路径 | 作用 |
-| --- | --- |
-| `internal/etl/adapters/cvelistv5/adapter.go` | 增量适配器：清单获取、条件请求、水位线、失败隔离、并发与重试 |
-| `internal/etl/adapters/cvelistv5/parse.go` | 清单（JSON 数组）解析、条目选取、游标 Extra 编解码 |
-| `internal/etl/adapters/cvelistv5/cverec/cverec.go` | CVE 记录解析（CVSS、defaultStatus、版本范围、vendor、标题、描述） |
-| `internal/etl/importer.go` | `ImportCVEArchive`：双层 zip 展开 + 逐条入库 + sync_runs 记账 |
-| `cmd/diting/main.go` | `diting import cvelistv5` 子命令 |
+- **`baseSeverity` 是大写**（`HIGH` / `CRITICAL`…），入库前统一经 `domain.NormalizeSeverity` 归一。
+- **`defaultStatus` 是三态**：`affected` / `unaffected` / `unknown`：
+  - `default=affected` 但 `versions[]` 里没有 `affected` 条目 → 该产品**整条不产出**（不是"全部版本受影响"，而是"没有任何版本被标记为受影响"）；
+  - `default=unaffected` 但 `versions[]` 为空 → **不产出**受影响记录；
+  - `default=unknown` → 按 `versions[]` 里的显式条目处理。
+- **版本比较前缀**：`versions[].version` 里可能带比较前缀（如 `>= 8.0.0, < 8.10.2`），解析器需要拆开处理。
+- **`lessThan: "*"`** 表示"没有上界"，不能当成具体版本写进 `version_end`（否则会污染 `affected_products` 的唯一键 `version_range_raw`）。
+- **厂商名**：CNA 与 ADP 的写法可能不同（实测 `Pure Storage` vs `purestorage`），统一走 `domain.NormalizeVendor` 归一，避免同一产品拆成多行。
