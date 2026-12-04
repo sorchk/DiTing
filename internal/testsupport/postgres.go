@@ -23,7 +23,7 @@ import (
 const (
 	// defaultDatabaseURL 是本地开发用 PostgreSQL 的默认连接串。
 	// 测试可通过环境变量 DATABASE_URL 指向其他实例。
-	defaultDatabaseURL = "postgres://tianshu:tianshu@127.0.0.1:5432/tianshu"
+	defaultDatabaseURL = "postgres://diting:diting@127.0.0.1:5432/diting"
 
 	// maintenanceDatabase 是维护库名：创建/删除测试数据库必须在库里执行，
 	// 不能在被删除的库本身里执行。
@@ -39,7 +39,7 @@ var testExtensions = []string{"vector", "pg_trgm"}
 // 行为：
 //   - 连接串取环境变量 DATABASE_URL，缺省为 defaultDatabaseURL；
 //   - 用维护库（postgres）连接执行 `DROP DATABASE IF EXISTS` + `CREATE DATABASE`，
-//     数据库名为 `tianshu_test_<pid>_<unixnano>`；
+//     数据库名为 `diting_test_<pid>_<unixnano>`；
 //   - 在测试库中安装 vector、pg_trgm 扩展；
 //   - 测试结束后关闭连接池并删除测试数据库；
 //   - 连不上数据库或建库失败时跳过测试（t.Skip），而不是让整个测试包失败。
@@ -134,5 +134,5 @@ func dropTestDatabase(t *testing.T, maintPool *pgxpool.Pool, dbName string) {
 
 // testDatabaseName 生成唯一的测试数据库名：进程号 + 纳秒时间戳。
 func testDatabaseName() string {
-	return fmt.Sprintf("tianshu_test_%d_%d", os.Getpid(), time.Now().UnixNano())
+	return fmt.Sprintf("diting_test_%d_%d", os.Getpid(), time.Now().UnixNano())
 }

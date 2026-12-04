@@ -1,4 +1,4 @@
-// Package config 负责天枢服务的配置加载与启动校验。
+// Package config 负责谛听服务的配置加载与启动校验。
 //
 // 配置项与设计文档 §13 的配置清单一一对应，只从环境变量读取；
 // 系统设置页对这些项的覆盖属于后续任务，不在本包范围内。
@@ -24,13 +24,13 @@ const (
 	defaultLogLevel         = "info"
 	defaultSessionTTL       = 168 * time.Hour
 	defaultWebAuthnRPID     = "localhost"
-	defaultWebAuthnRPName   = "天枢"
+	defaultWebAuthnRPName   = "谛听"
 	defaultEmbeddingDim     = 1024
 	defaultEmbeddingTimeout = 2 * time.Second
 	defaultRerankTimeout    = 3 * time.Second
 	defaultETLSyncInterval  = 24 * time.Hour
 	defaultETLHTTPTimeout   = 60 * time.Second
-	defaultETLUserAgent     = "tianshu/1.0 (+local)"
+	defaultETLUserAgent     = "diting/1.0 (+local)"
 	defaultETLCrawlInterval = 24 * time.Hour
 )
 

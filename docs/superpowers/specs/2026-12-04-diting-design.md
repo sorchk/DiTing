@@ -1,4 +1,4 @@
-# 天枢 (TianShu) 设计文档
+# 谛听 (DiTing) 设计文档
 
 - 日期：2026-12-04
 - 状态：**待审批**（审批通过前不写任何产品代码）
@@ -9,11 +9,11 @@
 
 ## 1. 意图与背景
 
-天枢要解决的问题：安全工程师、运维、研发负责人和合规审计人员需要在内网回答一个问题——"某个软件某个版本有没有漏洞"。漏洞信息散落在 cvelistV5、NVD、OSV、CNNVD 等多个库，字段口径不一、编号体系不同、版本区间表达方式各异。产品要在纯本地环境里把多源数据归一，提供"关键字 + 语义"双模检索，并把同一套检索能力同时交给 Web 界面和 AI Agent（MCP）。
+谛听要解决的问题：安全工程师、运维、研发负责人和合规审计人员需要在内网回答一个问题——"某个软件某个版本有没有漏洞"。漏洞信息散落在 cvelistV5、NVD、OSV、CNNVD 等多个库，字段口径不一、编号体系不同、版本区间表达方式各异。产品要在纯本地环境里把多源数据归一，提供"关键字 + 语义"双模检索，并把同一套检索能力同时交给 Web 界面和 AI Agent（MCP）。
 
 为什么现在做：PRD v2.1 已经锁定了技术栈、里程碑和验收表，但留了几类空白——漏洞侧数据模型完全缺失（PRD 第 5 节只有 4 张认证表）、MCP 规范细节只写了 4 条、部署形态与端口互相冲突、认证细节（用户来源、二次因子策略、令牌管理）未定。本文档把这些补齐，并明确记录与 PRD 的偏差。
 
-成功的样子：内网部署一个 Go 进程加一个 PostgreSQL，用固定域名打开 `http://tianshu.internal:9191` 登录后能查到漏洞；同一个进程的 `/mcp` 能被 MCP Inspector 用一个 Bearer Token 连上并调用工具；不配置任何 AI 模型时系统功能完整、检索结果不打折。
+成功的样子：内网部署一个 Go 进程加一个 PostgreSQL，用固定域名打开 `http://diting.internal:9191` 登录后能查到漏洞；同一个进程的 `/mcp` 能被 MCP Inspector 用一个 Bearer Token 连上并调用工具；不配置任何 AI 模型时系统功能完整、检索结果不打折。
 
 ## 2. 目标 / 非目标 / 反目标
 
@@ -82,7 +82,7 @@ Go + Gin；自研 Streamable HTTP MCP 对齐 2026-07-28；PostgreSQL + pgvector�
 | C1 | `primary_id` 回退链：CVE > CNNVD/CNVD > 源自身 ID（GHSA/OSV/AVD）；`is_domestic_only` 只在"来源为国内源且无任何 CVE 关联"时为真 | 大量 OSV/GHSA 记录永远没有 CVE，按字面规则会违反 NOT NULL 或误标成国内专属 |
 | C2 | 记录生命周期：主表加 `status`（active/withdrawn/rejected）；`primary_id` 可变；新增重键与合并流程；默认检索排除非 active 记录 | 源会撤回记录，也会在已有记录上补 CVE；不处理就会出现同一漏洞两行，或日后只能靠数据迁移修正 |
 | C3 | 别名词典不单独下载：从已入库数据派生（NVD CPE 的 vendor/product + 国内源的产品名）+ 仓库内小型人工种子；支持中文软件名查询 | 避免新增外部依赖与首次运行下载；中文名本来就在国内源里 |
-| C4 | 首次启动需 bootstrap token 才能创建首个 admin；提供 `tianshu admin reset-password` 本机破窗命令（界面重置他人密码见 D17，CLI 仍保留用于 admin 自身锁死） | 否则内网第一个访问者即成为 admin；admin 丢失全部凭据后实例无法恢复 |
+| C4 | 首次启动需 bootstrap token 才能创建首个 admin；提供 `diting admin reset-password` 本机破窗命令（界面重置他人密码见 D17，CLI 仍保留用于 admin 自身锁死） | 否则内网第一个访问者即成为 admin；admin 丢失全部凭据后实例无法恢复 |
 | C5 | 导出为同步流式响应，单次上限 50,000 行；字段映射模板存 `export_templates` 表并提供管理界面 | 全量导出无法同步返回；模板复用是合规场景的常态 |
 | C6 | 登录限流以账号为主（5 次 / 15 分钟），IP 维度阈值更高（1 小时 20 次）；会话有效期可配置 | 共享 NAT 下按 IP 限流会锁死整个团队 |
 | C7 | 代理分两个独立设置：`etl.proxy`（抓取）与 `ai.proxy`（模型 API），各自可选，留空即直连；支持 `http`/`https`/`socks5`/`socks5h`（Go 标准库 `http.Transport.Proxy`，无新依赖） | 两类流量的出网策略通常不同；合并成一个开关会让"模型走内网、抓取走代理"无法表达 |
@@ -140,7 +140,7 @@ Go + Gin；自研 Streamable HTTP MCP 对齐 2026-07-28；PostgreSQL + pgvector�
 ## 5. 系统架构
 
 ```
-浏览器 ──HTTP──────► :9191 ┌──────────── Go 进程 (tianshu) ─────────────┐
+浏览器 ──HTTP──────► :9191 ┌──────────── Go 进程 (diting) ─────────────┐
                            │ Gin 路由                                    │
 AI Agent ──POST /mcp─────► │  ├─ /mcp       → mcp.Transport (http.Handler)│
                            │  ├─ /api/v1/*  → api handlers（session 鉴权）│
@@ -160,7 +160,7 @@ AI Agent ──POST /mcp─────► │  ├─ /mcp       → mcp.Transp
 **目录结构**
 
 ```
-cmd/tianshu/main.go            启动、配置、优雅退出；子命令 serve（默认）/ setup-token / admin reset-password / migrate / embedding backfill
+cmd/diting/main.go            启动、配置、优雅退出；子命令 serve（默认）/ setup-token / admin reset-password / migrate / embedding backfill
 internal/config/               配置加载与校验
 internal/store/                pgxpool、迁移执行、事务辅助
 internal/domain/               领域模型与常量
@@ -493,9 +493,9 @@ CREATE TABLE system_settings (
 
 **账号来源（D5）**
 
-- 首次启动后，`POST /api/v1/setup` 仅在 `users` 表为空时可用，创建第一个 admin；之后该端点永久返回 409。**必须携带 bootstrap token（C4）**：`SETUP_TOKEN` 显式配置；未配置时首次启动随机生成并打印到启动日志（`tianshu setup-token` 可重新打印）。校验失败返回 403 并写审计。
+- 首次启动后，`POST /api/v1/setup` 仅在 `users` 表为空时可用，创建第一个 admin；之后该端点永久返回 409。**必须携带 bootstrap token（C4）**：`SETUP_TOKEN` 显式配置；未配置时首次启动随机生成并打印到启动日志（`diting setup-token` 可重新打印）。校验失败返回 403 并写审计。
 - 之后只有 admin 能创建用户（`POST /api/v1/users`）、禁用/启用用户、改角色。禁用用户时撤销其全部会话与 MCP 令牌。
-- **admin 破窗（C4）**：本机执行 `tianshu admin reset-password <username>`（需要数据库连接）重置密码，同时撤销该用户全部会话与未消费的 challenge，并写审计 `user.password_reset_cli`。admin 丢失密码 + OTP + 恢复码时，这是唯一恢复路径。
+- **admin 破窗（C4）**：本机执行 `diting admin reset-password <username>`（需要数据库连接）重置密码，同时撤销该用户全部会话与未消费的 challenge，并写审计 `user.password_reset_cli`。admin 丢失密码 + OTP + 恢复码时，这是唯一恢复路径。
 - **admin 在界面重置他人密码（D17 / C9）**：`POST /api/v1/users/{id}/reset-password` 生成一次性临时密码（**仅此一次返回**，服务端不存明文），置 `must_change_password = TRUE`，撤销该用户全部会话与未消费 challenge，写审计 `user.password_reset`。admin 不能直接指定新密码。
 
 **登录流程**
@@ -509,9 +509,9 @@ CREATE TABLE system_settings (
 
 **会话**
 
-- Cookie `tianshu_session`：32 字节随机 token，`HttpOnly`、`SameSite=Lax`、`Path=/`，`Secure` 由 `SESSION_COOKIE_SECURE` 决定（置于 TLS 反代后设为 true）；服务端只存 SHA-256。默认有效期 7 天，每次访问更新 `last_seen_at`。
+- Cookie `diting_session`：32 字节随机 token，`HttpOnly`、`SameSite=Lax`、`Path=/`，`Secure` 由 `SESSION_COOKIE_SECURE` 决定（置于 TLS 反代后设为 true）；服务端只存 SHA-256。默认有效期 7 天，每次访问更新 `last_seen_at`。
 - 登出、修改密码、禁用用户 → 撤销会话（`revoked_at`）。
-- CSRF 防护：所有写方法要求 `Origin`（或 `Referer`）等于 `PUBLIC_ORIGIN`，且带自定义头 `X-TianShu-Request: 1`。
+- CSRF 防护：所有写方法要求 `Origin`（或 `Referer`）等于 `PUBLIC_ORIGIN`，且带自定义头 `X-DiTing-Request: 1`。
 
 **个人中心**（PRD 2.3）
 
@@ -635,11 +635,11 @@ PRD 2.4 要求 Tool 响应 `_meta` 含 `enhancement_status` / `degraded` / `degr
 
 ```json
 "_meta": {
-  "io.modelcontextprotocol/serverInfo": {"name": "tianshu", "version": "1.0.0"},
-  "com.tianshu/enhancement-status": "embedding",
-  "com.tianshu/degraded": false,
-  "com.tianshu/degraded-reason": null,
-  "com.tianshu/transport": "streamable_http/2026-07-28"
+  "io.modelcontextprotocol/serverInfo": {"name": "diting", "version": "1.0.0"},
+  "com.diting/enhancement-status": "embedding",
+  "com.diting/degraded": false,
+  "com.diting/degraded-reason": null,
+  "com.diting/transport": "streamable_http/2026-07-28"
 }
 ```
 
@@ -648,7 +648,7 @@ PRD 2.4 要求 Tool 响应 `_meta` 含 `enhancement_status` / `degraded` / `degr
 ### 8.4 认证与审计
 
 - 每个 `POST /mcp` 必须带 `Authorization: Bearer <token>`；令牌不得出现在 URL。
-- 缺失/无效/已吊销/已过期 → HTTP 401 + `WWW-Authenticate: Bearer realm="tianshu", error="invalid_token"`，**不带** `resource_metadata`。
+- 缺失/无效/已吊销/已过期 → HTTP 401 + `WWW-Authenticate: Bearer realm="diting", error="invalid_token"`，**不带** `resource_metadata`。
 - 校验方式：SHA-256(token) 查 `mcp_tokens`，`revoked_at IS NULL` 且（`expires_at IS NULL OR expires_at > NOW()`）；成功后更新 `last_used_at`。
 - 令牌不绑定用户权限（v1.0 所有令牌权限相同），但 `created_by` 与令牌名会写入审计。
 - 每次 `tools/call` 写 `audit_logs`：`action='mcp.tool_call'`、`mcp_token_id`、`detail = {tool, params_summary, duration_ms, result_count, degraded}`。`server/discover` 与 `tools/list` 不写审计（避免噪音；我的决定）。
@@ -755,10 +755,10 @@ LOG_LEVEL=info
 # WebAuthn（必须与浏览器地址栏的固定域名一致；RP ID 不能是 IP，用 IP 访问时 Passkey 不可用）
 WEBAUTHN_RP_ID=localhost
 WEBAUTHN_RP_ORIGIN=http://localhost:9191
-WEBAUTHN_RP_NAME=天枢
+WEBAUTHN_RP_NAME=谛听
 
 # 数据库
-DATABASE_URL=postgres://tianshu:***@localhost:5432/tianshu
+DATABASE_URL=postgres://diting:***@localhost:5432/diting
 
 # 认证
 OTP_ENCRYPTION_KEY=<32字节 hex>            # AES-GCM
@@ -785,7 +785,7 @@ ETL_OSV_ECOSYSTEMS=npm,pypi,go,maven,debian,alpine   # D11
 ETL_SYNC_INTERVAL=24h                     # 可在系统设置页调整（D18）
 ETL_NVD_API_KEY=
 ETL_HTTP_TIMEOUT=60s
-ETL_USER_AGENT=tianshu/1.0 (+local)       # 可在系统设置页调整（D18）
+ETL_USER_AGENT=diting/1.0 (+local)       # 可在系统设置页调整（D18）
 ETL_PROXY=                                # http(s):// 或 socks5(h)://，留空直连；只作用于漏洞源抓取
 ETL_AVD_ENABLED=false
 ETL_AVD_CRAWL_INTERVAL=24h
@@ -818,7 +818,7 @@ ETL_AVD_CRAWL_INTERVAL=24h
 - M1-08 别名映射构建（C3）：从已入库数据派生（NVD CPE 的 vendor/product、国内源的产品名）+ 仓库内人工种子（含中文软件名）
 - M1-09 纯工程检索（别名 + trgm + 版本区间）+ 排序分页 + `version_match` + `include_withdrawn`
 - M1-10 检索基准测试（P95 ≤500ms；基线：4C8G、十几并发、全量历史数据，D12）
-- M1-11 认证迁移（6.1，含 `must_change_password`）+ `POST /setup`（bootstrap token）+ admin 创建用户 + `tianshu admin reset-password`（C4）
+- M1-11 认证迁移（6.1，含 `must_change_password`）+ `POST /setup`（bootstrap token）+ admin 创建用户 + `diting admin reset-password`（C4）
 - M1-12 密码登录（Argon2id）、限流、会话 cookie、登出、`/auth/me`
 - M1-13 审计写入封装
 - M1-14 MCP JSON-RPC 核心（`HandleJSONRPC`、结果/错误构造、`_meta` 校验）
@@ -850,7 +850,7 @@ ETL_AVD_CRAWL_INTERVAL=24h
 ### M2 向量增强 + MCP 工具集成
 
 - M2-01 pgvector 迁移（6.6，按 `EMBEDDING_DIM` 建列与 HNSW 索引）+ Embedding 客户端（OpenAI 兼容 `POST /v1/embeddings`，超时、维度校验；从系统设置读取地址/令牌/模型/超时/`ai.proxy`）
-- M2-02 异步向量队列（`embedding_jobs`、worker 池、SKIP LOCKED、重试）+ 首次全量回填（`tianshu embedding backfill` + `GET /etl/backfill` 进度）+ 吞吐目标 ≥20 条/秒（worker 数可调）
+- M2-02 异步向量队列（`embedding_jobs`、worker 池、SKIP LOCKED、重试）+ 首次全量回填（`diting embedding backfill` + `GET /etl/backfill` 进度）+ 吞吐目标 ≥20 条/秒（worker 数可调）
 - M2-03 语义检索 + 与结构化结果的融合
 - M2-04 回退机制与降级标记（未配置/不可用/超时/回填未完成 `embedding_rebuilding`）
 - M2-05 MCP 工具完整实现（`search_vulnerabilities`、`get_vulnerability`、structuredContent、审计、`_meta`）
@@ -877,7 +877,7 @@ ETL_AVD_CRAWL_INTERVAL=24h
 ### 15.1 规范偏离（需知悉）
 
 - **R1 静态 Bearer Token 不是 OAuth 2.1**。MCP 授权规范对 HTTP 传输是 SHOULD 遵循 OAuth 2.1 + RFC9728 元数据发现；本设计按 D6 采用静态令牌，属规范允许的"自定义认证策略"。后果：支持自动发现的客户端在 401 后可能尝试发现授权服务器并失败，必须手工配置 `Authorization` 头。缓解：401 不带 `resource_metadata`；部署文档写明；若后续需要，可增量实现 RFC9728 元数据端点而不改令牌模型。
-- **R2 PRD 的 `_meta` 降级键名不合规**。裸键名改为 `com.tianshu/*` 前缀（8.3）。PRD 2.4 与第 9 节相应条目需同步修订。
+- **R2 PRD 的 `_meta` 降级键名不合规**。裸键名改为 `com.diting/*` 前缀（8.3）。PRD 2.4 与第 9 节相应条目需同步修订。
 
 ### 15.2 实现风险
 
@@ -903,7 +903,7 @@ ETL_AVD_CRAWL_INTERVAL=24h
 **仍未决（不阻塞任何里程碑）**
 
 1. Embedding / Rerank 的具体模型与向量维度（D14 / C8 已把维度从 M1 迁移中解耦；换模型或维度走 M2-09 重建索引并全量重算）。
-2. AVD 抓取的默认频率与 User-Agent 是否需要比 24h / `tianshu/1.0 (+local)` 更保守（现已在设置页可调，D18）。
+2. AVD 抓取的默认频率与 User-Agent 是否需要比 24h / `diting/1.0 (+local)` 更保守（现已在设置页可调，D18）。
 
 ## 16. 留给实现者
 
@@ -921,7 +921,7 @@ ETL_AVD_CRAWL_INTERVAL=24h
 | 2.3 会话管理 | "MCP 端使用短期 JWT Bearer Token" → 改为独立的静态命名 Bearer Token（DB 管理，可吊销） |
 | 2.3 用户管理 | 补 admin 在界面重置他人密码（一次性临时密码 + 强制改密） |
 | 2.4 安全中间件 | ③ JWT 验证 → 令牌哈希校验；④ 绑定 127.0.0.1 → `BIND_ADDR` 默认 127.0.0.1:9191 |
-| 2.4 降级信号 | 键名加 `com.tianshu/` 前缀 |
+| 2.4 降级信号 | 键名加 `com.diting/` 前缀 |
 | 2.5 前端 | 去掉"作为 MCP 客户端"；查询走 REST |
 | 3 技术栈 | 移除 `golang-jwt/jwt/v5`；前端静态导出由 Go 托管 |
 | 5 表结构 | 补漏洞侧表（含 `status`）、`sessions`、`auth_challenges`、`mcp_tokens`、`export_templates`、`system_settings`、`users.role` / `users.must_change_password` 等 |

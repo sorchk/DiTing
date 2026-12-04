@@ -1,4 +1,4 @@
-// Package store 负责天枢的数据库连接与迁移执行。
+// Package store 负责谛听的数据库连接与迁移执行。
 //
 // 本包只提供两件事：建立 pgxpool 连接（Open）与执行顺序 SQL 迁移（Migrate）。
 // 业务查询与事务辅助在后续任务中补充。

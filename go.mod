@@ -1,4 +1,4 @@
-module github.com/tianshu/tianshu
+module github.com/diting/diting
 
 go 1.27.4
 

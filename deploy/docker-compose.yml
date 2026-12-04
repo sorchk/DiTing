@@ -1,12 +1,12 @@
 services:
   pg:
     image: pgvector/pgvector:pg16
-    container_name: tianshu-pg
+    container_name: diting-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: tianshu
-      POSTGRES_PASSWORD: tianshu
-      POSTGRES_DB: tianshu
+      POSTGRES_USER: diting
+      POSTGRES_PASSWORD: diting
+      POSTGRES_DB: diting
     ports:
       - "5432:5432"
     volumes:
@@ -14,10 +14,11 @@ services:
       # 首次初始化时自动安装 vector、pg_trgm 扩展（仅在数据目录为空时执行）
       - ./postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U tianshu -d tianshu"]
+      test: ["CMD-SHELL", "pg_isready -U diting -d diting"]
       interval: 10s
       timeout: 5s
       retries: 5
 
 volumes:
   pgdata:
+    name: diting-pgdata

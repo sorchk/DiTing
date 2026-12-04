@@ -16,7 +16,7 @@ func validEnv(overrides map[string]string) func(string) string {
 		}
 		switch key {
 		case "DATABASE_URL":
-			return "postgres://tianshu:tianshu@localhost:5432/tianshu"
+			return "postgres://diting:diting@localhost:5432/diting"
 		case "OTP_ENCRYPTION_KEY":
 			// 32 字节明文
 			return "0123456789abcdef0123456789abcdef"
@@ -53,8 +53,8 @@ func TestLoadFromEnv_Defaults(t *testing.T) {
 	if c.WebAuthnRPOrigin != c.PublicOrigin {
 		t.Errorf("WebAuthnRPOrigin = %q，期望等于 PUBLIC_ORIGIN %q", c.WebAuthnRPOrigin, c.PublicOrigin)
 	}
-	if c.WebAuthnRPName != "天枢" {
-		t.Errorf("WebAuthnRPName = %q，期望 %q", c.WebAuthnRPName, "天枢")
+	if c.WebAuthnRPName != "谛听" {
+		t.Errorf("WebAuthnRPName = %q，期望 %q", c.WebAuthnRPName, "谛听")
 	}
 	if c.LogLevel != "info" {
 		t.Errorf("LogLevel = %q，期望 %q", c.LogLevel, "info")
@@ -259,7 +259,7 @@ func TestValidate(t *testing.T) {
 			BindAddr:         "127.0.0.1:9191",
 			PublicOrigin:     "http://localhost:9191",
 			WebAuthnRPOrigin: "http://localhost:9191",
-			DatabaseURL:      "postgres://tianshu@localhost:5432/tianshu",
+			DatabaseURL:      "postgres://diting@localhost:5432/diting",
 			OTPEncryptionKey: []byte(strings.Repeat("k", 32)),
 			EmbeddingDim:     1024,
 		}
@@ -351,8 +351,8 @@ func TestDatabaseURL(t *testing.T) {
 	}{
 		{name: "未设置", value: "", wantErr: true},
 		{name: "只有空白", value: "   \t ", wantErr: true},
-		{name: "正常值", value: "postgres://tianshu:tianshu@localhost:5432/tianshu", want: "postgres://tianshu:tianshu@localhost:5432/tianshu"},
-		{name: "前后空白被去除", value: "  postgres://tianshu:tianshu@localhost:5432/tianshu\n", want: "postgres://tianshu:tianshu@localhost:5432/tianshu"},
+		{name: "正常值", value: "postgres://diting:diting@localhost:5432/diting", want: "postgres://diting:diting@localhost:5432/diting"},
+		{name: "前后空白被去除", value: "  postgres://diting:diting@localhost:5432/diting\n", want: "postgres://diting:diting@localhost:5432/diting"},
 	}
 
 	for _, c := range cases {

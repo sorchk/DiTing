@@ -27,9 +27,10 @@ const migrationsDir = "migrations"
 
 // migrationLockKey 是迁移用的 PostgreSQL 会话级 advisory lock 键。
 //
-// 固定取值（"tiansh" 的 ASCII 十六进制），保证同一实例上多个进程/多个副本
+// 固定取值（"diting" 六个字符的 ASCII 十六进制，即 d=0x64 i=0x69 t=0x74
+// i=0x69 n=0x6e g=0x67），保证同一实例上多个进程/多个副本
 // 之间的迁移互斥：并发执行时后到者会等待，而不是撞上“relation already exists”。
-const migrationLockKey int64 = 0x7469616e7368
+const migrationLockKey int64 = 0x646974696e67
 
 // migrationNamePattern 规定迁移文件名必须是 NNNN_名称.sql：
 // 4 位零填充数字 + 下划线 + 名称。零填充保证字典序与版本序一致。

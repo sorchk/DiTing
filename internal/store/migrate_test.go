@@ -7,7 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/tianshu/tianshu/internal/testsupport"
+	"github.com/diting/diting/internal/testsupport"
 )
 
 // TestMigrate_CreatesAuthTables 断言迁移 0001 建出了认证与审计相关的全部表。

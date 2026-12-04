@@ -1,4 +1,4 @@
-天枢 (TianShu) 本地漏洞情报站 产品需求文档 (PRD)
+谛听 (DiTing) 本地漏洞情报站 产品需求文档 (PRD)
 
     版本: v2.1
     状态: 技术栈锁定 / 待开发
@@ -7,7 +7,7 @@
 
 1. 产品概述
 
-    产品名称: 天枢 (TianShu) - 本地漏洞情报站
+    产品名称: 谛听 (DiTing) - 本地漏洞情报站
 
     产品定位: 纯本地化部署、多用户受控访问、以工程确定性为核心的开源漏洞情报聚合与检索系统。
 
@@ -41,7 +41,7 @@ Passkey 认证	P1	基于 WebAuthn。支持两种模式：①作为第二因子�
 功能点	优先级	描述与验收标准
 Streamable HTTP 传输	P0	自研实现，对齐 MCP 2026-07-28 规范：单端点 POST /mcp，无 Mcp-Session-Id，无独立 GET 流，无 initialize 握手。协议版本与客户端能力通过请求体 _meta 携带。
 协议版本协商	P0	支持 MCP-Protocol-Version 头校验（值必须与 _meta 中 io.modelcontextprotocol/protocolVersion 一致，不一致返回 400 HeaderMismatch）。实现 server/discover 端点供客户端探测服务端能力。
-JSON 响应优先	P0	M1 阶段仅实现 JSON 响应模式（Content-Type: application/json）。SSE 流式响应作为 P2 可选增强，因天枢查询场景无长耗时进度上报需求。
+JSON 响应优先	P0	M1 阶段仅实现 JSON 响应模式（Content-Type: application/json）。SSE 流式响应作为 P2 可选增强，因谛听查询场景无长耗时进度上报需求。
 安全中间件	P0	① Origin 白名单校验（无效则 403）；② MCP-Protocol-Version 校验；③ Bearer Token JWT 验证（签名 + 过期 + 提取 user_id 注入上下文）；④ 服务端绑定 127.0.0.1。
 工具审计	P1	每次 MCP Tool 调用记录 user_id、工具名、参数摘要、响应耗时。日志写入 PostgreSQL audit_logs 表。
 降级信号	P0	Tool 响应 _meta 字段包含：enhancement_status（none/embedding/embedding_rerank）、degraded（bool）、degraded_reason（string/null）、transport（如 streamable_http/2026-07-28）。
@@ -55,7 +55,7 @@ Gin 桥接	P0	MCP handler 实现 http.Handler 接口，通过 gin.WrapH 挂载�
 层级	指定技术	集成要点与边界
 后端框架	Go + Gin	业务路由使用 Gin。MCP handler 实现 http.Handler，通过 gin.WrapH 桥接，不将 MCP 逻辑写入 Gin Context。
 MCP 传输	自研 Streamable HTTP	对齐 2026-07-28 无状态规范。抽象层接口为 HandleJSONRPC(ctx, req) (*JSONRPCResponse, error)，传输细节（JSON/SSE 响应决策）在 HTTP 层处理。
-Passkey	github.com/go-passkeys/go-passkeys	无外部依赖，仅做 relying party 侧凭证验证。RelyingParty{ID: "tianshu.local", Origin: "http://localhost:8080"}（按部署地址调整）。RP ID 与 Origin 必须与实际访问地址严格一致。
+Passkey	github.com/go-passkeys/go-passkeys	无外部依赖，仅做 relying party 侧凭证验证。RelyingParty{ID: "diting.local", Origin: "http://localhost:8080"}（按部署地址调整）。RP ID 与 Origin 必须与实际访问地址严格一致。
 TOTP	github.com/pquerna/otp	标准 TOTP 实现。secret 使用 AES-GCM 加密后存储（密钥来自 OTP_ENCRYPTION_KEY 环境变量）。
 密码哈希	golang.org/x/crypto/argon2	Argon2id，参数：time=3, memory=64MB, threads=4。
 JWT	github.com/golang-jwt/jwt/v5	MCP Bearer Token 签发与校验。Claims 含 user_id、exp、iat。
@@ -146,7 +146,7 @@ AUTH_SESSION_SECRET=<32+字节随机串>
 OTP_ENCRYPTION_KEY=<32字节hex>          # AES-GCM 密钥
 WEBAUTHN_RP_ID=localhost                 # 必须与浏览器地址栏域名一致
 WEBAUTHN_RP_ORIGIN=http://localhost:8080 # 必须与浏览器地址栏 origin 一致
-WEBAUTHN_RP_NAME=天枢
+WEBAUTHN_RP_NAME=谛听
 
 # MCP
 MCP_BIND_ADDR=127.0.0.1:8090

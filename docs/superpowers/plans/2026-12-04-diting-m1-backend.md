@@ -1,29 +1,31 @@
-# 天枢 M1 后端底座 Implementation Plan
+# 谛听 M1 后端底座 Implementation Plan
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use subagent-driven-development (recommended) or executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 交付天枢 M1 后端：可运行的 Go 服务（单端口 9191），含 PostgreSQL 迁移、四个漏洞源的 ETL、归一化与合并、纯工程检索、密码认证与会话、系统设置、以及自研 MCP（2026-07-28）服务端。
+**Goal:** 交付谛听 M1 后端：可运行的 Go 服务（单端口 9191），含 PostgreSQL 迁移、四个漏洞源的 ETL、归一化与合并、纯工程检索、密码认证与会话、系统设置、以及自研 MCP（2026-07-28）服务端。
 
-**Architecture:** 单进程单端口。`cmd/tianshu` 启动 Gin，`/api/v1/*` 走 REST handlers，`/mcp` 挂 `mcp.Handler`（实现 `http.Handler`，经 `gin.WrapH`），两者共用同一个 `search.Service` 与同一批 `internal/*` 领域服务。数据落 PostgreSQL 16 + pgvector，迁移为顺序 SQL 文件由进程启动时执行。
+**Architecture:** 单进程单端口。`cmd/diting` 启动 Gin，`/api/v1/*` 走 REST handlers，`/mcp` 挂 `mcp.Handler`（实现 `http.Handler`，经 `gin.WrapH`），两者共用同一个 `search.Service` 与同一批 `internal/*` 领域服务。数据落 PostgreSQL 16 + pgvector，迁移为顺序 SQL 文件由进程启动时执行。
 
 **Tech Stack:** Go 1.27（arm64）、Gin v1.10、pgx v5、golang.org/x/crypto（Argon2id）、golang.org/x/mod（semver）、PostgreSQL 16 + pgvector + pg_trgm。MCP 2026-07-28 **自研**，不使用官方 SDK。
 
-**Spec:** `docs/superpowers/specs/2026-12-04-tianshu-design.md`（PRD：`docs/DiTing-PRD.md`）
+**Spec:** `docs/superpowers/specs/2026-12-04-diting-design.md`（PRD：`docs/DiTing-PRD.md`）
 
 ---
 
 ## Global Constraints
 
-- 模块路径固定为 `github.com/tianshu/tianshu`。
+- 模块路径固定为 `github.com/diting/diting`。
 - Go 工具链在仓库内：`.toolchain/go`，每个 shell 先 `source .toolchain/env.sh`（提供 `PATH`、`GOPATH`、`GOMODCACHE`、`GOCACHE`）。Go 版本 1.27.4 linux/arm64。
-- 数据库：docker 容器 `tianshu-postgres`（`pgvector/pgvector:pg16`），`DATABASE_URL=postgres://tianshu:tianshu@127.0.0.1:5432/tianshu`。容器已启动并已建 `vector` + `pg_trgm` 扩展。
-- 集成测试一律用 `internal/testsupport` 在**独立 schema**（`tianshu_test_<随机>`）中跑，测试结束 drop schema；不得污染 `public` schema。
+- 数据库：docker 容器 `diting-postgres`（`pgvector/pgvector:pg16`），`DATABASE_URL=postgres://diting:diting@127.0.0.1:5432/diting`。容器已启动并已建 `vector` + `pg_trgm` 扩展。
+- 集成测试一律用 `internal/testsupport` 在**独立数据库**（同一 PostgreSQL 实例内的 `diting_test_<随机>`）中跑，测试结束 drop database；不得污染应用库 `diting` 的 `public` schema。
 - 依赖上限：本计划只允许 `github.com/gin-gonic/gin`、`github.com/jackc/pgx/v5`、`golang.org/x/crypto`、`golang.org/x/mod` 及其传递依赖。**禁止**引入 JWT 库（`golang-jwt/jwt/v5` 已从 PRD 移除）。
 - MCP 实现 2026-07-28 规范，**不实现** legacy `initialize` 兼容层（见 spec D3）。
-- MCP 认证用独立静态 Bearer Token（DB 管理、SHA-256 哈希），**不签发 JWT**；401 响应必须带 `WWW-Authenticate: Bearer realm="tianshu", error="invalid_token"`，且**不得**带 `resource_metadata`。
-- MCP `_meta` 降级信号键名必须带厂商前缀：`com.tianshu/enhancement-status`、`com.tianshu/degraded`、`com.tianshu/degraded-reason`、`com.tianshu/transport`；响应 `_meta` 必须含 `io.modelcontextprotocol/serverInfo`。
+- MCP 认证用独立静态 Bearer Token（DB 管理、SHA-256 哈希），**不签发 JWT**；401 响应必须带 `WWW-Authenticate: Bearer realm="diting", error="invalid_token"`，且**不得**带 `resource_metadata`。
+- MCP `_meta` 降级信号键名必须带厂商前缀：`com.diting/enhancement-status`、`com.diting/degraded`、`com.diting/degraded-reason`、`com.diting/transport`；响应 `_meta` 必须含 `io.modelcontextprotocol/serverInfo`。
 - 每个任务结束必须 `git commit`；提交信息用中文 `feat:`/`test:`/`fix:` 前缀风格。
 - 代码注释与文档用中文；标识符用英文。
+- 产品名统一为 **谛听 / DiTing**：中文用"谛听"，英文与标识符用 `DiTing` / `diting`（模块路径 `github.com/diting/diting`、二进制 `bin/diting`、MCP `_meta` 前缀 `com.diting/`、Bearer realm `diting`）。
+- 仓库约定（AGENTS.md）：文档与注释用中文；`CHANGELOG.md` 与 `README.md` 必须随功能同步更新（Task 16 首次创建，版本号 v0.1.0）；涉及数据库结构/数据的变更只允许作用在本项目自己的开发库与临时测试库上，且不得擅自改动其它数据库。
 - 每个任务只做它自己 `Files` 里列出的事，不顺手重构邻居。
 
 ---
@@ -47,11 +49,11 @@ go.mod / go.sum                       模块与依赖
 Makefile                              build / test / lint / migrate / bench 目标
 .env.example                          全部配置项示例（与 spec §13 一致）
 deploy/docker-compose.yml             PostgreSQL 16 + pgvector
-cmd/tianshu/main.go                   入口：serve / migrate 子命令
+cmd/diting/main.go                   入口：serve / migrate 子命令
 internal/config/config.go             配置加载与校验
 internal/store/store.go               pgxpool 连接
 internal/store/migrate.go             迁移执行器（embed FS + schema_migrations）
-internal/testsupport/postgres.go      集成测试的独立 schema 夹具
+internal/testsupport/postgres.go      集成测试的独立数据库夹具
 internal/domain/domain.go             领域模型
 internal/domain/ids.go                primary_id 回退链
 internal/etl/adapter.go               SourceAdapter / Cursor / Batch
@@ -94,7 +96,7 @@ docs/superpowers/plans/               本计划
 **Files:**
 - Create: `go.mod`, `Makefile`, `.env.example`, `deploy/docker-compose.yml`, `.gitignore` 追加
 - Create: `internal/config/config.go`, `internal/config/config_test.go`
-- Create: `cmd/tianshu/main.go`
+- Create: `cmd/diting/main.go`
 
 **Interfaces:**
 - Consumes: spec §13 配置清单
@@ -162,19 +164,19 @@ Expected: FAIL —— `undefined: LoadFromEnv`
 
 - [ ] **Step 3: 实现 `internal/config/config.go`**
 
-要点：只从环境变量读取（系统设置的 DB 覆盖属于 Task 14）；`BIND_ADDR` 默认 `127.0.0.1:9191`；`PUBLIC_ORIGIN` 默认 `http://localhost:9191`；`WEBAUTHN_RP_ID` 默认 `localhost`、`WEBAUTHN_RP_ORIGIN` 默认同 `PUBLIC_ORIGIN`、`WEBAUTHN_RP_NAME` 默认 `天枢`；`SESSION_TTL` 默认 `168h`；`MCP_ALLOWED_ORIGINS` 默认等于 `PUBLIC_ORIGIN`（逗号分隔多值）；`OTL...` 等时长用 `time.ParseDuration`；`OTP_ENCRYPTION_KEY` 支持 64 位 hex 或 32 字节明文，必须恰好 32 字节；校验失败的错误信息必须包含缺失/非法的变量名。
+要点：只从环境变量读取（系统设置的 DB 覆盖属于 Task 14）；`BIND_ADDR` 默认 `127.0.0.1:9191`；`PUBLIC_ORIGIN` 默认 `http://localhost:9191`；`WEBAUTHN_RP_ID` 默认 `localhost`、`WEBAUTHN_RP_ORIGIN` 默认同 `PUBLIC_ORIGIN`、`WEBAUTHN_RP_NAME` 默认 `谛听`；`SESSION_TTL` 默认 `168h`；`MCP_ALLOWED_ORIGINS` 默认等于 `PUBLIC_ORIGIN`（逗号分隔多值）；`OTL...` 等时长用 `time.ParseDuration`；`OTP_ENCRYPTION_KEY` 支持 64 位 hex 或 32 字节明文，必须恰好 32 字节；校验失败的错误信息必须包含缺失/非法的变量名。
 
-- [ ] **Step 4: 实现 `cmd/tianshu/main.go` 骨架**
+- [ ] **Step 4: 实现 `cmd/diting/main.go` 骨架**
 
 `main()` 目前只支持两个子命令：`serve`（打印将要使用的配置摘要后退出，标注 "not implemented yet"）与 `migrate`（调用 `store.Migrate`，Task 2 补）。参数解析用标准库 `flag`。`serve` 打印时**不得**打印 `OTP_ENCRYPTION_KEY` / `EMBEDDING_API_KEY` / `RERANK_API_KEY` 的值（只打印是否已配置）。
 
 - [ ] **Step 5: 写 `Makefile` / `.env.example` / `deploy/docker-compose.yml` / `.gitignore`**
 
-`Makefile` 目标：`build`（`go build -o bin/tianshu ./cmd/tianshu`）、`test`（`go test ./...`）、`lint`（`gofmt -l .` + `go vet ./...`）、`migrate`（`go run ./cmd/tianshu migrate`）、`bench`（`go test ./internal/search -run TestSearchP95 -bench=. -benchtime=1x`）。
+`Makefile` 目标：`build`（`go build -o bin/diting ./cmd/diting`）、`test`（`go test ./...`）、`lint`（`gofmt -l .` + `go vet ./...`）、`migrate`（`go run ./cmd/diting migrate`）、`bench`（`go test ./internal/search -run TestSearchP95 -bench=. -benchtime=1x`）。
 
 `.env.example` 与 spec §13 的配置清单逐项对应（键名完全一致），每项带注释。
 
-`deploy/docker-compose.yml`：`services.pg` = `pgvector/pgvector:pg16`，端口 `5432:5432`，环境变量 `POSTGRES_USER/PASSWORD/DB=tianshu`，`volumes: [pgdata:/var/lib/postgresql/data]`，`healthcheck` 用 `pg_isready`。
+`deploy/docker-compose.yml`：`services.pg` = `pgvector/pgvector:pg16`，端口 `5432:5432`，环境变量 `POSTGRES_USER/PASSWORD/DB=diting`，`volumes: [pgdata:/var/lib/postgresql/data]`，`healthcheck` 用 `pg_isready`。
 
 `.gitignore` 追加：`.env`、`bin/`、`dist/`、`web/out/`、`web/.next/`、`web/node_modules/`、`*.log`。
 
@@ -185,7 +187,7 @@ Expected: 测试 PASS；`gofmt -l` 无输出。
 
 - [ ] **Step 7: 初始化 Go 模块并提交**
 
-Run: `source .toolchain/env.sh && go mod init github.com/tianshu/tianshu && go mod tidy && git add -A && git commit -m "feat: 工程底座——模块、配置加载与校验、Makefile 与 compose"`
+Run: `source .toolchain/env.sh && go mod init github.com/diting/diting && go mod tidy && git add -A && git commit -m "feat: 工程底座——模块、配置加载与校验、Makefile 与 compose"`
 Expected: 提交成功。
 
 ---
@@ -196,7 +198,7 @@ Expected: 提交成功。
 - Create: `internal/store/store.go`, `internal/store/migrate.go`, `internal/store/migrate_test.go`
 - Create: `internal/testsupport/postgres.go`
 - Create: `internal/store/migrations/0001_auth.sql`
-- Create: `cmd/tianshu/main.go`（补 `migrate` 子命令真正实现）
+- Create: `cmd/diting/main.go`（补 `migrate` 子命令真正实现）
 
 **Interfaces:**
 - Consumes: `config.Config.DatabaseURL`；spec §6.1 DDL
@@ -208,7 +210,7 @@ Expected: 提交成功。
   ```
   ```go
   package testsupport
-  func NewTestDB(t *testing.T) *pgxpool.Pool  // 建独立 schema 并设为 search_path，测试结束自动 drop
+  func NewTestDB(t *testing.T) *pgxpool.Pool  // 建独立数据库并在其中跑迁移，测试结束自动 drop database
   ```
   迁移记录表：`schema_migrations(version TEXT PRIMARY KEY, checksum TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`。
 
@@ -238,16 +240,18 @@ Expected: FAIL —— `undefined: testsupport.NewTestDB` / `undefined: Migrate`
 
 - [ ] **Step 3: 实现 `internal/testsupport/postgres.go`**
 
-`NewTestDB` 行为：从环境变量 `DATABASE_URL` 读取（缺省 `postgres://tianshu:tianshu@127.0.0.1:5432/tianshu`）；若不可连接则 `t.Skip("需要 PostgreSQL")`；连接后 `CREATE SCHEMA tianshu_test_<pid>_<unixnano>`；把该 schema 放进连接的 `search_path`（`pgxpool` 的 `AfterConnect` 里执行 `SET search_path TO <schema>, public`）；`t.Cleanup` 里 `DROP SCHEMA ... CASCADE` 并关闭 pool。
+`NewTestDB` 行为：从环境变量 `DATABASE_URL` 读取（缺省 `postgres://diting:diting@127.0.0.1:5432/diting`）；若不可连接则 `t.Skip("需要 PostgreSQL")`；**在同一个 PostgreSQL 实例内新建独立数据库** `diting_test_<pid>_<unixnano>`（用维护库 `postgres` 连上去执行 `DROP DATABASE IF EXISTS` + `CREATE DATABASE`），再连到该测试库，在其中 `CREATE EXTENSION IF NOT EXISTS vector` 与 `CREATE EXTENSION IF NOT EXISTS pg_trgm`（扩展只装在这个测试库里），随后在测试库上跑迁移；`t.Cleanup` 里先关 pool 再 `DROP DATABASE`。
 
-**注意**：`schema_migrations`、`vector`、`pg_trgm` 扩展安装在 `public` schema 下（扩展是全库级的），因此 `search_path` 里必须保留 `public`。
+**为什么用独立数据库而不是独立 schema**（评审裁定）：schema 隔离下 `search_path` 必须含 `public` 才能解析 `vector`/`pg_trgm` 类型，于是表名拼错会静默落到应用库的 `public` 表上（评审 Task 2 发现的真实风险）。独立数据库让测试与 `public` 完全隔离，扩展也只需装一次且不会在 `DROP SCHEMA CASCADE` 时被连带删除。
+
+**注意**：迁移文件里创建扩展时必须写 `CREATE EXTENSION IF NOT EXISTS <ext> WITH SCHEMA public;`（显式指定 schema），避免扩展被装进 `search_path` 的第一个 schema。
 
 - [ ] **Step 4: 实现 `internal/store/store.go` 与 `internal/store/migrate.go`**
 
 `Open`：pgxpool，连接池默认 `MaxConns = 10`，`ping` 一次确认连通。
 
 `Migrate`：
-1. `//go:embed ../../migrations/*.sql` —— 注意 embed 不能用 `..`，因此迁移文件必须放在**可被 embed 的目录内**。**做法**：把 SQL 放在 `internal/store/migrations/*.sql`，并保留 `migrations/` 顶层目录作为**人读副本**不是好方案。**最终决定**：迁移文件只放 `internal/store/migrations/NNNN_*.sql`，仓库顶层不保留 `migrations/` 目录；`Makefile` 的 migrate 目标调用 `go run ./cmd/tianshu migrate`。
+1. `//go:embed ../../migrations/*.sql` —— 注意 embed 不能用 `..`，因此迁移文件必须放在**可被 embed 的目录内**。**做法**：把 SQL 放在 `internal/store/migrations/*.sql`，并保留 `migrations/` 顶层目录作为**人读副本**不是好方案。**最终决定**：迁移文件只放 `internal/store/migrations/NNNN_*.sql`，仓库顶层不保留 `migrations/` 目录；`Makefile` 的 migrate 目标调用 `go run ./cmd/diting migrate`。
 2. 读取全部 `*.sql`，按文件名（`0001_auth.sql` → 版本 `0001_auth`）升序。
 3. 对每个未应用版本：单事务执行 → 校验和（SHA-256 of 文件内容）写入 `schema_migrations` → commit。
 4. 已应用版本若校验和与记录不符 → 返回错误，错误信息含 `checksum` 与版本名。
@@ -264,13 +268,13 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm;
 
 `users` 必须包含 `role`、`is_active`、`failed_login_attempts`、`locked_until`、`must_change_password`、`last_login_at`；`audit_logs` 必须包含 `mcp_token_id`、`ip` 与三个索引。
 
-- [ ] **Step 6: 补 `cmd/tianshu/main.go` 的 `migrate` 子命令**
+- [ ] **Step 6: 补 `cmd/diting/main.go` 的 `migrate` 子命令**
 
 `migrate`：读配置 → `store.Open` → `store.Migrate` → 打印"已应用 N 个迁移" → 退出码 0；失败打印错误并退出码 1。
 
 - [ ] **Step 7: 运行测试确认通过**
 
-Run: `source .toolchain/env.sh && go test ./internal/store/ && go run ./cmd/tianshu migrate && go run ./cmd/tianshu migrate`
+Run: `source .toolchain/env.sh && go test ./internal/store/ && go run ./cmd/diting migrate && go run ./cmd/diting migrate`
 Expected: 测试 PASS；两次 migrate 分别输出"已应用 1 个迁移"与"已应用 0 个迁移"。
 
 - [ ] **Step 8: 提交**
@@ -857,8 +861,8 @@ Expected: FAIL
 
 内容必须包含（这是 PRD 要求的 M1 调研任务）：
 - CNNVD 公开数据的获取方式与**是否需要人工申请/密钥**的结论；
-- 若不可自动获取，明确降级方案（半自动导入：管理员上传 XML 文件，CLI `tianshu import cnnvd <file>`）；
-- 字段映射表（源字段 → 天枢字段）。
+- 若不可自动获取，明确降级方案（半自动导入：管理员上传 XML 文件，CLI `diting import cnnvd <file>`）；
+- 字段映射表（源字段 → 谛听字段）。
 
 - [ ] **Step 5: 运行测试确认通过**
 
@@ -981,7 +985,7 @@ Expected: 提交成功。
 
 - [ ] **Step 1: 写失败的测试**
 
-`service_test.go`（集成测试，用 testsupport 独立 schema）：
+`service_test.go`（集成测试，用 testsupport 独立数据库）：
 
 ```go
 func TestSearch_BySoftwareNameAndVersion(t *testing.T) {
@@ -1058,7 +1062,7 @@ Expected: 提交成功。
 - Create: `internal/audit/recorder.go`, `internal/audit/recorder_test.go`
 - Create: `internal/api/middleware.go`, `internal/api/handlers_auth.go`, `internal/api/handlers_users.go`
 - Create: `internal/api/api_test.go`
-- Modify: `cmd/tianshu/main.go`（`serve` 子命令装配 router）
+- Modify: `cmd/diting/main.go`（`serve` 子命令装配 router）
 
 **Interfaces:**
 - Consumes: `config.Config`、`store` 迁移、`audit`
@@ -1111,7 +1115,7 @@ func TestHashPassword_Verify(t *testing.T) {
 func TestSetupAndLoginFlow(t *testing.T) {
     // POST /api/v1/setup 带正确 bootstrap token → 201，创建 admin
     // 缺 token → 403
-    // POST /api/v1/auth/login 正确密码 → 200 + Set-Cookie tianshu_session
+    // POST /api/v1/auth/login 正确密码 → 200 + Set-Cookie diting_session
     // GET /api/v1/auth/me 带 cookie → 200 且 username 正确
     // POST /api/v1/auth/logout → 之后 /auth/me → 401
 }
@@ -1125,7 +1129,7 @@ func TestAdminOnlyForUsersAPI(t *testing.T) {
     // 普通用户调 GET /api/v1/users → 403
 }
 func TestCSRFHeaderRequired(t *testing.T) {
-    // 带 cookie 但缺 X-TianShu-Request → 403
+    // 带 cookie 但缺 X-DiTing-Request → 403
 }
 ```
 
@@ -1148,16 +1152,16 @@ Expected: FAIL
 
 - [ ] **Step 6: 实现 `internal/api`**
 
-- `middleware.go`：`SessionMiddleware`（读 `tianshu_session` cookie → `Resolve` → 注入 `*auth.Session` 与 `*domain/user`）；`RequireAdmin`；`CSRF`（写方法要求 `Origin` 或 `Referer` 等于 `cfg.PublicOrigin`，且带 `X-TianShu-Request: 1`）。
+- `middleware.go`：`SessionMiddleware`（读 `diting_session` cookie → `Resolve` → 注入 `*auth.Session` 与 `*domain/user`）；`RequireAdmin`；`CSRF`（写方法要求 `Origin` 或 `Referer` 等于 `cfg.PublicOrigin`，且带 `X-DiTing-Request: 1`）。
 - `handlers_auth.go`：
   - `POST /setup`：仅当 `users` 为空；必须带 `X-Setup-Token` 头或 body 字段 `bootstrap_token`，与 `cfg.SetupToken` 比对（未配置时读环境生成或拒绝）；成功创建首个 admin（role=admin），写审计 `auth.login` 不写，写 `user.create`。
-  - `POST /auth/login`：查用户（不存在或密码错 → 统一 401 + 写审计 `auth.login` detail{failed:true}）；成功 → 写 `users.last_login_at`、清零失败计数、创建会话（`auth_level="password"`）、写 cookie `tianshu_session`（`HttpOnly`、`SameSite=Lax`、`Path=/`、`Secure` 取 `cfg.SessionCookieSecure`、`MaxAge` = TTL）、写审计 `auth.login`。
+  - `POST /auth/login`：查用户（不存在或密码错 → 统一 401 + 写审计 `auth.login` detail{failed:true}）；成功 → 写 `users.last_login_at`、清零失败计数、创建会话（`auth_level="password"`）、写 cookie `diting_session`（`HttpOnly`、`SameSite=Lax`、`Path=/`、`Secure` 取 `cfg.SessionCookieSecure`、`MaxAge` = TTL）、写审计 `auth.login`。
   - `POST /auth/logout`：撤销当前会话。
   - `GET /auth/me`：返回 `{id, username, display_name, email, role, must_change_password, otp_enabled}`。
 - `handlers_users.go`：`GET /users`（admin）、`POST /users`（admin，body `{username, password, display_name, email, role}`，密码强度 ≥8 位）、`PATCH /users/{id}`（admin，可改 `display_name`/`email`/`role`/`is_active`；禁用时撤销其全部会话）。
 - 错误体统一 `{"error":{"code":"...","message":"..."}}`。
 
-- [ ] **Step 7: 实现 `cmd/tianshu/main.go` 的 serve 装配**
+- [ ] **Step 7: 实现 `cmd/diting/main.go` 的 serve 装配**
 
 `serve`：`config.Load()` → `store.Open` → `store.Migrate` → 构造 `SessionManager`、`audit.Recorder` → `api.NewRouter` → `http.Server{Addr: cfg.BindAddr}` + 优雅退出（SIGINT/SIGTERM）。当前 `/api/v1/vulnerabilities/search` 可返回 501（Task 14 再接）。
 
@@ -1288,7 +1292,7 @@ Expected: 提交成功。
 - Create: `internal/mcp/tools.go`, `internal/mcp/tools_test.go`
 - Create: `internal/mcp/meta.go`
 - Create: `internal/api/handlers_search.go`（REST 检索，复用 `search.Service`）
-- Modify: `cmd/tianshu/main.go`（挂 `/mcp`）
+- Modify: `cmd/diting/main.go`（挂 `/mcp`）
 
 **Interfaces:**
 - Consumes: `search.Service`、`audit.Recorder`、`mcp_tokens` 表
@@ -1355,7 +1359,7 @@ func TestServeHTTP_BodyTooLarge(t *testing.T) {
     // 1 MiB+ 的 body → 413
 }
 func TestServeHTTP_Unauthorized(t *testing.T) {
-    // 缺 Authorization → 401，响应头 WWW-Authenticate == `Bearer realm="tianshu", error="invalid_token"`，且不含 resource_metadata  ← Review Focus 第 5 条
+    // 缺 Authorization → 401，响应头 WWW-Authenticate == `Bearer realm="diting", error="invalid_token"`，且不含 resource_metadata  ← Review Focus 第 5 条
 }
 ```
 
@@ -1366,7 +1370,7 @@ func TestHandleJSONRPC_Discover(t *testing.T) {
     // result.resultType == "complete"
     // result.supportedVersions == ["2026-07-28"]
     // result.capabilities 含 tools
-    // result._meta["io.modelcontextprotocol/serverInfo"].name == "tianshu"
+    // result._meta["io.modelcontextprotocol/serverInfo"].name == "diting"
 }
 func TestHandleJSONRPC_ToolsList(t *testing.T) {
     // 两个工具：search_vulnerabilities、get_vulnerability
@@ -1374,7 +1378,7 @@ func TestHandleJSONRPC_ToolsList(t *testing.T) {
 }
 func TestHandleJSONRPC_ToolsCall(t *testing.T) {
     // 返回 result.resultType=="complete"、content 含一段 TextContent(JSON)、structuredContent 存在
-    // result._meta 含 com.tianshu/enhancement-status / degraded / degraded-reason / transport
+    // result._meta 含 com.diting/enhancement-status / degraded / degraded-reason / transport
 }
 func TestHandleJSONRPC_ToolsCallInvalidParams(t *testing.T) {
     // 缺必填参数 → code == -32602
@@ -1391,7 +1395,7 @@ Expected: FAIL
 
 - [ ] **Step 3: 实现 `internal/mcp/jsonrpc.go`**
 
-`HandleJSONRPC` 分发：`server/discover`、`tools/list`、`tools/call`；其余方法 → `-32601`（HTTP 层再映射成 404）。所有成功结果都带 `resultType: "complete"` 与 `_meta`（含 `io.modelcontextprotocol/serverInfo` 与 `com.tianshu/*`）。请求必须带 `_meta` 的 `io.modelcontextprotocol/protocolVersion` 与 `clientCapabilities`，缺失 → `-32602` + HTTP 400。
+`HandleJSONRPC` 分发：`server/discover`、`tools/list`、`tools/call`；其余方法 → `-32601`（HTTP 层再映射成 404）。所有成功结果都带 `resultType: "complete"` 与 `_meta`（含 `io.modelcontextprotocol/serverInfo` 与 `com.diting/*`）。请求必须带 `_meta` 的 `io.modelcontextprotocol/protocolVersion` 与 `clientCapabilities`，缺失 → `-32602` + HTTP 400。
 
 `tools/call` 的 `structuredContent` 必须符合 `outputSchema`；同时按规范在 `content` 里放一份序列化 JSON 的 TextContent。
 
@@ -1400,7 +1404,7 @@ Expected: FAIL
 ```go
 func ServerMeta(name, version string) map[string]any   // io.modelcontextprotocol/serverInfo
 func EnhancementMeta(status string, degraded bool, reason string) map[string]any
-// com.tianshu/enhancement-status, com.tianshu/degraded, com.tianshu/degraded-reason, com.tianshu/transport="streamable_http/2026-07-28"
+// com.diting/enhancement-status, com.diting/degraded, com.diting/degraded-reason, com.diting/transport="streamable_http/2026-07-28"
 ```
 
 - [ ] **Step 5: 实现 `internal/mcp/transport.go`**
@@ -1453,7 +1457,7 @@ func EnhancementMeta(status string, degraded bool, reason string) map[string]any
 
 `POST /api/v1/vulnerabilities/search` 请求体与工具入参一致，响应 `{items,total,page,page_size,enhancement_status,degraded,degraded_reason}`；`GET /api/v1/vulnerabilities/{id}` 返回详情。
 
-`cmd/tianshu/main.go`：`r := api.NewRouter(deps)` 后 `r.Any("/mcp", gin.WrapH(mcp.NewHandler(deps)))`。
+`cmd/diting/main.go`：`r := api.NewRouter(deps)` 后 `r.Any("/mcp", gin.WrapH(mcp.NewHandler(deps)))`。
 
 - [ ] **Step 9: 运行测试确认通过**
 
@@ -1472,6 +1476,7 @@ Expected: 提交成功。
 **Files:**
 - Create: `internal/api/smoke_test.go`
 - Create: `docs/README-dev.md`
+- Create: `CHANGELOG.md`（新建，维护变更日志）
 - Modify: `README.md`（新建，说明如何跑起来）
 
 **Interfaces:**
@@ -1489,7 +1494,7 @@ func TestEndToEnd_SearchThroughRESTAndMCP(t *testing.T) {
     // 3. 启动 router + mcp handler
     // 4. admin setup + 登录拿 cookie
     // 5. REST 搜索 "nginx" → 命中
-    // 6. 创建 MCP token（直接插库），用 Bearer 调 tools/call search_vulnerabilities → 同样命中，且 _meta 含 com.tianshu/degraded
+    // 6. 创建 MCP token（直接插库），用 Bearer 调 tools/call search_vulnerabilities → 同样命中，且 _meta 含 com.diting/degraded
 }
 ```
 
@@ -1502,9 +1507,21 @@ Expected: FAIL（若前面任务未完成会 panic/失败，按报错定位修�
 
 只做让端到端路径贯通所需的最小改动，不新增功能。
 
-- [ ] **Step 4: 写 `README.md` 与 `docs/README-dev.md`**
+- [ ] **Step 4: 写 `README.md`、`CHANGELOG.md` 与 `docs/README-dev.md`**
 
-README.md：项目简介、架构图（抄 spec §5）、依赖（Go 1.27、PostgreSQL 16+pgvector）、快速开始（`docker compose -f deploy/docker-compose.yml up -d` → `make migrate` → `make build` → `./bin/tianshu serve`）、默认端口 9191、bootstrap token 用法。
+README.md：项目简介、架构图（抄 spec §5）、依赖（Go 1.27、PostgreSQL 16+pgvector）、快速开始（`docker compose -f deploy/docker-compose.yml up -d` → `make migrate` → `make build` → `./bin/diting serve`）、默认端口 9191、bootstrap token 用法。
+
+CHANGELOG.md：按仓库约定（AGENTS.md §6）用 markdown 维护，格式为：
+
+```md
+### v0.1.0  2026-12-04
+摘要
+1. 添加了什么功能
+2. 修复了什么问题
+3. 修改或优化了那些东西
+```
+
+本计划范围为 M1 后端底座，对应版本号 **v0.1.0**（首版；不写主版本号升级）。
 
 docs/README-dev.md：开发环境说明（`.toolchain/env.sh`、数据库连接串、跑测试方式、MCP Inspector 手工验证步骤）。
 

@@ -1,4 +1,4 @@
-// Command tianshu 是天枢本地漏洞情报站的服务端可执行文件。
+// Command diting 是谛听本地漏洞情报站的服务端可执行文件。
 package main
 
 import (
@@ -10,15 +10,15 @@ import (
 	"os"
 	"strings"
 
-	"github.com/tianshu/tianshu/internal/config"
-	"github.com/tianshu/tianshu/internal/store"
+	"github.com/diting/diting/internal/config"
+	"github.com/diting/diting/internal/store"
 )
 
-const usageText = `天枢 tianshu —— 本地漏洞情报站
+const usageText = `谛听 diting —— 本地漏洞情报站
 
 用法：
-  tianshu serve     启动 HTTP 服务（尚未实现）
-  tianshu migrate   执行数据库迁移
+  diting serve     启动 HTTP 服务（尚未实现）
+  diting migrate   执行数据库迁移
 
 配置全部来自环境变量，参见 .env.example 与设计文档 §13。
 `
@@ -68,7 +68,7 @@ func runServe() error {
 		return fmt.Errorf("配置校验失败：%w", err)
 	}
 
-	fmt.Println("将使用以下配置启动天枢：")
+	fmt.Println("将使用以下配置启动谛听：")
 	printSummary(cfg)
 	fmt.Println()
 	fmt.Println("serve: not implemented yet")

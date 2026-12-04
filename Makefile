@@ -1,9 +1,9 @@
-BIN := bin/tianshu
-PKG := ./cmd/tianshu
+BIN := bin/diting
+PKG := ./cmd/diting
 
 .PHONY: build test lint migrate bench
 
-## build: 编译可执行文件到 bin/tianshu
+## build: 编译可执行文件到 bin/diting
 build:
 	go build -o $(BIN) $(PKG)
 
