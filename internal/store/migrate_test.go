@@ -153,6 +153,41 @@ func TestMigrate_CreatesVulnerabilityTables(t *testing.T) {
 	}
 }
 
+// TestMigrate_RecordsVulnSourcesNormalizedMigration 断言迁移记录表里
+// 明确包含 0004_vuln_sources_normalized 这一行（M-4）。
+//
+// 此前对 schema_migrations 的断言只统计总行数：迁移文件与其 docs 脚本
+// 同时被删掉时，行数断言会空转通过。这里锁定具体版本号，
+// 防止"迁移文件与 docs 脚本成对消失"这类回归被漏掉。
+func TestMigrate_RecordsVulnSourcesNormalizedMigration(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate 返回错误：%v", err)
+	}
+
+	const version = "0004_vuln_sources_normalized"
+	var rows int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM schema_migrations WHERE version=$1`, version).Scan(&rows); err != nil {
+		t.Fatalf("查询 schema_migrations 失败：%v", err)
+	}
+	if rows != 1 {
+		t.Fatalf("schema_migrations 中 %s 应恰好有 1 行，实际 %d 行", version, rows)
+	}
+
+	var complete int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM schema_migrations
+		WHERE version=$1 AND checksum <> '' AND applied_at IS NOT NULL`, version).Scan(&complete); err != nil {
+		t.Fatalf("查询 schema_migrations 失败：%v", err)
+	}
+	if complete != 1 {
+		t.Errorf("%s 的 checksum/applied_at 不完整", version)
+	}
+}
+
 // TestMigrate_CreatesEtlAndSettingsTables 断言迁移 0003 建出了 ETL 状态、
 // 向量队列、系统设置与导出模板表（设计文档 §6.3 / §6.7 / §6.8）。
 func TestMigrate_CreatesEtlAndSettingsTables(t *testing.T) {
@@ -770,6 +805,7 @@ func TestDocsDbScripts_MatchMigrations(t *testing.T) {
 		"../../docs/db/2026-12-04-v0.1.0-init-schema.sql",
 		"../../docs/db/2026-12-04-v0.1.0-vulnerabilities.sql",
 		"../../docs/db/2026-12-04-v0.1.0-etl-settings.sql",
+		"../../docs/db/2026-12-04-v0.1.0-vuln-sources-normalized.sql",
 	}
 	for _, path := range scripts {
 		body := docsScriptBody(t, path)
@@ -866,6 +902,7 @@ func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
 		"../../docs/db/2026-12-04-v0.1.0-init-schema.sql",
 		"../../docs/db/2026-12-04-v0.1.0-vulnerabilities.sql",
 		"../../docs/db/2026-12-04-v0.1.0-etl-settings.sql",
+		"../../docs/db/2026-12-04-v0.1.0-vuln-sources-normalized.sql",
 	}
 	for _, path := range scripts {
 		if _, err := pool.Exec(ctx, docsScriptBody(t, path)); err != nil {
@@ -888,13 +925,17 @@ func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
 		}
 	}
 
-	// 迁移记录应已被补记。
+	// 迁移记录应已被补记（数量与迁移文件数一致）。
 	var applied int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&applied); err != nil {
 		t.Fatalf("统计 schema_migrations 失败：%v", err)
 	}
-	if applied != 3 {
-		t.Errorf("schema_migrations 应有 3 条记录，实际 %d", applied)
+	migrations, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("加载迁移文件失败：%v", err)
+	}
+	if applied != len(migrations) {
+		t.Errorf("schema_migrations 应有 %d 条记录，实际 %d", len(migrations), applied)
 	}
 }
 

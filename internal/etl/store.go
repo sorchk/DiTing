@@ -1,0 +1,1117 @@
+package etl
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/diting/diting/internal/domain"
+)
+
+// snapshotVersion 是归一化快照的格式版本。
+//
+// 快照是"来源记录归一化之后"的显式结构体（不修改 domain.SourceRecord，
+// 因此不给 domain 类型加 json tag）。结构发生不兼容变更时必须递增版本号，
+// 以便后续能识别旧版本快照。
+const snapshotVersion = 1
+
+// ErrEmptyPrimaryID 表示来源记录没有任何可用的主键候选。
+//
+// 该记录必须被跳过：vulnerabilities.primary_id 是 NOT NULL UNIQUE，
+// 插入空串既违反语义，也会抢占唯一键。
+var ErrEmptyPrimaryID = errors.New("empty primary_id")
+
+// ErrEmptySourceID 表示来源记录缺少源内 ID。
+//
+// 唯一键 UNIQUE (source, source_id) 决定了空串同样只能对应一条明细行，
+// 继续写入会让后到的记录覆盖别的漏洞的明细，因此按失败处理。
+var ErrEmptySourceID = errors.New("empty source_id")
+
+// ---------------------------------------------------------------------------
+// 归一化快照 DTO
+// ---------------------------------------------------------------------------
+
+// sourceSnapshot 是写入 vulnerability_sources.normalized 的归一化快照。
+//
+// 所有 status / severity / source / vendor / product 取值都在构造时
+// 经 domain.Normalize* 归一为小写规范值，与数据库 CHECK 约束口径一致。
+type sourceSnapshot struct {
+	// Version 快照格式版本。
+	Version int `json:"version"`
+	// Source 归一化来源标识。
+	Source string `json:"source"`
+	// SourceID 源内 ID。
+	SourceID string `json:"source_id"`
+	// Status 该记录的有效状态（已归一化；未声明时为空串）。
+	Status string `json:"status"`
+	// Vulnerability 归一化后的漏洞字段。
+	Vulnerability snapshotVulnerability `json:"vulnerability"`
+	// Affected 归一化后的受影响产品。
+	Affected []snapshotAffected `json:"affected"`
+}
+
+// snapshotVulnerability 是快照中的漏洞字段部分。
+type snapshotVulnerability struct {
+	PrimaryID      string     `json:"primary_id"`
+	VulnType       string     `json:"vuln_type"`
+	CWEIDs         []string   `json:"cwe_ids"`
+	Title          string     `json:"title"`
+	Description    string     `json:"description"`
+	Severity       string     `json:"severity"`
+	CVSSv3Score    *float64   `json:"cvss_v3_score"`
+	CVSSv3Vector   string     `json:"cvss_v3_vector"`
+	CVSSv4Score    *float64   `json:"cvss_v4_score"`
+	CVSSv4Vector   string     `json:"cvss_v4_vector"`
+	PublishedAt    *time.Time `json:"published_at"`
+	ModifiedAt     *time.Time `json:"modified_at"`
+	IsDomesticOnly bool       `json:"is_domestic_only"`
+	Status         string     `json:"status"`
+	RefURLs        []string   `json:"ref_urls"`
+	SourcePriority int        `json:"source_priority"`
+}
+
+// snapshotAffected 是快照中的受影响产品部分。
+type snapshotAffected struct {
+	Source                string `json:"source"`
+	Vendor                string `json:"vendor"`
+	Product               string `json:"product"`
+	ProductDisplay        string `json:"product_display"`
+	Ecosystem             string `json:"ecosystem"`
+	CPE                   string `json:"cpe"`
+	RangeKind             string `json:"range_kind"`
+	VersionStart          string `json:"version_start"`
+	VersionStartExclusive bool   `json:"version_start_exclusive"`
+	VersionEnd            string `json:"version_end"`
+	VersionEndInclusive   bool   `json:"version_end_inclusive"`
+	VersionExact          string `json:"version_exact"`
+	LastAffected          string `json:"last_affected"`
+	VersionRangeRaw       string `json:"version_range_raw"`
+}
+
+// newSnapshot 由来源记录构造归一化快照。
+//
+// 关键不变量：
+//   - status / severity 经 domain.NormalizeStatus / domain.NormalizeSeverity 归一，
+//     否则真实数据里的 "REJECTED"、"HIGH" 会撞上数据库 CHECK 约束；
+//   - source / vendor / product 经 domain.NormalizeSource / NormalizeVendor /
+//     NormalizeProduct 归一，与唯一键口径一致；
+//   - 受影响产品统一走 domain.EnsureVersionRangeRaw，保证 version_range_raw 非空。
+func newSnapshot(rec domain.SourceRecord) sourceSnapshot {
+	v := rec.Vulnerability
+	snap := sourceSnapshot{
+		Version:  snapshotVersion,
+		Source:   domain.NormalizeSource(rec.Source),
+		SourceID: strings.TrimSpace(rec.SourceID),
+		Status:   normalizeStatusValue(rec.EffectiveStatus()),
+		Vulnerability: snapshotVulnerability{
+			// 快照里的规范 ID 与库中落库值同口径（domain.NormalizePrimaryID），
+			// 后续从快照重建记录时不会因大小写差异产生第二个候选。
+			PrimaryID:      domain.NormalizePrimaryID(v.PrimaryID),
+			VulnType:       strings.TrimSpace(v.VulnType),
+			CWEIDs:         trimNonEmpty(v.CWEIDs),
+			Title:          strings.TrimSpace(v.Title),
+			Description:    strings.TrimSpace(v.Description),
+			Severity:       domain.NormalizeSeverity(string(v.Severity)),
+			CVSSv3Score:    cloneFloatPtr(v.CVSSv3Score),
+			CVSSv3Vector:   strings.TrimSpace(v.CVSSv3Vector),
+			CVSSv4Score:    cloneFloatPtr(v.CVSSv4Score),
+			CVSSv4Vector:   strings.TrimSpace(v.CVSSv4Vector),
+			PublishedAt:    cloneTimePtr(v.PublishedAt),
+			ModifiedAt:     cloneTimePtr(v.ModifiedAt),
+			IsDomesticOnly: v.IsDomesticOnly,
+			Status:         normalizeStatusValue(v.Status),
+			RefURLs:        trimNonEmpty(v.RefURLs),
+			SourcePriority: rec.SourcePriority,
+		},
+		Affected: make([]snapshotAffected, 0, len(rec.Affected)),
+	}
+	for _, p := range rec.Affected {
+		p = domain.EnsureVersionRangeRaw(p)
+		snap.Affected = append(snap.Affected, snapshotAffected{
+			Source:                p.Source,
+			Vendor:                p.Vendor,
+			Product:               p.Product,
+			ProductDisplay:        strings.TrimSpace(p.ProductDisplay),
+			Ecosystem:             strings.TrimSpace(p.Ecosystem),
+			CPE:                   strings.TrimSpace(p.CPE),
+			RangeKind:             normalizeRangeKind(p.RangeKind),
+			VersionStart:          strings.TrimSpace(p.VersionStart),
+			VersionStartExclusive: p.VersionStartExclusive,
+			VersionEnd:            strings.TrimSpace(p.VersionEnd),
+			VersionEndInclusive:   p.VersionEndInclusive,
+			VersionExact:          strings.TrimSpace(p.VersionExact),
+			LastAffected:          strings.TrimSpace(p.LastAffected),
+			VersionRangeRaw:       p.VersionRangeRaw,
+		})
+	}
+	return snap
+}
+
+// toRecord 把快照还原为来源记录，供后续合并使用。
+func (s sourceSnapshot) toRecord() domain.SourceRecord {
+	rec := domain.SourceRecord{
+		Source:         s.Source,
+		SourceID:       s.SourceID,
+		Status:         domain.Status(s.Status),
+		SourcePriority: s.Vulnerability.SourcePriority,
+		Vulnerability: domain.Vulnerability{
+			PrimaryID:      s.Vulnerability.PrimaryID,
+			VulnType:       s.Vulnerability.VulnType,
+			CWEIDs:         append([]string(nil), s.Vulnerability.CWEIDs...),
+			Title:          s.Vulnerability.Title,
+			Description:    s.Vulnerability.Description,
+			Severity:       domain.Severity(s.Vulnerability.Severity),
+			CVSSv3Score:    cloneFloatPtr(s.Vulnerability.CVSSv3Score),
+			CVSSv3Vector:   s.Vulnerability.CVSSv3Vector,
+			CVSSv4Score:    cloneFloatPtr(s.Vulnerability.CVSSv4Score),
+			CVSSv4Vector:   s.Vulnerability.CVSSv4Vector,
+			PublishedAt:    cloneTimePtr(s.Vulnerability.PublishedAt),
+			ModifiedAt:     cloneTimePtr(s.Vulnerability.ModifiedAt),
+			IsDomesticOnly: s.Vulnerability.IsDomesticOnly,
+			Status:         domain.Status(s.Vulnerability.Status),
+			RefURLs:        append([]string(nil), s.Vulnerability.RefURLs...),
+		},
+	}
+	for _, a := range s.Affected {
+		rec.Affected = append(rec.Affected, domain.AffectedProduct{
+			Source:                a.Source,
+			Vendor:                a.Vendor,
+			Product:               a.Product,
+			ProductDisplay:        a.ProductDisplay,
+			Ecosystem:             a.Ecosystem,
+			CPE:                   a.CPE,
+			RangeKind:             a.RangeKind,
+			VersionStart:          a.VersionStart,
+			VersionStartExclusive: a.VersionStartExclusive,
+			VersionEnd:            a.VersionEnd,
+			VersionEndInclusive:   a.VersionEndInclusive,
+			VersionExact:          a.VersionExact,
+			LastAffected:          a.LastAffected,
+			VersionRangeRaw:       a.VersionRangeRaw,
+		})
+	}
+	return rec
+}
+
+// normalizeStatusValue 归一化状态：空串保持空串（表示未声明），
+// 其余取值经 domain.NormalizeStatus 归一为 active/withdrawn/rejected。
+func normalizeStatusValue(s domain.Status) string {
+	if strings.TrimSpace(string(s)) == "" {
+		return ""
+	}
+	return domain.NormalizeStatus(string(s))
+}
+
+// normalizeRangeKind 归一化版本区间语义，取值与数据库 CHECK 约束一致。
+func normalizeRangeKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "semver":
+		return "semver"
+	case "cpe":
+		return "cpe"
+	default:
+		return "unknown"
+	}
+}
+
+// trimNonEmpty 去除空白项并返回新切片。
+func trimNonEmpty(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if v := strings.TrimSpace(s); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// cloneFloatPtr 复制浮点指针。
+func cloneFloatPtr(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	f := *v
+	return &f
+}
+
+// cloneTimePtr 复制时间指针。
+func cloneTimePtr(v *time.Time) *time.Time {
+	if v == nil {
+		return nil
+	}
+	t := *v
+	return &t
+}
+
+// ---------------------------------------------------------------------------
+// 身份候选
+// ---------------------------------------------------------------------------
+
+// idInTextPattern 匹配文本中的公开漏洞标识（CVE / CNNVD / CNVD / GHSA / OSV / AVD）。
+var idInTextPattern = regexp.MustCompile(`(?i)(CVE|CNNVD|CNVD|GHSA|OSV|AVD)-[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*`)
+
+// identityCandidates 拆分来源记录的身份候选：
+//
+//   - primary：记录自身声明的规范 ID（vulnerability.primary_id），
+//     是全局身份，可匹配任意来源的漏洞行；
+//   - sourceID：源内 ID（vulnerability_sources.source_id），
+//     只允许匹配**同一 source** 的行——短 source_id（如 "12345"）
+//     参与全局 primary_id 匹配会造成无关漏洞被错误合并；
+//   - referenced：从参考链接中解析出的其它公开 ID，只能匹配
+//     非 CVE 主键的行——CVE 之间的关联必须由记录自身声明，
+//     否则一条漏洞的"相关链接"会把两个不相关的 CVE 错误合并。
+//     referenced 是唯一的跨来源合并通道。
+//
+// 归一口径：三个候选一律经 domain.NormalizePrimaryID 归一，
+// 与写入路径（upsertRecordTx）共用同一个函数。
+// 查、写两侧口径一致是幂等入库的前提：只写不查时，小写候选命中不了
+// 库里已存在的大写主键，会走 INSERT 并在写入时被归一成大写，
+// 直接撞上 vulnerabilities_primary_id_key 唯一约束，整条记录回滚丢失。
+//
+// 大小写口径（M-5）：只有 CVE- / CNNVD- / CNVD- 前缀统一大写；
+// GHSA- / OSV- / AVD- 等是大小写敏感的不透明标识，保持来源原样，
+// 因此"同一个 GHSA 的两种大小写落库两行"属于预期行为。
+func identityCandidates(rec domain.SourceRecord) (primary, sourceID, referenced []string) {
+	primary = appendNonEmpty(primary, domain.NormalizePrimaryID(rec.Vulnerability.PrimaryID))
+	sourceID = appendNonEmpty(sourceID, domain.NormalizePrimaryID(rec.SourceID))
+	for _, u := range rec.Vulnerability.RefURLs {
+		for _, m := range idInTextPattern.FindAllString(u, -1) {
+			referenced = appendNonEmpty(referenced, domain.NormalizePrimaryID(m))
+		}
+	}
+	return primary, sourceID, referenced
+}
+
+// lookupKeys 返回候选的查询键集合：去掉重复与空值。
+//
+// 归一化由 domain.NormalizePrimaryID 统一负责（只大写 CVE-/CNNVD-/CNVD- 前缀），
+// 查询侧与写入侧共用同一口径，保证"查到的行"就是"写入的行"。
+func lookupKeys(candidates []string) []string {
+	out := make([]string, 0, len(candidates))
+	seen := make(map[string]bool, len(candidates))
+	for _, c := range candidates {
+		if c == "" || seen[c] {
+			continue
+		}
+		seen[c] = true
+		out = append(out, c)
+	}
+	return out
+}
+
+// orEmpty 把 nil 切片换成空切片，避免向 pgx 传 nil 数组。
+func orEmpty(list []string) []string {
+	if list == nil {
+		return []string{}
+	}
+	return list
+}
+
+// appendNonEmpty 追加非空候选并去重。
+func appendNonEmpty(list []string, v string) []string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return list
+	}
+	for _, existing := range list {
+		if existing == v {
+			return list
+		}
+	}
+	return append(list, v)
+}
+
+// ---------------------------------------------------------------------------
+// 入库
+// ---------------------------------------------------------------------------
+
+// upsertRecord 把一条来源记录幂等地写入数据库。
+//
+// 整个过程在单个事务内完成，包含：
+//   - 身份匹配：命中已有漏洞行则复用（必要时重键或合并两行）；
+//   - 字段合并：合并同一漏洞的全部来源快照后写入 vulnerabilities；
+//   - 明细与派生数据：vulnerability_sources / affected_products /
+//     product_aliases / embedding_jobs。
+//
+// 空 primary_id（或空 source_id）的记录直接返回错误，由调用方计入失败，
+// 绝不插入空串。
+func upsertRecord(ctx context.Context, pool *pgxpool.Pool, rec domain.SourceRecord) error {
+	if strings.TrimSpace(rec.Vulnerability.PrimaryID) == "" {
+		return ErrEmptyPrimaryID
+	}
+	if strings.TrimSpace(rec.SourceID) == "" {
+		return ErrEmptySourceID
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("开启入库事务失败：%w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := upsertRecordTx(ctx, tx, rec); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("提交入库事务失败：%w", err)
+	}
+	return nil
+}
+
+// upsertRecordTx 在既有事务内完成单条记录的幂等入库。
+func upsertRecordTx(ctx context.Context, tx pgx.Tx, rec domain.SourceRecord) error {
+	source := domain.NormalizeSource(rec.Source)
+	sourceID := strings.TrimSpace(rec.SourceID)
+
+	snap := newSnapshot(rec)
+	snapJSON, err := json.Marshal(snap)
+	if err != nil {
+		return fmt.Errorf("序列化归一化快照失败：%w", err)
+	}
+	raw := rec.Raw
+	if len(raw) == 0 || !json.Valid(raw) {
+		raw = json.RawMessage("{}")
+	}
+
+	primary, sourceIDCand, referenced := identityCandidates(rec)
+
+	// 1) 找出与本记录身份相关的漏洞行（候选已按 domain.NormalizePrimaryID 归一）。
+	matched, err := findCandidateVulns(ctx, tx, source, primary, sourceIDCand, referenced)
+	if err != nil {
+		return err
+	}
+	// 2) 同源同 ID 的明细行（本次将被覆盖）也参与身份判定。
+	detail, err := findDetailVulnerability(ctx, tx, source, sourceID)
+	if err != nil {
+		return err
+	}
+	matched = appendMatched(matched, detail)
+
+	// 3) 选保留行，其余命中行并入（spec §6.4 记录生命周期：两行合并）。
+	var keeper vulnRow
+	created := false
+	if len(matched) == 0 {
+		// 写入路径与查询路径共用同一个归一函数：写入值必须与查询键逐字一致，
+		// 否则会因唯一键冲突把整条记录回滚丢失。
+		newPrimary := domain.NormalizePrimaryID(domain.ChoosePrimaryID([]string{
+			domain.NormalizePrimaryID(rec.Vulnerability.PrimaryID),
+			domain.NormalizePrimaryID(rec.SourceID),
+		}))
+		if newPrimary == "" {
+			return ErrEmptyPrimaryID
+		}
+		primaryID := newPrimary
+		keeper, err = insertVulnerability(ctx, tx, primaryID)
+		if err != nil {
+			return err
+		}
+		created = true
+	} else {
+		keeper, matched = chooseKeeper(matched)
+		if len(matched) > 0 {
+			if err := mergeVulnerabilityRows(ctx, tx, keeper.ID, matched); err != nil {
+				return err
+			}
+		}
+	}
+
+	// 4) 合并字段 + 必要的重键。
+	merged, records, err := mergeWithKeeper(ctx, tx, keeper, rec, source, sourceID)
+	if err != nil {
+		return err
+	}
+	keeper, merged, records, err = reconcilePrimaryID(ctx, tx, keeper, rec, source, sourceID, merged, records)
+	if err != nil {
+		return err
+	}
+
+	// 5) 写入主表（终态保护 + 变更检测）。
+	changed, err := writeVulnerability(ctx, tx, keeper, merged)
+	if err != nil {
+		return err
+	}
+
+	// 6) 写入来源明细（含归一化快照）。
+	if err := upsertSourceRow(ctx, tx, keeper.ID, source, sourceID, raw, snapJSON); err != nil {
+		return err
+	}
+
+	// 7) 受影响产品：只处理同一漏洞的记录，去重口径与唯一键一致。
+	affected := mergeAffectedOf(records, rec)
+	if err := upsertAffectedProducts(ctx, tx, keeper.ID, affected); err != nil {
+		return err
+	}
+
+	// 8) 别名派生（spec §6.7 / C3）。
+	if err := upsertDerivedAliases(ctx, tx, affected); err != nil {
+		return err
+	}
+
+	// 9) 向量任务：内容变化才入队。
+	if changed || created {
+		if err := enqueueEmbedding(ctx, tx, keeper.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// vulnRow 是漏洞行的 (id, primary_id) 视图。
+type vulnRow struct {
+	ID        string
+	PrimaryID string
+}
+
+// appendMatched 追加一个命中的漏洞行（按 id 去重）。
+func appendMatched(rows []vulnRow, r vulnRow) []vulnRow {
+	if r.ID == "" {
+		return rows
+	}
+	for _, existing := range rows {
+		if existing.ID == r.ID {
+			return rows
+		}
+	}
+	return append(rows, r)
+}
+
+// findCandidateVulns 查询与身份候选相关的漏洞行。
+//
+// 匹配规则：
+//   - primary 候选可匹配任意来源的行（规范 ID 是全局身份）；
+//   - sourceID 候选只匹配同一 source 的行（M-2）：
+//     "同一来源"通过该行的 vulnerability_sources.source 判定
+//     （vulnerabilities 表本身没有 source 列）；
+//   - referenced 候选只匹配非 CVE 主键的行，避免"参考链接里提到的 CVE"
+//     造成错误合并；跨来源合并只允许走这一条通道。
+//
+// 三组候选的取值都已由 domain.NormalizePrimaryID 归一，与写入路径同口径。
+func findCandidateVulns(ctx context.Context, tx pgx.Tx, source string,
+	primary, sourceID, referenced []string) ([]vulnRow, error) {
+	primary = lookupKeys(primary)
+	sourceID = lookupKeys(sourceID)
+	referenced = lookupKeys(referenced)
+	if len(primary) == 0 && len(sourceID) == 0 && len(referenced) == 0 {
+		return nil, nil
+	}
+	const q = `
+		SELECT v.id::text, v.primary_id
+		FROM vulnerabilities v
+		WHERE v.primary_id = ANY($1::text[])
+		   OR (v.primary_id = ANY($2::text[])
+		       AND EXISTS (SELECT 1 FROM vulnerability_sources s
+		                   WHERE s.vulnerability_id = v.id AND s.source = $3))
+		   OR (v.primary_id = ANY($4::text[]) AND v.primary_id NOT LIKE 'CVE-%')
+		ORDER BY v.primary_id`
+	rows, err := tx.Query(ctx, q, orEmpty(primary), orEmpty(sourceID), source, orEmpty(referenced))
+	if err != nil {
+		return nil, fmt.Errorf("查询候选漏洞行失败：%w", err)
+	}
+	defer rows.Close()
+	var out []vulnRow
+	for rows.Next() {
+		var r vulnRow
+		if err := rows.Scan(&r.ID, &r.PrimaryID); err != nil {
+			return nil, fmt.Errorf("读取候选漏洞行失败：%w", err)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("遍历候选漏洞行失败：%w", err)
+	}
+	return out, nil
+}
+
+// findDetailVulnerability 查询同源同 ID 的明细行所属的漏洞行。
+func findDetailVulnerability(ctx context.Context, tx pgx.Tx, source, sourceID string) (vulnRow, error) {
+	const q = `
+		SELECT v.id::text, v.primary_id
+		FROM vulnerability_sources s
+		JOIN vulnerabilities v ON v.id = s.vulnerability_id
+		WHERE s.source=$1 AND s.source_id=$2`
+	var r vulnRow
+	err := tx.QueryRow(ctx, q, source, sourceID).Scan(&r.ID, &r.PrimaryID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return vulnRow{}, nil
+	}
+	if err != nil {
+		return vulnRow{}, fmt.Errorf("查询来源明细行失败：%w", err)
+	}
+	return r, nil
+}
+
+// chooseKeeper 按规范 ID 回退链挑选保留行，其余行需要并入保留行。
+func chooseKeeper(rows []vulnRow) (vulnRow, []vulnRow) {
+	ids := make([]string, 0, len(rows))
+	for _, r := range rows {
+		if strings.TrimSpace(r.PrimaryID) != "" {
+			ids = append(ids, r.PrimaryID)
+		}
+	}
+	best := domain.ChoosePrimaryID(ids)
+	if best != "" {
+		for i, r := range rows {
+			if r.PrimaryID == best {
+				others := make([]vulnRow, 0, len(rows)-1)
+				others = append(others, rows[:i]...)
+				others = append(others, rows[i+1:]...)
+				return r, others
+			}
+		}
+	}
+	others := make([]vulnRow, 0, len(rows)-1)
+	others = append(others, rows[1:]...)
+	return rows[0], others
+}
+
+// mergeVulnerabilityRows 把 dropIDs 的行并入 keepID。
+//
+// 级联改挂（spec §6.4）：
+//   - vulnerability_sources：明细行改挂到保留漏洞；
+//   - affected_products：受影响产品改挂到保留漏洞；
+//   - embedding_jobs：向量任务改挂到保留漏洞；
+//   - 最后删除被合并的漏洞行。
+//
+// 改挂前先清理与保留行冲突的行，保证唯一键
+// （vulnerability_sources 的 (source, source_id)、
+// affected_products 的 (vulnerability_id, source, vendor, product, version_range_raw)、
+// embedding_jobs 的 (vulnerability_id)）不冲突。
+func mergeVulnerabilityRows(ctx context.Context, tx pgx.Tx, keepID string, drop []vulnRow) error {
+	for _, d := range drop {
+		if d.ID == keepID {
+			continue
+		}
+		// 来源明细：同 (source, source_id) 只保留一条。
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM vulnerability_sources a USING vulnerability_sources b
+			WHERE a.vulnerability_id = $1 AND b.vulnerability_id = $2
+			  AND a.source = b.source AND a.source_id = b.source_id`,
+			keepID, d.ID); err != nil {
+			return fmt.Errorf("合并来源明细失败：%w", err)
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE vulnerability_sources SET vulnerability_id=$1 WHERE vulnerability_id=$2`,
+			keepID, d.ID); err != nil {
+			return fmt.Errorf("改挂来源明细失败：%w", err)
+		}
+		// 受影响产品：同口径去重后改挂。
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM affected_products a USING affected_products b
+			WHERE a.vulnerability_id = $1 AND b.vulnerability_id = $2
+			  AND a.source = b.source
+			  AND a.vendor IS NOT DISTINCT FROM b.vendor
+			  AND a.product = b.product
+			  AND a.version_range_raw = b.version_range_raw`,
+			keepID, d.ID); err != nil {
+			return fmt.Errorf("合并受影响产品失败：%w", err)
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE affected_products SET vulnerability_id=$1 WHERE vulnerability_id=$2`,
+			keepID, d.ID); err != nil {
+			return fmt.Errorf("改挂受影响产品失败：%w", err)
+		}
+		// 向量任务：改挂并置为待办。
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO embedding_jobs (vulnerability_id, status, attempts, updated_at)
+			SELECT $1, 'pending', attempts, NOW() FROM embedding_jobs WHERE vulnerability_id=$2
+			ON CONFLICT (vulnerability_id) DO UPDATE SET status='pending', updated_at=NOW()`,
+			keepID, d.ID); err != nil {
+			return fmt.Errorf("合并向量任务失败：%w", err)
+		}
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM embedding_jobs WHERE vulnerability_id=$1`, d.ID); err != nil {
+			return fmt.Errorf("清理向量任务失败：%w", err)
+		}
+		if _, err := tx.Exec(ctx,
+			`DELETE FROM vulnerabilities WHERE id=$1`, d.ID); err != nil {
+			return fmt.Errorf("删除被合并漏洞行失败：%w", err)
+		}
+	}
+	return nil
+}
+
+// insertVulnerability 新建漏洞行（仅写入规范 ID，其余字段稍后统一更新）。
+func insertVulnerability(ctx context.Context, tx pgx.Tx, primaryID string) (vulnRow, error) {
+	const q = `INSERT INTO vulnerabilities (primary_id) VALUES ($1) RETURNING id::text`
+	var id string
+	if err := tx.QueryRow(ctx, q, primaryID).Scan(&id); err != nil {
+		return vulnRow{}, fmt.Errorf("新建漏洞行失败：%w", err)
+	}
+	return vulnRow{ID: id, PrimaryID: primaryID}, nil
+}
+
+// mergeWithKeeper 读取保留漏洞的全部来源快照（排除本次将被覆盖的同源明细），
+// 与本条记录一起合并出最终字段。
+func mergeWithKeeper(ctx context.Context, tx pgx.Tx, keeper vulnRow, rec domain.SourceRecord,
+	source, sourceID string) (domain.Vulnerability, []domain.SourceRecord, error) {
+	records, err := loadSourceRecords(ctx, tx, keeper.ID, source, sourceID)
+	if err != nil {
+		return domain.Vulnerability{}, nil, err
+	}
+	records = append(records, rec)
+	return MergeVulnerability(records), records, nil
+}
+
+// reconcilePrimaryID 按 C1 回退链校正规范 ID（重键）。
+//
+// 若合并结果给出的规范 ID 与保留行不同：
+//   - 该 ID 已被另一行占用 → 把保留行并入那一行，重新合并；
+//   - 该 ID 尚未被占用 → 直接改键（spec §6.4 重键）。
+func reconcilePrimaryID(ctx context.Context, tx pgx.Tx, keeper vulnRow, rec domain.SourceRecord,
+	source, sourceID string, merged domain.Vulnerability, records []domain.SourceRecord) (
+	vulnRow, domain.Vulnerability, []domain.SourceRecord, error) {
+	for i := 0; i < 8; i++ {
+		target := strings.TrimSpace(merged.PrimaryID)
+		if target == "" || target == keeper.PrimaryID {
+			return keeper, merged, records, nil
+		}
+		other, found, err := findVulnByPrimary(ctx, tx, target, keeper.ID)
+		if err != nil {
+			return keeper, merged, records, err
+		}
+		if found {
+			// 规范 ID 已被另一行占用：并入那一行后重新合并。
+			if err := mergeVulnerabilityRows(ctx, tx, other.ID, []vulnRow{keeper}); err != nil {
+				return keeper, merged, records, err
+			}
+			keeper = other
+		} else {
+			if _, err := tx.Exec(ctx,
+				`UPDATE vulnerabilities SET primary_id=$1, updated_at=NOW() WHERE id=$2`,
+				target, keeper.ID); err != nil {
+				return keeper, merged, records, fmt.Errorf("重键失败：%w", err)
+			}
+			keeper.PrimaryID = target
+			return keeper, merged, records, nil
+		}
+		merged, records, err = mergeWithKeeper(ctx, tx, keeper, rec, source, sourceID)
+		if err != nil {
+			return keeper, merged, records, err
+		}
+	}
+	return keeper, merged, records, nil
+}
+
+// findVulnByPrimary 按规范 ID 查找漏洞行（排除 excludeID）。
+func findVulnByPrimary(ctx context.Context, tx pgx.Tx, primaryID, excludeID string) (vulnRow, bool, error) {
+	const q = `SELECT id::text, primary_id FROM vulnerabilities WHERE primary_id=$1 AND id<>$2`
+	var r vulnRow
+	err := tx.QueryRow(ctx, q, primaryID, excludeID).Scan(&r.ID, &r.PrimaryID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return vulnRow{}, false, nil
+	}
+	if err != nil {
+		return vulnRow{}, false, fmt.Errorf("查询规范 ID 冲突行失败：%w", err)
+	}
+	return r, true, nil
+}
+
+// loadSourceRecords 读取某漏洞已入库的来源快照，并还原为来源记录。
+//
+// excludeSource/excludeSourceID 指定的明细行会被排除：该明细行正被本次记录
+// 覆盖，若把旧快照一起参与合并，旧值会盖住新值。
+func loadSourceRecords(ctx context.Context, tx pgx.Tx, vulnID, excludeSource, excludeSourceID string) (
+	[]domain.SourceRecord, error) {
+	const q = `
+		SELECT normalized
+		FROM vulnerability_sources
+		WHERE vulnerability_id=$1 AND NOT (source=$2 AND source_id=$3)
+		ORDER BY id`
+	rows, err := tx.Query(ctx, q, vulnID, excludeSource, excludeSourceID)
+	if err != nil {
+		return nil, fmt.Errorf("读取来源快照失败：%w", err)
+	}
+	defer rows.Close()
+	var out []domain.SourceRecord
+	for rows.Next() {
+		var payload []byte
+		if err := rows.Scan(&payload); err != nil {
+			return nil, fmt.Errorf("读取来源快照失败：%w", err)
+		}
+		var snap sourceSnapshot
+		if err := json.Unmarshal(payload, &snap); err != nil {
+			return nil, fmt.Errorf("解析归一化快照失败：%w", err)
+		}
+		out = append(out, snap.toRecord())
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("遍历来源快照失败：%w", err)
+	}
+	return out, nil
+}
+
+// mergeAffectedOf 合并受影响产品：只处理同一漏洞的记录，
+// 去重口径与数据库唯一键一致。
+func mergeAffectedOf(records []domain.SourceRecord, rec domain.SourceRecord) []domain.AffectedProduct {
+	var existing []domain.AffectedProduct
+	for _, r := range records {
+		if r.Source == rec.Source && r.SourceID == rec.SourceID {
+			continue
+		}
+		existing = append(existing, r.Affected...)
+	}
+	return MergeAffected(existing, rec.Affected)
+}
+
+// upsertSourceRow 写入来源明细行（含归一化快照）。
+func upsertSourceRow(ctx context.Context, tx pgx.Tx, vulnID, source, sourceID string,
+	raw json.RawMessage, snapJSON []byte) error {
+	const q = `
+		INSERT INTO vulnerability_sources (vulnerability_id, source, source_id, raw, normalized, fetched_at)
+		VALUES ($1, $2, $3, $4, $5, NOW())
+		ON CONFLICT (source, source_id) DO UPDATE SET
+			vulnerability_id = EXCLUDED.vulnerability_id,
+			raw = EXCLUDED.raw,
+			normalized = EXCLUDED.normalized,
+			fetched_at = NOW()`
+	if _, err := tx.Exec(ctx, q, vulnID, source, sourceID, []byte(raw), snapJSON); err != nil {
+		return fmt.Errorf("写入来源明细失败：%w", err)
+	}
+	return nil
+}
+
+// upsertAffectedProducts 幂等写入受影响产品。
+//
+// vendor 写 ” 而不是 NULL：唯一键
+// UNIQUE (vulnerability_id, source, vendor, product, version_range_raw) 中
+// Postgres 的 NULL 互异，空 vendor 写 NULL 会让唯一约束失效、导致丢行。
+func upsertAffectedProducts(ctx context.Context, tx pgx.Tx, vulnID string,
+	affected []domain.AffectedProduct) error {
+	const q = `
+		INSERT INTO affected_products (
+			vulnerability_id, source, vendor, product, product_display, ecosystem, cpe, range_kind,
+			version_start, version_start_exclusive, version_end, version_end_inclusive, version_exact,
+			last_affected, version_range_raw)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+		ON CONFLICT (vulnerability_id, source, vendor, product, version_range_raw) DO UPDATE SET
+			product_display = COALESCE(EXCLUDED.product_display, affected_products.product_display),
+			ecosystem = COALESCE(EXCLUDED.ecosystem, affected_products.ecosystem),
+			cpe = COALESCE(EXCLUDED.cpe, affected_products.cpe),
+			range_kind = EXCLUDED.range_kind,
+			version_start = COALESCE(EXCLUDED.version_start, affected_products.version_start),
+			version_start_exclusive = EXCLUDED.version_start_exclusive,
+			version_end = COALESCE(EXCLUDED.version_end, affected_products.version_end),
+			version_end_inclusive = EXCLUDED.version_end_inclusive,
+			version_exact = COALESCE(EXCLUDED.version_exact, affected_products.version_exact),
+			last_affected = COALESCE(EXCLUDED.last_affected, affected_products.last_affected)`
+	for _, p := range affected {
+		p = domain.EnsureVersionRangeRaw(p)
+		// vendor 写 '' 而不是 NULL：Postgres 中 NULL 互异，
+		// 写 NULL 会让唯一键失效、导致丢行。
+		vendor := p.Vendor
+		if _, err := tx.Exec(ctx, q,
+			vulnID,
+			p.Source,
+			vendor,
+			p.Product,
+			nullIfEmpty(p.ProductDisplay),
+			nullIfEmpty(p.Ecosystem),
+			nullIfEmpty(p.CPE),
+			normalizeRangeKind(p.RangeKind),
+			nullIfEmpty(p.VersionStart),
+			p.VersionStartExclusive,
+			nullIfEmpty(p.VersionEnd),
+			p.VersionEndInclusive,
+			nullIfEmpty(p.VersionExact),
+			nullIfEmpty(p.LastAffected),
+			p.VersionRangeRaw,
+		); err != nil {
+			return fmt.Errorf("写入受影响产品失败：%w", err)
+		}
+	}
+	return nil
+}
+
+// upsertDerivedAliases 从已入库数据派生产品别名（spec §6.7 / C3）。
+//
+// 派生来源：
+//   - 带 CPE 的记录：来源标记为 derived_cpe；
+//   - 国内源（cnnvd/cnvd）记录：来源标记为 derived_domestic。
+//
+// 别名归一化统一调用 domain.NormalizeAlias，唯一键口径与数据库一致。
+func upsertDerivedAliases(ctx context.Context, tx pgx.Tx, affected []domain.AffectedProduct) error {
+	const q = `
+		INSERT INTO product_aliases (alias_norm, vendor, product, alias_display, source)
+		VALUES ($1,$2,$3,$4,$5)
+		ON CONFLICT (alias_norm, vendor, product) DO UPDATE SET
+			alias_display = COALESCE(NULLIF(EXCLUDED.alias_display, ''), product_aliases.alias_display)`
+	for _, p := range affected {
+		product := domain.NormalizeProduct(p.Product)
+		if product == "" {
+			continue
+		}
+		display := strings.TrimSpace(p.ProductDisplay)
+		if display == "" {
+			continue
+		}
+		aliasNorm := domain.NormalizeAlias(display)
+		if aliasNorm == "" || aliasNorm == domain.NormalizeAlias(product) {
+			continue
+		}
+		source := ""
+		switch {
+		case strings.TrimSpace(p.CPE) != "":
+			source = "derived_cpe"
+		case domain.IsDomesticSource(p.Source):
+			source = "derived_domestic"
+		default:
+			continue
+		}
+		if _, err := tx.Exec(ctx, q,
+			aliasNorm,
+			domain.NormalizeVendor(p.Vendor),
+			product,
+			display,
+			source,
+		); err != nil {
+			return fmt.Errorf("写入派生别名失败：%w", err)
+		}
+	}
+	return nil
+}
+
+// enqueueEmbedding 把漏洞加入向量任务队列（内容变化时）。
+func enqueueEmbedding(ctx context.Context, tx pgx.Tx, vulnID string) error {
+	const q = `
+		INSERT INTO embedding_jobs (vulnerability_id, status, updated_at)
+		VALUES ($1, 'pending', NOW())
+		ON CONFLICT (vulnerability_id) DO UPDATE SET status='pending', updated_at=NOW()`
+	if _, err := tx.Exec(ctx, q, vulnID); err != nil {
+		return fmt.Errorf("写入向量任务失败：%w", err)
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// 主表写入
+// ---------------------------------------------------------------------------
+
+// vulnState 是 vulnerabilities 表一行（相关列）的值视图，用于变更检测。
+type vulnState struct {
+	PrimaryID      string
+	VulnType       sql.NullString
+	Title          sql.NullString
+	Description    sql.NullString
+	Severity       sql.NullString
+	CVSSv3Score    sql.NullFloat64
+	CVSSv3Vector   sql.NullString
+	CVSSv4Score    sql.NullFloat64
+	CVSSv4Vector   sql.NullString
+	PublishedAt    sql.NullTime
+	ModifiedAt     sql.NullTime
+	IsDomesticOnly bool
+	Status         sql.NullString
+	CWEIDs         []string
+	RefURLs        []string
+}
+
+// loadVulnState 读取漏洞行的当前状态。
+func loadVulnState(ctx context.Context, tx pgx.Tx, vulnID string) (vulnState, error) {
+	const q = `
+		SELECT primary_id, vuln_type, title, description, severity,
+		       cvss_v3_score, cvss_v3_vector, cvss_v4_score, cvss_v4_vector,
+		       published_at, modified_at, is_domestic_only, status,
+		       COALESCE(cwe_ids, ARRAY[]::text[]), COALESCE(ref_urls, ARRAY[]::text[])
+		FROM vulnerabilities WHERE id=$1`
+	var s vulnState
+	err := tx.QueryRow(ctx, q, vulnID).Scan(
+		&s.PrimaryID, &s.VulnType, &s.Title, &s.Description, &s.Severity,
+		&s.CVSSv3Score, &s.CVSSv3Vector, &s.CVSSv4Score, &s.CVSSv4Vector,
+		&s.PublishedAt, &s.ModifiedAt, &s.IsDomesticOnly, &s.Status,
+		&s.CWEIDs, &s.RefURLs,
+	)
+	if err != nil {
+		return vulnState{}, fmt.Errorf("读取漏洞行失败：%w", err)
+	}
+	return s, nil
+}
+
+// stateFromMerged 由合并结果构造状态视图。
+func stateFromMerged(v domain.Vulnerability) vulnState {
+	status := domain.NormalizeStatus(string(v.Status))
+	if strings.TrimSpace(string(v.Status)) == "" {
+		status = string(domain.StatusActive)
+	}
+	return vulnState{
+		PrimaryID:      strings.TrimSpace(v.PrimaryID),
+		VulnType:       nullString(v.VulnType),
+		Title:          nullString(v.Title),
+		Description:    nullString(v.Description),
+		Severity:       sql.NullString{String: domain.NormalizeSeverity(string(v.Severity)), Valid: true},
+		CVSSv3Score:    nullFloat(v.CVSSv3Score),
+		CVSSv3Vector:   nullString(v.CVSSv3Vector),
+		CVSSv4Score:    nullFloat(v.CVSSv4Score),
+		CVSSv4Vector:   nullString(v.CVSSv4Vector),
+		PublishedAt:    nullTime(v.PublishedAt),
+		ModifiedAt:     nullTime(v.ModifiedAt),
+		IsDomesticOnly: v.IsDomesticOnly,
+		Status:         sql.NullString{String: status, Valid: true},
+		CWEIDs:         trimNonEmpty(v.CWEIDs),
+		RefURLs:        trimNonEmpty(v.RefURLs),
+	}
+}
+
+// writeVulnerability 把合并结果写入 vulnerabilities，返回内容是否发生变化。
+//
+// 终态保护：库中已是 withdrawn/rejected 的漏洞不会被新来的 active 改回。
+//
+// updated_at 语义（M-1）：只在漏洞内容**实际变化**时才刷新。
+// 每次同步都无条件刷新 updated_at 会让"最后变更时间"退化成"最后同步时间"，
+// 失去语义。变更检测比较归一后的关键字段
+// （title / description / severity / status / CVSS 四列 / cwe_ids / ref_urls /
+// modified_at，另含 vuln_type / published_at / is_domestic_only / primary_id）。
+func writeVulnerability(ctx context.Context, tx pgx.Tx, keeper vulnRow, merged domain.Vulnerability) (bool, error) {
+	current, err := loadVulnState(ctx, tx, keeper.ID)
+	if err != nil {
+		return false, err
+	}
+	next := stateFromMerged(merged)
+	// primary_id 由重键逻辑单独维护，这里以库中实际值为准，避免误判变更。
+	next.PrimaryID = keeper.PrimaryID
+	// 终态优先：库中终态不被新记录的 active 覆盖。
+	if current.Status.Valid {
+		cur := domain.Status(current.Status.String)
+		if cur.Terminality() > domain.Status(next.Status.String).Terminality() {
+			next.Status = sql.NullString{String: string(cur), Valid: true}
+		}
+	}
+	changed := !vulnStateEqual(current, next)
+
+	const q = `
+		UPDATE vulnerabilities SET
+			vuln_type=$2, title=$3, description=$4, severity=$5,
+			cvss_v3_score=$6, cvss_v3_vector=$7, cvss_v4_score=$8, cvss_v4_vector=$9,
+			published_at=$10, modified_at=$11, is_domestic_only=$12, status=$13,
+			cwe_ids=$14, ref_urls=$15,
+			updated_at = CASE WHEN $16 THEN NOW() ELSE vulnerabilities.updated_at END
+		WHERE id=$1`
+	if _, err := tx.Exec(ctx, q,
+		keeper.ID,
+		nullIfEmpty(next.VulnType.String),
+		nullIfEmpty(next.Title.String),
+		nullIfEmpty(next.Description.String),
+		next.Severity.String,
+		nullIfEmptyFloat(next.CVSSv3Score),
+		nullIfEmpty(next.CVSSv3Vector.String),
+		nullIfEmptyFloat(next.CVSSv4Score),
+		nullIfEmpty(next.CVSSv4Vector.String),
+		nullIfEmptyTime(next.PublishedAt),
+		nullIfEmptyTime(next.ModifiedAt),
+		next.IsDomesticOnly,
+		next.Status.String,
+		nullIfEmptySlice(next.CWEIDs),
+		nullIfEmptySlice(next.RefURLs),
+		changed,
+	); err != nil {
+		return false, fmt.Errorf("更新漏洞行失败：%w", err)
+	}
+	return changed, nil
+}
+
+// vulnStateEqual 比较两行状态是否一致。
+//
+// 时间列用 Equal 比较而不是结构体相等：time.Time 的 == 比较的是内部
+// 表示（秒/纳秒/时区指针），同一个时刻在不同时区表示下不相等，
+// 会把"内容没变"误判成"内容变了"，进而错误地刷新 updated_at。
+func vulnStateEqual(a, b vulnState) bool {
+	return a.PrimaryID == b.PrimaryID &&
+		a.VulnType == b.VulnType &&
+		a.Title == b.Title &&
+		a.Description == b.Description &&
+		a.Severity == b.Severity &&
+		a.CVSSv3Score == b.CVSSv3Score &&
+		a.CVSSv3Vector == b.CVSSv3Vector &&
+		a.CVSSv4Score == b.CVSSv4Score &&
+		a.CVSSv4Vector == b.CVSSv4Vector &&
+		equalNullTime(a.PublishedAt, b.PublishedAt) &&
+		equalNullTime(a.ModifiedAt, b.ModifiedAt) &&
+		a.IsDomesticOnly == b.IsDomesticOnly &&
+		a.Status == b.Status &&
+		equalStrings(a.CWEIDs, b.CWEIDs) &&
+		equalStrings(a.RefURLs, b.RefURLs)
+}
+
+// equalNullTime 比较两个可空时间：都为空视为相等，否则按时刻比较。
+func equalNullTime(a, b sql.NullTime) bool {
+	if a.Valid != b.Valid {
+		return false
+	}
+	if !a.Valid {
+		return true
+	}
+	return a.Time.Equal(b.Time)
+}
+
+// equalStrings 比较两个字符串切片（顺序敏感）。
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// nullString 把空串转为 NULL 值。
+func nullString(s string) sql.NullString {
+	v := strings.TrimSpace(s)
+	return sql.NullString{String: v, Valid: v != ""}
+}
+
+// nullFloat 把 nil 指针转为 NULL 值。
+func nullFloat(v *float64) sql.NullFloat64 {
+	if v == nil {
+		return sql.NullFloat64{}
+	}
+	return sql.NullFloat64{Float64: *v, Valid: true}
+}
+
+// nullTime 把 nil 指针转为 NULL 值。
+func nullTime(v *time.Time) sql.NullTime {
+	if v == nil {
+		return sql.NullTime{}
+	}
+	return sql.NullTime{Time: *v, Valid: true}
+}
+
+// nullIfEmpty 把空串转为 NULL。
+func nullIfEmpty(s string) any {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	return strings.TrimSpace(s)
+}
+
+// nullIfEmptyFloat 把空值转为 NULL。
+func nullIfEmptyFloat(v sql.NullFloat64) any {
+	if !v.Valid {
+		return nil
+	}
+	return v.Float64
+}
+
+// nullIfEmptyTime 把空值转为 NULL。
+func nullIfEmptyTime(v sql.NullTime) any {
+	if !v.Valid {
+		return nil
+	}
+	return v.Time
+}
+
+// nullIfEmptySlice 把空切片转为 NULL。
+func nullIfEmptySlice(v []string) any {
+	if len(v) == 0 {
+		return nil
+	}
+	return v
+}

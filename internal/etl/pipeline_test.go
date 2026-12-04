@@ -1,0 +1,981 @@
+package etl_test
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/diting/diting/internal/domain"
+	"github.com/diting/diting/internal/etl"
+	"github.com/diting/diting/internal/store"
+	"github.com/diting/diting/internal/testsupport"
+)
+
+// ---------------------------------------------------------------------------
+// 测试脚手架
+// ---------------------------------------------------------------------------
+
+// fakeAdapter 是测试用的来源适配器：按顺序返回预设批次，或直接返回错误。
+type fakeAdapter struct {
+	name    string
+	batches []etl.Batch
+	err     error
+	cursors []etl.Cursor
+}
+
+func (f *fakeAdapter) Name() string { return f.name }
+
+func (f *fakeAdapter) Fetch(_ context.Context, cur etl.Cursor) (etl.Batch, error) {
+	f.cursors = append(f.cursors, cur)
+	if f.err != nil {
+		return etl.Batch{}, f.err
+	}
+	if len(f.batches) == 0 {
+		return etl.Batch{}, nil
+	}
+	b := f.batches[0]
+	f.batches = f.batches[1:]
+	return b, nil
+}
+
+// newTestPool 建立独立的测试库（含全部迁移）。
+func newTestPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	pool := testsupport.NewTestDB(t)
+	if err := store.Migrate(context.Background(), pool); err != nil {
+		t.Fatalf("执行数据库迁移失败：%v", err)
+	}
+	return pool
+}
+
+// newRecord 构造一条常规来源记录。
+func newRecord(source, sourceID, primaryID string) domain.SourceRecord {
+	return domain.SourceRecord{
+		Source:   source,
+		SourceID: sourceID,
+		Raw:      json.RawMessage(`{"id":"` + sourceID + `"}`),
+		Vulnerability: domain.Vulnerability{
+			PrimaryID:    primaryID,
+			VulnType:     "远程代码执行",
+			Title:        "示例漏洞 " + primaryID,
+			Description:  "示例描述",
+			Severity:     domain.SeverityHigh,
+			CVSSv3Score:  f64(9.8),
+			CVSSv3Vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+			PublishedAt:  tm("2024-01-01T00:00:00Z"),
+			ModifiedAt:   tm("2024-02-01T00:00:00Z"),
+			RefURLs:      []string{"https://example.test/" + primaryID},
+		},
+		Affected: []domain.AffectedProduct{{
+			Source:              source,
+			Vendor:              "example",
+			Product:             "example-lib",
+			ProductDisplay:      "Example Lib",
+			RangeKind:           "semver",
+			VersionStart:        "1.0.0",
+			VersionEnd:          "1.2.0",
+			VersionEndInclusive: true,
+		}},
+	}
+}
+
+// mustCount 断言查询结果行数。
+func mustCount(t *testing.T, pool *pgxpool.Pool, want int, query string, args ...any) {
+	t.Helper()
+	var got int
+	if err := pool.QueryRow(context.Background(), query, args...).Scan(&got); err != nil {
+		t.Fatalf("查询失败（%s）：%v", query, err)
+	}
+	if got != want {
+		t.Fatalf("查询 %s 得到 %d 行，期望 %d 行", query, got, want)
+	}
+}
+
+// mustText 断言查询结果字符串。
+func mustText(t *testing.T, pool *pgxpool.Pool, query string, args ...any) string {
+	t.Helper()
+	var got string
+	if err := pool.QueryRow(context.Background(), query, args...).Scan(&got); err != nil {
+		t.Fatalf("查询失败（%s）：%v", query, err)
+	}
+	return got
+}
+
+// ---------------------------------------------------------------------------
+// 计划 Step 1 用例
+// ---------------------------------------------------------------------------
+
+// TestUpsertsRecord：一条记录应写入漏洞主表、来源明细、受影响产品与向量队列。
+func TestUpsertsRecord(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPool(t)
+
+	adapter := &fakeAdapter{
+		name: "nvd",
+		batches: []etl.Batch{{
+			Records: []domain.SourceRecord{newRecord("nvd", "CVE-2024-0001", "CVE-2024-0001")},
+			Next:    etl.Cursor{ETag: "etag-1"},
+		}},
+	}
+	pipeline := etl.NewPipeline(pool, []etl.Adapter{adapter})
+
+	res, err := pipeline.Run(ctx, "nvd")
+	if err != nil {
+		t.Fatalf("同步失败：%v", err)
+	}
+	if res.Fetched != 1 || res.Upserted != 1 || res.Failed != 0 {
+		t.Fatalf("同步统计 = %+v，期望 fetched=1 upserted=1 failed=0", res)
+	}
+
+	mustCount(t, pool, 1, `SELECT count(*) FROM vulnerabilities`)
+	mustCount(t, pool, 1, `SELECT count(*) FROM vulnerability_sources`)
+	mustCount(t, pool, 1, `SELECT count(*) FROM affected_products`)
+	mustCount(t, pool, 1, `SELECT count(*) FROM embedding_jobs`)
+
+	if got := mustText(t, pool, `SELECT primary_id FROM vulnerabilities`); got != "CVE-2024-0001" {
+		t.Fatalf("primary_id = %q，期望 %q", got, "CVE-2024-0001")
+	}
+	if got := mustText(t, pool, `SELECT title FROM vulnerabilities`); got != "示例漏洞 CVE-2024-0001" {
+		t.Fatalf("title = %q，期望合并后的标题", got)
+	}
+	if got := mustText(t, pool, `SELECT severity FROM vulnerabilities`); got != "high" {
+		t.Fatalf("severity = %q，期望 %q", got, "high")
+	}
+	if got := mustText(t, pool, `SELECT status FROM vulnerabilities`); got != "active" {
+		t.Fatalf("status = %q，期望 %q", got, "active")
+	}
+	if got := mustText(t, pool, `SELECT status FROM embedding_jobs`); got != "pending" {
+		t.Fatalf("向量任务状态 = %q，期望 %q", got, "pending")
+	}
+}
+
+// TestIdempotent：同一批记录重复入库，行数与内容都不变。
+func TestIdempotent(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPool(t)
+
+	batch := etl.Batch{
+		Records: []domain.SourceRecord{newRecord("nvd", "CVE-2024-0001", "CVE-2024-0001")},
+		Next:    etl.Cursor{ETag: "etag-1"},
+	}
+	adapter := &fakeAdapter{name: "nvd", batches: []etl.Batch{batch, batch}}
+	pipeline := etl.NewPipeline(pool, []etl.Adapter{adapter})
+
+	for i := 0; i < 2; i++ {
+		res, err := pipeline.Run(ctx, "nvd")
+		if err != nil {
+			t.Fatalf("第 %d 次同步失败：%v", i+1, err)
+		}
+		if res.Upserted != 1 || res.Failed != 0 {
+			t.Fatalf("第 %d 次同步统计 = %+v，期望 upserted=1 failed=0", i+1, res)
+		}
+	}
+
+	mustCount(t, pool, 1, `SELECT count(*) FROM vulnerabilities`)
+	mustCount(t, pool, 1, `SELECT count(*) FROM vulnerability_sources`)
+	mustCount(t, pool, 1, `SELECT count(*) FROM affected_products`)
+
+	// 幂等重入不应产生重复的向量待办。
+	mustCount(t, pool, 1, `SELECT count(*) FROM embedding_jobs`)
+
+	// 来源明细仍指向同一个漏洞。
+	mustCount(t, pool, 1, `SELECT count(DISTINCT vulnerability_id) FROM vulnerability_sources`)
+}
+
+// TestRekeyToCVE：先以国内 ID 入库，后续记录声明 CVE 主键时应重键。
+func TestRekeyToCVE(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPool(t)
+
+	cnnvd := newRecord("cnnvd", "CNNVD-2024-1111", "CNNVD-2024-1111")
+	nvd := newRecord("nvd", "CVE-2024-0001", "CVE-2024-0001")
+	// NVD 记录通过参考链接声明了 CNNVD 编号，两者指向同一漏洞。
+	nvd.Vulnerability.RefURLs = append(nvd.Vulnerability.RefURLs, "https://cnnvd.example.test/CNNVD-2024-1111")
+
+	adapter := &fakeAdapter{
+		name:    "mixed",
+		batches: []etl.Batch{{Records: []domain.SourceRecord{cnnvd}}, {Records: []domain.SourceRecord{nvd}}},
+	}
+	pipeline := etl.NewPipeline(pool, []etl.Adapter{adapter})
+
+	if _, err := pipeline.Run(ctx, "mixed"); err != nil {
+		t.Fatalf("首次同步失败：%v", err)
+	}
+	if _, err := pipeline.Run(ctx, "mixed"); err != nil {
+		t.Fatalf("二次同步失败：%v", err)
+	}
+
+	// 两个来源合并成一行，规范 ID 按回退链改为 CVE。
+	mustCount(t, pool, 1, `SELECT count(*) FROM vulnerabilities`)
+	if got := mustText(t, pool, `SELECT primary_id FROM vulnerabilities`); got != "CVE-2024-0001" {
+		t.Fatalf("primary_id = %q，期望重键为 %q", got, "CVE-2024-0001")
+	}
+	// 两条来源明细都改挂到保留漏洞上。
+	mustCount(t, pool, 2, `SELECT count(*) FROM vulnerability_sources`)
+	mustCount(t, pool, 1, `SELECT count(DISTINCT vulnerability_id) FROM vulnerability_sources`)
+	mustCount(t, pool, 2, `SELECT count(*) FROM affected_products`)
+	mustCount(t, pool, 1, `SELECT count(DISTINCT vulnerability_id) FROM affected_products`)
+}
+
+// TestMergeTwoRecords：命中两行时合并为一行，并级联改挂明细。
+func TestMergeTwoRecords(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPool(t)
+
+	cnnvd := newRecord("cnnvd", "CNNVD-2024-1111", "CNNVD-2024-1111")
+	nvd := newRecord("nvd", "CVE-2024-2222", "CVE-2024-2222")
+	bridge := newRecord("osv", "OSV-2024-3333", "CVE-2024-2222")
+	bridge.Vulnerability.RefURLs = append(bridge.Vulnerability.RefURLs, "https://cnnvd.example.test/CNNVD-2024-1111")
+
+	adapter := &fakeAdapter{
+		name: "mixed",
+		batches: []etl.Batch{
+			{Records: []domain.SourceRecord{cnnvd}},
+			{Records: []domain.SourceRecord{nvd}},
+			{Records: []domain.SourceRecord{bridge}},
+		},
+	}
+	pipeline := etl.NewPipeline(pool, []etl.Adapter{adapter})
+	for i := 0; i < 3; i++ {
+		if _, err := pipeline.Run(ctx, "mixed"); err != nil {
+			t.Fatalf("第 %d 次同步失败：%v", i+1, err)
+		}
+	}
+
+	// 三条来源合并为一行漏洞。
+	mustCount(t, pool, 1, `SELECT count(*) FROM vulnerabilities`)
+	if got := mustText(t, pool, `SELECT primary_id FROM vulnerabilities`); got != "CVE-2024-2222" {
+		t.Fatalf("primary_id = %q，期望 %q", got, "CVE-2024-2222")
+	}
+	// 级联改挂：三条来源明细、三条受影响产品都指向保留漏洞。
+	mustCount(t, pool, 3, `SELECT count(*) FROM vulnerability_sources`)
+	mustCount(t, pool, 1, `SELECT count(DISTINCT vulnerability_id) FROM vulnerability_sources`)
+	mustCount(t, pool, 3, `SELECT count(*) FROM affected_products`)
+	mustCount(t, pool, 1, `SELECT count(DISTINCT vulnerability_id) FROM affected_products`)
+	// 向量任务同样级联改挂，且不残留孤儿任务。
+	mustCount(t, pool, 1, `SELECT count(*) FROM embedding_jobs`)
+	mustCount(t, pool, 1, `SELECT count(DISTINCT vulnerability_id) FROM embedding_jobs`)
+	mustCount(t, pool, 0, `SELECT count(*) FROM embedding_jobs WHERE status <> 'pending'`)
+}
+
+// TestWithdrawnStatus：终态不被新来的 active 改回。
+func TestWithdrawnStatus(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPool(t)
+
+	withdrawn := newRecord("cnnvd", "CNNVD-2024-1111", "CNNVD-2024-1111")
+	withdrawn.Status = domain.StatusWithdrawn
+	withdrawn.Vulnerability.Status = domain.StatusWithdrawn
+
+	active := newRecord("nvd", "CVE-2024-0001", "CVE-2024-0001")
+	active.Status = domain.StatusActive
+
+	adapter := &fakeAdapter{
+		name:    "mixed",
+		batches: []etl.Batch{{Records: []domain.SourceRecord{withdrawn}}, {Records: []domain.SourceRecord{active}}},
+	}
+	pipeline := etl.NewPipeline(pool, []etl.Adapter{adapter})
+
+	if _, err := pipeline.Run(ctx, "mixed"); err != nil {
+		t.Fatalf("首次同步失败：%v", err)
+	}
+	if got := mustText(t, pool, `SELECT status FROM vulnerabilities`); got != "withdrawn" {
+		t.Fatalf("status = %q，期望 %q", got, "withdrawn")
+	}
+
+	// 第二个来源声明同一漏洞（通过参考链接），不得把 withdrawn 改回 active。
+	active.Vulnerability.RefURLs = append(active.Vulnerability.RefURLs, "https://cnnvd.example.test/CNNVD-2024-1111")
+	adapter.batches = []etl.Batch{{Records: []domain.SourceRecord{active}}}
+	if _, err := pipeline.Run(ctx, "mixed"); err != nil {
+		t.Fatalf("二次同步失败：%v", err)
+	}
+	if got := mustText(t, pool, `SELECT status FROM vulnerabilities`); got != "withdrawn" {
+		t.Fatalf("status = %q，终态不得被 active 改回", got)
+	}
+}
+
+// TestWithdrawnStatusProtectedWhenNoSnapshot：库中已是终态、且没有对应来源快照时，
+// 新来的 active 记录同样不得把状态改回。
+func TestWithdrawnStatusProtectedWhenNoSnapshot(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPool(t)
+
+	rec := newRecord("nvd", "CVE-2024-0001", "CVE-2024-0001")
+	adapter := &fakeAdapter{name: "nvd", batches: []etl.Batch{{Records: []domain.SourceRecord{rec}}}}
+	pipeline := etl.NewPipeline(pool, []etl.Adapter{adapter})
+	if _, err := pipeline.Run(ctx, "nvd"); err != nil {
+		t.Fatalf("首次同步失败：%v", err)
+	}
+
+	// 直接把库中状态置为 withdrawn 并清掉来源快照，模拟"只有终态记忆"的情况。
+	if _, err := pool.Exec(ctx, `UPDATE vulnerabilities SET status='withdrawn'`); err != nil {
+		t.Fatalf("更新状态失败：%v", err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM vulnerability_sources`); err != nil {
+		t.Fatalf("删除来源明细失败：%v", err)
+	}
+
+	adapter.batches = []etl.Batch{{Records: []domain.SourceRecord{rec}}}
+	if _, err := pipeline.Run(ctx, "nvd"); err != nil {
+		t.Fatalf("二次同步失败：%v", err)
+	}
+	if got := mustText(t, pool, `SELECT status FROM vulnerabilities`); got != "withdrawn" {
+		t.Fatalf("status = %q，终态不得被 active 改回", got)
+	}
+}
+
+// TestRecordsSyncState：同步状态与同步批次计数正确记录。
+func TestRecordsSyncState(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPool(t)
+
+	good := newRecord("nvd", "CVE-2024-0001", "CVE-2024-0001")
+	empty := newRecord("nvd", "CVE-2024-0002", "")
+
+	adapter := &fakeAdapter{
+		name: "nvd",
+		batches: []etl.Batch{{
+			Records: []domain.SourceRecord{good, empty},
+			Next:    etl.Cursor{ETag: "etag-1", Token: "page-2"},
+		}},
+	}
+	pipeline := etl.NewPipeline(pool, []etl.Adapter{adapter})
+
+	res, err := pipeline.Run(ctx, "nvd")
+	if err != nil {
+		t.Fatalf("同步失败：%v", err)
+	}
+	if res.Fetched != 2 || res.Upserted != 1 || res.Failed != 1 {
+		t.Fatalf("同步统计 = %+v，期望 fetched=2 upserted=1 failed=1", res)
+	}
+
+	var (
+		cursor       []byte
+		recordsTotal int64
+		lastStatus   string
+		lastError    string
+		lastSuccess  sql.NullTime
+	)
+	if err := pool.QueryRow(ctx,
+		`SELECT cursor, records_total, last_status, last_error, last_success_at FROM sync_state WHERE source='nvd'`,
+	).Scan(&cursor, &recordsTotal, &lastStatus, &lastError, &lastSuccess); err != nil {
+		t.Fatalf("读取 sync_state 失败：%v", err)
+	}
+	if !lastSuccess.Valid {
+		t.Fatal("last_success_at 应已写入")
+	}
+	if recordsTotal != 2 {
+		t.Fatalf("records_total = %d，期望 2", recordsTotal)
+	}
+	if lastStatus != "ok" {
+		t.Fatalf("last_status = %q，期望 %q", lastStatus, "ok")
+	}
+	if !strings.Contains(lastError, "empty primary_id") {
+		t.Fatalf("last_error = %q，期望包含失败原因", lastError)
+	}
+	var cur etl.Cursor
+	if err := json.Unmarshal(cursor, &cur); err != nil {
+		t.Fatalf("解析游标失败：%v", err)
+	}
+	if cur.ETag != "etag-1" || cur.Token != "page-2" {
+		t.Fatalf("游标 = %+v，期望 etag-1 / page-2", cur)
+	}
+
+	var (
+		status   string
+		fetched  int
+		upserted int
+		failed   int
+		runErr   *string
+	)
+	if err := pool.QueryRow(ctx,
+		`SELECT status, fetched, upserted, failed, error FROM sync_runs WHERE source='nvd' ORDER BY id DESC LIMIT 1`,
+	).Scan(&status, &fetched, &upserted, &failed, &runErr); err != nil {
+		t.Fatalf("读取 sync_runs 失败：%v", err)
+	}
+	if status != "ok" {
+		t.Fatalf("sync_runs.status = %q，期望 %q", status, "ok")
+	}
+	if fetched != 2 || upserted != 1 || failed != 1 {
+		t.Fatalf("sync_runs 计数 = fetched %d / upserted %d / failed %d，期望 2/1/1", fetched, upserted, failed)
+	}
+	if runErr == nil || !strings.Contains(*runErr, "empty primary_id") {
+		t.Fatalf("sync_runs.error = %v，期望包含失败原因", runErr)
+	}
+
+	// 第二次同步应带上上次的游标。
+	adapter.batches = []etl.Batch{{Records: []domain.SourceRecord{good}}}
+	if _, err := pipeline.Run(ctx, "nvd"); err != nil {
+		t.Fatalf("二次同步失败：%v", err)
+	}
+	if len(adapter.cursors) != 2 {
+		t.Fatalf("适配器被调用 %d 次，期望 2 次", len(adapter.cursors))
+	}
+	if adapter.cursors[1].ETag != "etag-1" || adapter.cursors[1].Token != "page-2" {
+		t.Fatalf("二次抓取游标 = %+v，期望沿用上次游标", adapter.cursors[1])
+	}
+}
+
+// TestAdapterErrorDoesNotBlockOthers：一个来源抓取失败不影响其它来源。
+func TestAdapterErrorDoesNotBlockOthers(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPool(t)
+
+	bad := &fakeAdapter{name: "bad", err: errors.New("上游 503")}
+	good := &fakeAdapter{
+		name:    "good",
+		batches: []etl.Batch{{Records: []domain.SourceRecord{newRecord("nvd", "CVE-2024-0001", "CVE-2024-0001")}}},
+	}
+	pipeline := etl.NewPipeline(pool, []etl.Adapter{bad, good})
+
+	results, err := pipeline.RunAll(ctx)
+	if err == nil {
+		t.Fatal("RunAll 应返回聚合错误")
+	}
+	if !strings.Contains(err.Error(), "bad") {
+		t.Fatalf("聚合错误 = %v，期望包含来源名", err)
+	}
+	if results["bad"].Upserted != 0 {
+		t.Fatalf("失败来源的统计 = %+v，期望 upserted=0", results["bad"])
+	}
+	if results["good"].Upserted != 1 {
+		t.Fatalf("正常来源的统计 = %+v，期望 upserted=1", results["good"])
+	}
+	// 正常来源的记录必须入库。
+	mustCount(t, pool, 1, `SELECT count(*) FROM vulnerabilities`)
+	mustCount(t, pool, 1, `SELECT count(*) FROM vulnerability_sources`)
+
+	// 失败来源要留下同步状态与错误信息。
+	if got := mustText(t, pool, `SELECT last_status FROM sync_state WHERE source='bad'`); got != "failed" {
+		t.Fatalf("bad 的 last_status = %q，期望 %q", got, "failed")
+	}
+	if got := mustText(t, pool, `SELECT last_error FROM sync_state WHERE source='bad'`); !strings.Contains(got, "503") {
+		t.Fatalf("bad 的 last_error = %q，期望包含上游错误", got)
+	}
+	if got := mustText(t, pool, `SELECT status FROM sync_runs WHERE source='bad' ORDER BY id DESC LIMIT 1`); got != "failed" {
+		t.Fatalf("bad 的 sync_runs.status = %q，期望 %q", got, "failed")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 额外约束用例
+// ---------------------------------------------------------------------------
+
+// TestEmptyPrimaryIDIsSkipped：空 primary_id 的记录必须跳过并计入失败。
+func TestEmptyPrimaryIDIsSkipped(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPool(t)
+
+	empty := newRecord("nvd", "CVE-2024-0002", "")
+	good := newRecord("nvd", "CVE-2024-0001", "CVE-2024-0001")
+	adapter := &fakeAdapter{
+		name:    "nvd",
+		batches: []etl.Batch{{Records: []domain.SourceRecord{empty, good}}},
+	}
+	pipeline := etl.NewPipeline(pool, []etl.Adapter{adapter})
+
+	res, err := pipeline.Run(ctx, "nvd")
+	if err != nil {
+		t.Fatalf("同步失败：%v", err)
+	}
+	if res.Failed != 1 || res.Upserted != 1 {
+		t.Fatalf("同步统计 = %+v，期望 failed=1 upserted=1", res)
+	}
+	// 不得插入空 primary_id。
+	mustCount(t, pool, 1, `SELECT count(*) FROM vulnerabilities`)
+	mustCount(t, pool, 0, `SELECT count(*) FROM vulnerabilities WHERE primary_id=''`)
+	mustCount(t, pool, 1, `SELECT count(*) FROM vulnerability_sources`)
+
+	var failed int
+	if err := pool.QueryRow(ctx, `SELECT failed FROM sync_runs WHERE source='nvd' ORDER BY id DESC LIMIT 1`).Scan(&failed); err != nil {
+		t.Fatalf("读取 sync_runs 失败：%v", err)
+	}
+	if failed != 1 {
+		t.Fatalf("sync_runs.failed = %d，期望 1", failed)
+	}
+	var lastError string
+	if err := pool.QueryRow(ctx, `SELECT last_error FROM sync_state WHERE source='nvd'`).Scan(&lastError); err != nil {
+		t.Fatalf("读取 sync_state 失败：%v", err)
+	}
+	if !strings.Contains(lastError, "empty primary_id") {
+		t.Fatalf("last_error = %q，期望包含 empty primary_id", lastError)
+	}
+}
+
+// TestSnapshotIsNormalized：写入库的快照与主表状态/严重度都是归一化小写取值。
+func TestSnapshotIsNormalized(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPool(t)
+
+	rec := newRecord("cnnvd", "CNNVD-2024-1111", "CNNVD-2024-1111")
+	rec.Status = domain.Status("REJECTED")
+	rec.Vulnerability.Status = domain.Status("REJECTED")
+	rec.Vulnerability.Severity = domain.Severity("HIGH")
+
+	adapter := &fakeAdapter{name: "cnnvd", batches: []etl.Batch{{Records: []domain.SourceRecord{rec}}}}
+	pipeline := etl.NewPipeline(pool, []etl.Adapter{adapter})
+	if _, err := pipeline.Run(ctx, "cnnvd"); err != nil {
+		t.Fatalf("同步失败：%v", err)
+	}
+
+	if got := mustText(t, pool, `SELECT status FROM vulnerabilities`); got != "rejected" {
+		t.Fatalf("status = %q，期望小写 %q", got, "rejected")
+	}
+	if got := mustText(t, pool, `SELECT severity FROM vulnerabilities`); got != "high" {
+		t.Fatalf("severity = %q，期望小写 %q", got, "high")
+	}
+
+	var payload []byte
+	if err := pool.QueryRow(ctx,
+		`SELECT normalized FROM vulnerability_sources WHERE source='cnnvd' AND source_id='CNNVD-2024-1111'`,
+	).Scan(&payload); err != nil {
+		t.Fatalf("读取归一化快照失败：%v", err)
+	}
+	var snap struct {
+		Version       int    `json:"version"`
+		Status        string `json:"status"`
+		Vulnerability struct {
+			Severity string `json:"severity"`
+			Status   string `json:"status"`
+		} `json:"vulnerability"`
+	}
+	if err := json.Unmarshal(payload, &snap); err != nil {
+		t.Fatalf("解析归一化快照失败：%v", err)
+	}
+	if snap.Version == 0 {
+		t.Fatalf("快照缺少版本号：%s", string(payload))
+	}
+	if snap.Status != "rejected" {
+		t.Fatalf("快照 status = %q，期望 %q", snap.Status, "rejected")
+	}
+	if snap.Vulnerability.Status != "rejected" {
+		t.Fatalf("快照 vulnerability.status = %q，期望 %q", snap.Vulnerability.Status, "rejected")
+	}
+	if snap.Vulnerability.Severity != "high" {
+		t.Fatalf("快照 vulnerability.severity = %q，期望 %q", snap.Vulnerability.Severity, "high")
+	}
+}
+
+// TestVendorEmptyStringIsNotNull：空 vendor 落库为 ”，保证唯一键有效。
+func TestVendorEmptyStringIsNotNull(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPool(t)
+
+	rec := newRecord("osv", "OSV-2024-0001", "GHSA-xxxx-yyyy-zzzz")
+	rec.Affected[0].Vendor = ""
+
+	adapter := &fakeAdapter{name: "osv", batches: []etl.Batch{{Records: []domain.SourceRecord{rec}}}}
+	pipeline := etl.NewPipeline(pool, []etl.Adapter{adapter})
+	if _, err := pipeline.Run(ctx, "osv"); err != nil {
+		t.Fatalf("同步失败：%v", err)
+	}
+
+	var isNull bool
+	var vendor string
+	if err := pool.QueryRow(ctx, `SELECT vendor IS NULL, vendor FROM affected_products`).Scan(&isNull, &vendor); err != nil {
+		t.Fatalf("读取受影响产品失败：%v", err)
+	}
+	if isNull {
+		t.Fatal("vendor 不应为 NULL")
+	}
+	if vendor != "" {
+		t.Fatalf("vendor = %q，期望空串", vendor)
+	}
+}
+
+// TestAffectedVersionRangeRawNotEmpty：受影响产品的版本区间原文必须非空。
+func TestAffectedVersionRangeRawNotEmpty(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPool(t)
+
+	rec := newRecord("osv", "OSV-2024-0001", "GHSA-xxxx-yyyy-zzzz")
+	rec.Affected[0].VersionRangeRaw = ""
+
+	adapter := &fakeAdapter{name: "osv", batches: []etl.Batch{{Records: []domain.SourceRecord{rec}}}}
+	pipeline := etl.NewPipeline(pool, []etl.Adapter{adapter})
+	if _, err := pipeline.Run(ctx, "osv"); err != nil {
+		t.Fatalf("同步失败：%v", err)
+	}
+
+	mustCount(t, pool, 0, `SELECT count(*) FROM affected_products WHERE version_range_raw IS NULL OR version_range_raw=''`)
+	if got := mustText(t, pool, `SELECT version_range_raw FROM affected_products`); got == "" {
+		t.Fatal("version_range_raw 不应为空")
+	}
+}
+
+// TestEmbeddingJobEnqueued：入库后应有向量待办，内容变化时重新入队。
+func TestEmbeddingJobEnqueued(t *testing.T) {
+	ctx := context.Background()
+	pool := newTestPool(t)
+
+	rec := newRecord("nvd", "CVE-2024-0001", "CVE-2024-0001")
+	adapter := &fakeAdapter{name: "nvd", batches: []etl.Batch{{Records: []domain.SourceRecord{rec}}}}
+	pipeline := etl.NewPipeline(pool, []etl.Adapter{adapter})
+	if _, err := pipeline.Run(ctx, "nvd"); err != nil {
+		t.Fatalf("同步失败：%v", err)
+	}
+	mustCount(t, pool, 1, `SELECT count(*) FROM embedding_jobs WHERE status='pending'`)
+
+	// 内容变化（标题更新）后重新入队。
+	changed := newRecord("nvd", "CVE-2024-0001", "CVE-2024-0001")
+	changed.Vulnerability.Title = "示例漏洞（修订）"
+	adapter.batches = []etl.Batch{{Records: []domain.SourceRecord{changed}}}
+	if _, err := pipeline.Run(ctx, "nvd"); err != nil {
+		t.Fatalf("二次同步失败：%v", err)
+	}
+	mustCount(t, pool, 1, `SELECT count(*) FROM embedding_jobs WHERE status='pending'`)
+	if got := mustText(t, pool, `SELECT title FROM vulnerabilities`); got != "示例漏洞（修订）" {
+		t.Fatalf("title = %q，期望更新后的标题", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 修复轮（2026-12-04）回归用例
+// ---------------------------------------------------------------------------
+
+// runBatches 依次执行给定批次，每个批次触发一次来源同步，返回每次同步的统计。
+func runBatches(t *testing.T, pool *pgxpool.Pool, source string, batches []etl.Batch) []etl.Result {
+	t.Helper()
+	ctx := context.Background()
+	adapter := &fakeAdapter{name: source, batches: batches}
+	pipeline := etl.NewPipeline(pool, []etl.Adapter{adapter})
+	out := make([]etl.Result, 0, len(batches))
+	for i := range batches {
+		res, err := pipeline.Run(ctx, source)
+		if err != nil {
+			t.Fatalf("第 %d 次同步失败：%v", i+1, err)
+		}
+		out = append(out, res)
+	}
+	return out
+}
+
+// mustStrings 查询多行字符串列（按查询给定的顺序返回）。
+func mustStrings(t *testing.T, pool *pgxpool.Pool, query string, args ...any) []string {
+	t.Helper()
+	rows, err := pool.Query(context.Background(), query, args...)
+	if err != nil {
+		t.Fatalf("查询失败（%s）：%v", query, err)
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var s string
+		if err := rows.Scan(&s); err != nil {
+			t.Fatalf("读取查询结果失败：%v", err)
+		}
+		out = append(out, s)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历查询结果失败：%v", err)
+	}
+	return out
+}
+
+// mustInt64 查询单行整型值。
+func mustInt64(t *testing.T, pool *pgxpool.Pool, query string, args ...any) int64 {
+	t.Helper()
+	var got int64
+	if err := pool.QueryRow(context.Background(), query, args...).Scan(&got); err != nil {
+		t.Fatalf("查询失败（%s）：%v", query, err)
+	}
+	return got
+}
+
+// TestIdentityCandidateNormalization 覆盖身份候选归一口径：
+//
+//   - Critical-1：候选必须与写入路径共用 domain.NormalizePrimaryID，
+//     否则小写候选查不到库里的大写主键 → 走 INSERT → 撞
+//     vulnerabilities_primary_id_key → 整条事务回滚、记录丢失；
+//   - Important-1：GHSA/OSV/AVD 前缀**不做**大写归一（大小写敏感），
+//     跨来源合并只允许走 RefURLs 的 referenced 通道；
+//   - M-2：direct 候选里的 source_id 只允许匹配同一 source 的行；
+//   - M-5：CVE-/CNNVD-/CNVD- 前缀统一大写，其余保持原样。
+//
+// 每个场景连续跑两轮，验证幂等：行数与规范 ID 集合保持不变。
+func TestIdentityCandidateNormalization(t *testing.T) {
+	const ghsaAdvisory = "https://github.com/advisories/GHSA-jfj8-2c5p-hpjv"
+
+	// withRef 追加一条参考链接。
+	withRef := func(rec domain.SourceRecord, ref string) domain.SourceRecord {
+		rec.Vulnerability.RefURLs = append(append([]string{}, rec.Vulnerability.RefURLs...), ref)
+		return rec
+	}
+
+	cases := []struct {
+		name        string
+		batches     []etl.Batch
+		wantVulns   int
+		wantSources int
+		wantOwners  int
+		wantPrimary []string
+	}{
+		{
+			// 评审探针 1：先入库 (cvelistv5, CVE-2024-9001)，再入库
+			// (osv, GHSA-probe-0001, primary_id="cve-2024-9001")。
+			// 修复前第二条查不到已有行 → INSERT 撞唯一约束 → 整条丢失
+			// （Fetched=1, Upserted=0, Failed=1）。
+			name: "大小写混写 primary_id 跨来源幂等入库",
+			batches: []etl.Batch{
+				{Records: []domain.SourceRecord{newRecord("cvelistv5", "CVE-2024-9001", "CVE-2024-9001")}},
+				{Records: []domain.SourceRecord{newRecord("osv", "GHSA-probe-0001", "cve-2024-9001")}},
+			},
+			wantVulns:   1,
+			wantSources: 2,
+			wantOwners:  1,
+			wantPrimary: []string{"CVE-2024-9001"},
+		},
+		{
+			name: "同源 source_id 大小写混写幂等入库",
+			batches: []etl.Batch{
+				{Records: []domain.SourceRecord{newRecord("nvd", "CVE-2024-9001", "CVE-2024-9001")}},
+				{Records: []domain.SourceRecord{newRecord("nvd", "cve-2024-9001", "cve-2024-9001")}},
+			},
+			wantVulns:   1,
+			wantSources: 2,
+			wantOwners:  1,
+			wantPrimary: []string{"CVE-2024-9001"},
+		},
+		{
+			// 评审探针 2：osv 记录以 GHSA 为主键，nvd 记录通过参考链接
+			// 引用该 GHSA —— 两者是同一漏洞，应合并为一行。
+			// 修复前 GHSA 候选被大写成 "GHSA-JFJ8-2C5P-HPJV"，
+			// 命不中库里的 "GHSA-jfj8-2c5p-hpjv" → 两行。
+			name: "GHSA 主键跨来源引用合并",
+			batches: []etl.Batch{
+				{Records: []domain.SourceRecord{newRecord("osv", "GHSA-jfj8-2c5p-hpjv", "GHSA-jfj8-2c5p-hpjv")}},
+				{Records: []domain.SourceRecord{
+					withRef(newRecord("nvd", "CVE-2024-1234", "CVE-2024-1234"), ghsaAdvisory),
+				}},
+			},
+			wantVulns:   1,
+			wantSources: 2,
+			wantOwners:  1,
+			wantPrimary: []string{"CVE-2024-1234"},
+		},
+		{
+			// M-5：GHSA 是大小写敏感的不透明 ID，两种大小写属于两个漏洞，
+			// 落库两行是预期行为。
+			name: "GHSA 大小写敏感保持两行",
+			batches: []etl.Batch{
+				{Records: []domain.SourceRecord{newRecord("osv", "GHSA-jfj8-2c5p-hpjv", "GHSA-jfj8-2c5p-hpjv")}},
+				{Records: []domain.SourceRecord{newRecord("osv", "GHSA-JFJ8-2C5P-HPJV", "GHSA-JFJ8-2C5P-HPJV")}},
+			},
+			wantVulns:   2,
+			wantSources: 2,
+			wantOwners:  2,
+			wantPrimary: []string{"GHSA-JFJ8-2C5P-HPJV", "GHSA-jfj8-2c5p-hpjv"},
+		},
+		{
+			// M-2：短 source_id 不得参与全局 primary_id 匹配，
+			// 只有同一 source 的行才允许被它命中。
+			name: "source_id 不跨来源匹配",
+			batches: []etl.Batch{
+				{Records: []domain.SourceRecord{newRecord("osv", "GHSA-shared-0001", "GHSA-shared-0001")}},
+				{Records: []domain.SourceRecord{newRecord("nvd", "GHSA-shared-0001", "CVE-2024-7777")}},
+			},
+			wantVulns:   2,
+			wantSources: 2,
+			wantOwners:  2,
+			wantPrimary: []string{"CVE-2024-7777", "GHSA-shared-0001"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := newTestPool(t)
+			// 连续两轮：既验证首轮入库，也验证重复入库的幂等性。
+			for round := 1; round <= 2; round++ {
+				results := runBatches(t, pool, "mixed", tc.batches)
+				for i, res := range results {
+					wantUpserted := len(tc.batches[i].Records)
+					if res.Upserted != wantUpserted || res.Failed != 0 {
+						t.Fatalf("第 %d 轮第 %d 批统计 = %+v，期望 upserted=%d failed=0",
+							round, i+1, res, wantUpserted)
+					}
+				}
+				mustCount(t, pool, tc.wantVulns, `SELECT count(*) FROM vulnerabilities`)
+				mustCount(t, pool, tc.wantSources, `SELECT count(*) FROM vulnerability_sources`)
+			}
+
+			got := mustStrings(t, pool, `SELECT primary_id FROM vulnerabilities`)
+			want := append([]string{}, tc.wantPrimary...)
+			sort.Strings(got)
+			sort.Strings(want)
+			if len(got) != len(want) {
+				t.Fatalf("primary_id 集合 = %v，期望 %v", got, want)
+			}
+			for i := range got {
+				if got[i] != want[i] {
+					t.Fatalf("primary_id 集合 = %v，期望 %v", got, want)
+				}
+			}
+			// 明细必须挂到漏洞行上，不能有孤儿。
+			mustCount(t, pool, tc.wantOwners, `SELECT count(DISTINCT vulnerability_id) FROM vulnerability_sources`)
+			mustCount(t, pool, 0, `
+				SELECT count(*) FROM vulnerability_sources s
+				WHERE NOT EXISTS (SELECT 1 FROM vulnerabilities v WHERE v.id = s.vulnerability_id)`)
+		})
+	}
+}
+
+// TestLastAffectedPersisted：受影响产品带 LastAffected 时必须落库到
+// affected_products.last_affected（该字段此前只有实现、没有护栏）。
+func TestLastAffectedPersisted(t *testing.T) {
+	cases := []struct {
+		name     string
+		affected domain.AffectedProduct
+		want     string
+	}{
+		{
+			name: "semver 区间带 last_affected",
+			affected: domain.AffectedProduct{
+				Source:              "osv",
+				Vendor:              "example",
+				Product:             "example-lib",
+				ProductDisplay:      "Example Lib",
+				RangeKind:           "semver",
+				VersionStart:        "1.0.0",
+				VersionEnd:          "1.2.0",
+				VersionEndInclusive: true,
+				LastAffected:        "1.2.3",
+			},
+			want: "1.2.3",
+		},
+		{
+			name: "cpe 区间带 last_affected",
+			affected: domain.AffectedProduct{
+				Source:         "nvd",
+				Vendor:         "example",
+				Product:        "example-lib",
+				ProductDisplay: "Example Lib",
+				RangeKind:      "cpe",
+				VersionStart:   "2.0.0",
+				VersionEnd:     "2.1.0",
+				LastAffected:   "2.0.9",
+			},
+			want: "2.0.9",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := newTestPool(t)
+
+			rec := newRecord(tc.affected.Source, "CVE-2024-9001", "CVE-2024-9001")
+			rec.Affected = []domain.AffectedProduct{tc.affected}
+
+			runBatches(t, pool, tc.affected.Source, []etl.Batch{{Records: []domain.SourceRecord{rec}}})
+
+			mustCount(t, pool, 1, `SELECT count(*) FROM affected_products`)
+			if got := mustText(t, pool, `SELECT coalesce(last_affected,'') FROM affected_products`); got != tc.want {
+				t.Fatalf("last_affected = %q，期望 %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestUpdatedAtOnlyRefreshedOnContentChange（M-1）：updated_at 表达
+// "最后变更时间"，只在漏洞内容实际变化时刷新；内容未变的重复同步
+// 不得把它刷成"最后同步时间"。
+func TestUpdatedAtOnlyRefreshedOnContentChange(t *testing.T) {
+	pool := newTestPool(t)
+
+	// 2020-01-01T00:00:00Z 的纪元秒，用于把 updated_at 钉到一个过去时刻。
+	const fixedEpoch int64 = 1577836800
+
+	rec := newRecord("nvd", "CVE-2024-0001", "CVE-2024-0001")
+	runBatches(t, pool, "nvd", []etl.Batch{{Records: []domain.SourceRecord{rec}}})
+
+	if _, err := pool.Exec(context.Background(),
+		`UPDATE vulnerabilities SET updated_at = to_timestamp($1)`, fixedEpoch); err != nil {
+		t.Fatalf("重置 updated_at 失败：%v", err)
+	}
+
+	// 内容未变的重复同步：updated_at 不得刷新。
+	runBatches(t, pool, "nvd", []etl.Batch{{Records: []domain.SourceRecord{rec}}})
+	if got := mustInt64(t, pool, `SELECT extract(epoch from updated_at)::bigint FROM vulnerabilities`); got != fixedEpoch {
+		t.Fatalf("内容未变时 updated_at 被刷新为 %d，期望保持 %d", got, fixedEpoch)
+	}
+
+	// 内容变化（标题更新）：updated_at 必须刷新。
+	changed := newRecord("nvd", "CVE-2024-0001", "CVE-2024-0001")
+	changed.Vulnerability.Title = "示例漏洞（修订）"
+	runBatches(t, pool, "nvd", []etl.Batch{{Records: []domain.SourceRecord{changed}}})
+	if got := mustInt64(t, pool, `SELECT extract(epoch from updated_at)::bigint FROM vulnerabilities`); got == fixedEpoch {
+		t.Fatal("内容变化后 updated_at 未刷新")
+	}
+	if got := mustText(t, pool, `SELECT title FROM vulnerabilities`); got != "示例漏洞（修订）" {
+		t.Fatalf("title = %q，期望更新后的标题", got)
+	}
+}
+
+// TestEmbeddingJobReassignedOnMerge（M-3）：两行合并为一行时，
+// 被删行的向量任务必须改挂到保留行：行数不丢、attempts 保留、
+// vulnerability_id 指向保留行、不得残留孤儿任务。
+func TestEmbeddingJobReassignedOnMerge(t *testing.T) {
+	pool := newTestPool(t)
+
+	cnnvd := newRecord("cnnvd", "CNNVD-2024-1111", "CNNVD-2024-1111")
+	nvd := newRecord("nvd", "CVE-2024-2222", "CVE-2024-2222")
+	bridge := newRecord("osv", "OSV-2024-3333", "CVE-2024-2222")
+	bridge.Vulnerability.RefURLs = append(bridge.Vulnerability.RefURLs,
+		"https://cnnvd.example.test/CNNVD-2024-1111")
+
+	// 先让两行各自产生一个向量任务。
+	runBatches(t, pool, "mixed", []etl.Batch{
+		{Records: []domain.SourceRecord{cnnvd}},
+		{Records: []domain.SourceRecord{nvd}},
+	})
+	mustCount(t, pool, 2, `SELECT count(*) FROM vulnerabilities`)
+	mustCount(t, pool, 2, `SELECT count(*) FROM embedding_jobs`)
+
+	keepID := mustText(t, pool, `SELECT id::text FROM vulnerabilities WHERE primary_id='CVE-2024-2222'`)
+	dropID := mustText(t, pool, `SELECT id::text FROM vulnerabilities WHERE primary_id='CNNVD-2024-1111'`)
+
+	// 把保留行的任务删掉，并给被删行的任务标上重试次数，
+	// 以便验证改挂后任务没有丢失、attempts 被保留。
+	if _, err := pool.Exec(context.Background(),
+		`DELETE FROM embedding_jobs WHERE vulnerability_id = $1::uuid`, keepID); err != nil {
+		t.Fatalf("删除保留行的向量任务失败：%v", err)
+	}
+	if _, err := pool.Exec(context.Background(),
+		`UPDATE embedding_jobs SET status='done', attempts=3 WHERE vulnerability_id = $1::uuid`, dropID); err != nil {
+		t.Fatalf("更新被删行的向量任务失败：%v", err)
+	}
+
+	// 桥接记录把两行合并为一行。
+	runBatches(t, pool, "mixed", []etl.Batch{{Records: []domain.SourceRecord{bridge}}})
+
+	mustCount(t, pool, 1, `SELECT count(*) FROM vulnerabilities`)
+	if got := mustText(t, pool, `SELECT primary_id FROM vulnerabilities`); got != "CVE-2024-2222" {
+		t.Fatalf("primary_id = %q，期望保留行的 %q", got, "CVE-2024-2222")
+	}
+
+	// 向量任务：行数不丢、改挂到保留行、attempts 保留、状态回到待办。
+	mustCount(t, pool, 1, `SELECT count(*) FROM embedding_jobs`)
+	mustCount(t, pool, 1, `SELECT count(DISTINCT vulnerability_id) FROM embedding_jobs`)
+	if got := mustText(t, pool, `SELECT vulnerability_id::text FROM embedding_jobs`); got != keepID {
+		t.Fatalf("向量任务 vulnerability_id = %q，期望改挂到保留行 %q", got, keepID)
+	}
+	if got := mustText(t, pool, `SELECT attempts::text FROM embedding_jobs`); got != "3" {
+		t.Fatalf("向量任务 attempts = %q，期望保留为 %q", got, "3")
+	}
+	if got := mustText(t, pool, `SELECT status FROM embedding_jobs`); got != "pending" {
+		t.Fatalf("向量任务 status = %q，期望 %q", got, "pending")
+	}
+	// 不得残留指向已删除漏洞行的孤儿任务。
+	mustCount(t, pool, 0, `
+		SELECT count(*) FROM embedding_jobs e
+		WHERE NOT EXISTS (SELECT 1 FROM vulnerabilities v WHERE v.id = e.vulnerability_id)`)
+	// 被删的漏洞行确实消失，明细全部改挂。
+	mustCount(t, pool, 0, `SELECT count(*) FROM vulnerabilities WHERE id = $1::uuid`, dropID)
+	mustCount(t, pool, 3, `SELECT count(*) FROM vulnerability_sources`)
+	mustCount(t, pool, 1, `SELECT count(DISTINCT vulnerability_id) FROM vulnerability_sources`)
+}
