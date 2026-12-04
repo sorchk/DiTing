@@ -19,9 +19,8 @@ import "strings"
 // vulnerabilities_primary_id_key 唯一约束，导致整条记录（含事务内全部写入）回滚丢失。
 //
 // 与 domain.ChoosePrimaryID 的关系：
-// ChoosePrimaryID 负责"选哪个"（C1 回退链），本函数负责"归一成什么"。
-// 控制器将在合并阶段把 ChoosePrimaryID 改为复用本函数，
-// 本文件不得与 internal/domain/ids.go 的既有实现分叉。
+// ChoosePrimaryID 负责"选哪个"（C1 回退链），本函数负责"归一成什么"；
+// ChoosePrimaryID 已改为复用本函数，全项目只有这一处归一实现。
 func NormalizePrimaryID(id string) string {
 	id = strings.TrimSpace(id)
 	if id == "" {

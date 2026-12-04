@@ -84,14 +84,14 @@ func ChoosePrimaryID(candidates []string) string {
 		switch {
 		case HasCVEID(c):
 			// CVE 优先级最高，命中即返回。
-			return upperKnownPrefix(c, "CVE-")
+			return NormalizePrimaryID(c)
 		case HasCNNVDID(c):
 			if cnnvd == "" {
-				cnnvd = upperKnownPrefix(c, "CNNVD-")
+				cnnvd = NormalizePrimaryID(c)
 			}
 		case HasCNVDID(c):
 			if cnvd == "" {
-				cnvd = upperKnownPrefix(c, "CNVD-")
+				cnvd = NormalizePrimaryID(c)
 			}
 		default:
 			if other == "" {
@@ -106,15 +106,6 @@ func ChoosePrimaryID(candidates []string) string {
 		return cnvd
 	}
 	return other
-}
-
-// upperKnownPrefix 只把 s 的已知前缀转大写，其余部分保持原样：
-// "cve-2024-abc" → "CVE-2024-abc"；前缀不匹配时原样返回。
-func upperKnownPrefix(s, prefix string) string {
-	if len(s) < len(prefix) || !strings.EqualFold(s[:len(prefix)], prefix) {
-		return s
-	}
-	return strings.ToUpper(prefix) + s[len(prefix):]
 }
 
 // hasPrefixFold 判断 s 是否以 prefix 开头（大小写不敏感），比较前去除首尾空白。
