@@ -409,6 +409,9 @@ func mergeAffectedItem(a, b domain.AffectedProduct) domain.AffectedProduct {
 	if a.VersionExact == "" {
 		a.VersionExact = b.VersionExact
 	}
+	if a.LastAffected == "" {
+		a.LastAffected = b.LastAffected
+	}
 	if a.VersionRangeRaw == "" {
 		a.VersionRangeRaw = b.VersionRangeRaw
 	}
