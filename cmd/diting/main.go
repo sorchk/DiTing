@@ -265,10 +265,22 @@ func runServe(allowRemote bool) error {
 
 	// 初始化令牌：环境变量优先；未配置时回落到系统设置表里的 auth.setup_token
 	// （由 `diting setup-token --generate` 写入）。
+	//
+	// 设计文档 §7:518：环境变量与设置表都没有时，首次启动随机生成并打印到启动日志。
 	if cfg.SetupToken == "" {
-		if token, err := loadSetupToken(ctx, pool); err == nil && token != "" {
-			cfg.SetupToken = token
+		token, err := loadSetupToken(ctx, pool)
+		if err != nil {
+			return err
 		}
+		if token == "" {
+			token, err = generateSetupToken(ctx, pool)
+			if err != nil {
+				return err
+			}
+			fmt.Printf("已生成初始化令牌（bootstrap token）：%s\n", token)
+			fmt.Println("请妥善保存；之后可用 `diting setup-token` 重新打印。")
+		}
+		cfg.SetupToken = token
 	}
 
 	router := api.NewRouter(api.Deps{

@@ -250,12 +250,9 @@ func runSetupToken(args []string) error {
 		return errors.New("未找到初始化令牌")
 	}
 
-	token, err := generateRandomPassword()
+	token, err := generateSetupToken(ctx, pool)
 	if err != nil {
 		return fmt.Errorf("生成初始化令牌失败：%w", err)
-	}
-	if err := svc.Set(ctx, settings.KeySetupToken, token, true, nil); err != nil {
-		return fmt.Errorf("写入初始化令牌失败：%w", err)
 	}
 	fmt.Printf("已生成初始化令牌：%s\n", token)
 	return nil
@@ -290,9 +287,33 @@ func firstOrEmpty(items []string) string {
 	return items[0]
 }
 
+// generateSetupToken 生成新的初始化令牌并存入系统设置表。
+//
+// 令牌以 secret 形式落库（AES-GCM 加密），明文只在返回值里出现一次。
+func generateSetupToken(ctx context.Context, pool *pgxpool.Pool) (string, error) {
+	raw, err := randomToken(setupTokenBytes)
+	if err != nil {
+		return "", err
+	}
+	encKey, err := config.OTPEncryptionKey(os.Getenv)
+	if err != nil {
+		return "", err
+	}
+	svc := settings.New(pool, encKey)
+	if err := svc.Set(ctx, settings.KeySetupToken, raw, true, nil); err != nil {
+		return "", err
+	}
+	return raw, nil
+}
+
 // generateRandomPassword 生成随机口令（base64url，无填充）。
 func generateRandomPassword() (string, error) {
-	raw := make([]byte, setupTokenBytes)
+	return randomToken(setupTokenBytes)
+}
+
+// randomToken 生成 n 字节的随机令牌，返回 base64url 编码（无填充）。
+func randomToken(n int) (string, error) {
+	raw := make([]byte, n)
 	if _, err := rand.Read(raw); err != nil {
 		return "", err
 	}

@@ -502,6 +502,7 @@ CREATE TABLE system_settings (
 | `etl.proxy` | string | `ETL_PROXY` | 只作用于漏洞源抓取 |
 | `etl.avd_enabled` | bool | `ETL_AVD_ENABLED` | AVD 开关 |
 | `etl.avd_crawl_interval` | duration | `ETL_AVD_CRAWL_INTERVAL` | |
+| `auth.setup_token` | secret | `SETUP_TOKEN` | 初始化令牌（bootstrap token）；环境变量优先，未配置时由服务端生成并存这里 |
 
 读取规则：
 
@@ -515,7 +516,7 @@ CREATE TABLE system_settings (
 
 **账号来源（D5）**
 
-- 首次启动后，`POST /api/v1/setup` 仅在 `users` 表为空时可用，创建第一个 admin；之后该端点永久返回 409。**必须携带 bootstrap token（C4）**：`SETUP_TOKEN` 显式配置；未配置时首次启动随机生成并打印到启动日志（`diting setup-token` 可重新打印）。校验失败返回 403 并写审计。
+- 首次启动后，`POST /api/v1/setup` 仅在 `users` 表为空时可用，创建第一个 admin；之后该端点永久返回 409。**必须携带 bootstrap token（C4）**：`SETUP_TOKEN` 显式配置时优先用它；未配置时服务端在首次启动时随机生成一个令牌，**以 secret 形式存入 `system_settings`（键 `auth.setup_token`，AES-GCM 加密，密钥复用 `OTP_ENCRYPTION_KEY`）并打印到启动日志**，之后可用 `diting setup-token` 重新打印（`diting setup-token --generate` 可显式生成）。校验失败返回 403 并写审计。
 - 之后只有 admin 能创建用户（`POST /api/v1/users`）、禁用/启用用户、改角色。禁用用户时撤销其全部会话与 MCP 令牌。
 - **admin 破窗（C4）**：本机执行 `diting admin reset-password <username>`（需要数据库连接）重置密码，同时撤销该用户全部会话与未消费的 challenge，并写审计 `user.password_reset_cli`。admin 丢失密码 + OTP + 恢复码时，这是唯一恢复路径。
 - **admin 在界面重置他人密码（D17 / C9）**：`POST /api/v1/users/{id}/reset-password` 生成一次性临时密码（**仅此一次返回**，服务端不存明文），置 `must_change_password = TRUE`，撤销该用户全部会话与未消费 challenge，写审计 `user.password_reset`。admin 不能直接指定新密码。

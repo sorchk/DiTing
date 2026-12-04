@@ -63,7 +63,7 @@ make build
 
 ### 首次使用
 
-1. 设置 `SETUP_TOKEN`（留空则启动时随机生成并打印到日志）。
+1. 设置 `SETUP_TOKEN`（留空则启动时随机生成并存入 `system_settings`，同时打印到日志；之后可用 `diting setup-token` 重新打印）。
 2. 打开前端，用 `POST /api/v1/setup` 提交该令牌创建第一个管理员账号。
 3. 管理员可在管理界面创建 MCP 令牌，供外部 AI Agent 使用。
 
@@ -76,11 +76,13 @@ make build
 | `diting import cvelistv5 [--archive <路径> \| --url <资产地址>]` | 从 cvelistV5 全量归档导入 CVE 记录 |
 | `diting import cnnvd <文件或目录>` | 从官方 XML 包手工导入 CNNVD 记录 |
 | `diting seed aliases [--allow-remote]` | 写入内置的产品别名种子 |
+| `diting setup-token [--generate] [--allow-remote]` | 打印初始化令牌；库里没有时可生成一个 |
+| `diting admin reset-password <用户名> [--allow-remote]` | 本机破窗：重置指定用户密码并撤销其会话 |
 
 ## 目录结构
 
 ```
-cmd/diting/            命令行入口（serve / migrate / import / seed）
+cmd/diting/            命令行入口（serve / migrate / import / seed / setup-token / admin）
 internal/config/       配置加载与校验
 internal/store/        数据库连接与迁移执行器
 internal/domain/       领域模型、ID 归一、合并规则
