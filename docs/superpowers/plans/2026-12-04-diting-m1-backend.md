@@ -516,6 +516,9 @@ Expected: 提交成功。
 4. **每源归一化快照必须落库**（新增迁移 `0004`）：`vulnerability_sources` 目前只有 `raw JSONB`，而重键/合并需要**每个来源的归一化字段**（不是原始 JSON）。`0004` 给 `vulnerability_sources` 增加 `normalized JSONB NOT NULL DEFAULT '{}'` 列，存 `domain.SourceRecord` 的归一化快照（`source`/`source_id`/`vulnerability`/`affected`/`status`）。合并与重键时从该列反序列化回 `domain.SourceRecord`，**不重新解析 raw**。同构幂等脚本同步进 `docs/db/`（首行 `SET search_path = public;`，`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`）。
 5. **status 终态双字段**：`domain.SourceRecord.Status` 与 `domain.Vulnerability.Status` 冲突时取终态更强者；入库层再叠加一层——库中已是 `withdrawn`/`rejected` 时，不得被新来的 `active` 改回。
 6. **CVSS 同源**：`MergeVulnerability` 输出的 score/vector 来自同一来源（同源内逐字段回退），入库层直接落 `cvss_v3_score`/`cvss_v3_vector`/`cvss_v4_score`/`cvss_v4_vector` 四列。
+7. **归一化快照用显式 DTO，不给 `domain.SourceRecord` 加 json tag**：`domain` 结构体演进会破坏历史快照兼容性。在 `internal/etl` 定义显式快照结构（字段固定、带 `version` 字段标识快照格式版本），`vulnerability_sources.normalized` 存该快照的 JSON。
+8. **`last_affected` 必须落库**：`affected_products.last_affected` 列已由迁移 `0002_vulnerabilities.sql` 提供（与 `docs/db/2026-12-04-v0.1.0-vulnerabilities.sql` 同构），入库层必须把 `domain.AffectedProduct.LastAffected` 写入该列（spec §6.5：`last_affected` 视为 `<= last` 的含端点上界）。
+9. **别名归一化走 `domain.NormalizeAlias`**：`product_aliases.alias_norm` 的唯一键口径要求"lower + 去空白"，落库前必须调用 `domain.NormalizeAlias`，不要另写一套。
 - Produces:
   ```go
   package etl
