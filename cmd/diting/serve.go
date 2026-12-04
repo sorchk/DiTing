@@ -1,0 +1,199 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/diting/diting/internal/api"
+	"github.com/diting/diting/internal/audit"
+	"github.com/diting/diting/internal/auth"
+	"github.com/diting/diting/internal/config"
+	"github.com/diting/diting/internal/etl"
+	"github.com/diting/diting/internal/etl/adapters/cvelistv5"
+	"github.com/diting/diting/internal/etl/adapters/nvd"
+	"github.com/diting/diting/internal/etl/adapters/osv"
+	"github.com/diting/diting/internal/mcp"
+	"github.com/diting/diting/internal/search"
+	"github.com/diting/diting/internal/settings"
+	"github.com/diting/diting/internal/store"
+)
+
+// appVersion 是对外声明��服务版本（MCP serverInfo 与启动横幅共用）。
+const appVersion = "0.1.0"
+
+// runServe 启动 HTTP 服务：REST + MCP 同一个端口，外加进程内 ETL 调度器。
+func runServe(allowRemote bool) error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("配置校验失败：%w", err)
+	}
+
+	fmt.Println("将使用以下配置启动谛听：")
+	printSummary(cfg)
+	fmt.Println()
+
+	target, err := describeDatabaseTarget(cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	if !target.local && !allowRemote {
+		return fmt.Errorf("拒绝在远程数据库 %s 上启动服务：如确认目标库无误，请显式加 --allow-remote", target.display())
+	}
+	fmt.Printf("目标数据库：%s\n", target.display())
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := store.Open(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return fmt.Errorf("连接数据库失败：%w", err)
+	}
+	defer pool.Close()
+
+	// 启动即迁移：服务与表结构版本绑定在同一个二进制里，先迁移再对外提供服务，
+	// 避免出现"服务已经接受请求但表还不存在"的窗口。
+	applied, err := store.MigrateWithCount(ctx, pool)
+	if err != nil {
+		return fmt.Errorf("执行迁移失败：%w", err)
+	}
+	fmt.Printf("已应用 %d 个迁移\n", applied)
+
+	encKey, err := config.OTPEncryptionKey(os.Getenv)
+	if err != nil {
+		return fmt.Errorf("读取设置加密密钥失败：%w", err)
+	}
+	settingsSvc := settings.New(pool, encKey)
+
+	recorder := audit.New(pool)
+	sessions := auth.NewSessionManager(pool, cfg.SessionTTL)
+	searchSvc := search.New(pool)
+
+	mcpHandler := mcp.NewHandler(mcp.Deps{
+		Search:         searchSvc,
+		Tokens:         mcp.NewDBTokenVerifier(pool),
+		Audit:          mcp.NewAuditSink(recorder),
+		ServerName:     "diting",
+		ServerVersion:  appVersion,
+		AllowedOrigins: cfg.MCPAllowedOrigins,
+	})
+
+	router := api.NewRouter(api.Deps{
+		Pool:       pool,
+		Cfg:        cfg,
+		Sessions:   sessions,
+		Audit:      recorder,
+		MCPHandler: mcpHandler,
+	})
+
+	sched := etl.NewScheduler(pool, newAdapterFactory(cfg, settingsSvc), etl.SchedulerOptions{
+		Interval: func(ctx context.Context) time.Duration {
+			return etlInterval(ctx, settingsSvc, cfg.ETLSyncInterval)
+		},
+		Jitter: 30 * time.Second,
+		Logf:   logf,
+	})
+	go sched.Run(ctx)
+
+	srv := &http.Server{
+		Addr:              cfg.BindAddr,
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		fmt.Printf("谛听已启动：http://%s\n", cfg.BindAddr)
+		fmt.Printf("MCP 端点：http://%s/mcp\n", cfg.BindAddr)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			return fmt.Errorf("HTTP 服务异常退出：%w", err)
+		}
+		return nil
+	case <-ctx.Done():
+		fmt.Println("收到退出信号，正在优雅关闭……")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("关闭 HTTP 服务失败：%w", err)
+	}
+	fmt.Println("已安全退出")
+	return nil
+}
+
+// newAdapterFactory 构造「每轮按当前设置重建适配器」的工厂。
+//
+// 同步间隔、User-Agent、抓取代理都可以在运行时调整（设计 §6.8 / §10），
+// 因此不能在启动时把适配器定死：设置改了以后下一个周期就该用新值。
+// 这里只构造已启用且支持自动抓取的来源；CNNVD 的适配器是桩（Fetch 返回
+// ErrNotSupported），不进调度队列——它走 diting import cnnvd 手工通道。
+func newAdapterFactory(cfg *config.Config, svc *settings.Service) etl.AdapterFactory {
+	return func(ctx context.Context) ([]etl.Adapter, error) {
+		userAgent := cfg.ETLUserAgent
+		if v, err := svc.Effective(ctx, settings.KeyETLUserAgent, cfg.ETLUserAgent); err == nil && strings.TrimSpace(v) != "" {
+			userAgent = strings.TrimSpace(v)
+		}
+		proxyURL := cfg.ETLProxy
+		if v, err := svc.Effective(ctx, settings.KeyETLProxy, cfg.ETLProxy); err == nil {
+			proxyURL = strings.TrimSpace(v)
+		}
+
+		httpClient, err := settings.NewHTTPClient(proxyURL, cfg.ETLHTTPTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("构造抓取客户端失败（ETL 代理 %q）：%w", proxyURL, err)
+		}
+
+		var adapters []etl.Adapter
+		for _, source := range cfg.ETLSources {
+			switch strings.ToLower(strings.TrimSpace(source)) {
+			case "cvelistv5":
+				adapters = append(adapters, cvelistv5.New("", httpClient, userAgent))
+			case "nvd":
+				adapters = append(adapters, nvd.New("", httpClient, cfg.ETLNVDAPIKey, userAgent))
+			case "osv":
+				adapters = append(adapters, osv.New("", httpClient, cfg.ETLOsvEcosystems, userAgent))
+			case "cnnvd":
+				// CNNVD 不做自动抓取（官方接口需前端签名，见 docs/etl/cnnvd.md）：
+				// 它走 diting import cnnvd 手工通道，出现在 ETL_SOURCES 里只表示
+				// "这是本项目认可的来源"，不进调度队列。
+				logf("ETL 调度：cnnvd 为手工导入来源，不参与自动同步")
+			default:
+				// 未知来源不静默忽略：拼错来源名会让"看起来同步了"其实什么都没做。
+				return nil, fmt.Errorf("未知的 ETL 来源 %q（当前支持 cvelistv5 / nvd / osv）", source)
+			}
+		}
+		return adapters, nil
+	}
+}
+
+// etlInterval 读取运行时同步间隔，设置缺失或非法时用配置值。
+func etlInterval(ctx context.Context, svc *settings.Service, fallback time.Duration) time.Duration {
+	raw, err := svc.Effective(ctx, settings.KeyETLSyncInterval, fallback.String())
+	if err != nil {
+		return fallback
+	}
+	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	if err != nil || d <= 0 {
+		return fallback
+	}
+	return d
+}
+
+// logf 是服务端日志输出（带时间戳，避免依赖日志级别）。
+func logf(format string, args ...any) {
+	fmt.Printf("[%s] %s\n", time.Now().Format("2006-01-02 15:04:05"), fmt.Sprintf(format, args...))
+}

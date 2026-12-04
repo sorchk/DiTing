@@ -28,13 +28,21 @@ import (
 const usageText = `谛听 diting —— 本地漏洞情报站
 
 用法：
-  diting serve     启动 HTTP 服务（尚未实现）
+  diting serve [--allow-remote]
+                    启动 HTTP 服务（REST + MCP 同端口，含 ETL 调度）
+                    目标为远程数据库时必须显式加 --allow-remote
   diting migrate   执行数据库迁移
                    目标为远程数据库时必须显式加 --allow-remote
   diting import cvelistv5 [--archive <路径> | --url <资产地址>]
                     从 cvelistV5 全量归档导入 CVE 记录
   diting import cnnvd <文件或目录>
                     从 CNNVD 官方 XML 包导入漏洞记录（手工通道）
+  diting seed aliases
+                    写入内置的人工产品别名种子
+  diting mcp-token create --name <名称> [--user <用户名>]
+                    创建 MCP 访问令牌（明文只显示这一次）
+  diting mcp-token list
+                    列出 MCP 令牌（只显示前缀）
 
 配置全部来自环境变量，参见 .env.example 与设计文档 §13。
 `
@@ -92,10 +100,11 @@ func run(args []string) error {
 	case "serve":
 		fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 		fs.Usage = func() { fmt.Fprint(fs.Output(), usageText) }
+		allowRemote := fs.Bool("allow-remote", false, "允许在非本机数据库上启动服务（必须显式确认目标库）")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		return runServe()
+		return runServe(*allowRemote)
 	case "migrate":
 		fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
 		fs.Usage = func() { fmt.Fprint(fs.Output(), usageText) }
@@ -111,6 +120,20 @@ func run(args []string) error {
 			return err
 		}
 		return runImport(fs.Args())
+	case "seed":
+		fs := flag.NewFlagSet("seed", flag.ContinueOnError)
+		fs.Usage = func() { fmt.Fprint(fs.Output(), seedUsageText) }
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		return runSeed(fs.Args())
+	case "mcp-token":
+		fs := flag.NewFlagSet("mcp-token", flag.ContinueOnError)
+		fs.Usage = func() { fmt.Fprint(fs.Output(), mcpTokenUsageText) }
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		return runMCPToken(fs.Args())
 	case "help", "-h", "--help":
 		fmt.Print(usageText)
 		return nil
@@ -118,20 +141,6 @@ func run(args []string) error {
 		fmt.Print(usageText)
 		return fmt.Errorf("未知子命令 %q", args[0])
 	}
-}
-
-// runServe 打印将要使用的配置摘要。HTTP 服务在后续任务实现。
-func runServe() error {
-	cfg, err := config.Load()
-	if err != nil {
-		return fmt.Errorf("配置校验失败：%w", err)
-	}
-
-	fmt.Println("将使用以下配置启动谛听：")
-	printSummary(cfg)
-	fmt.Println()
-	fmt.Println("serve: not implemented yet")
-	return nil
 }
 
 // runMigrate 连接数据库并执行全部未应用的迁移。
