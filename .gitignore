@@ -1,0 +1,9 @@
+.toolchain/
+.superpowers/
+web/node_modules/
+web/.next/
+web/out/
+*.log
+.env
+dist/
+bin/
