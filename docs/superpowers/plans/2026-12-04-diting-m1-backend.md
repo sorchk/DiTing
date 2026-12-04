@@ -1094,17 +1094,25 @@ Expected: 提交成功。
   ```go
   package etl
   type Alias struct { AliasNorm, Vendor, Product, AliasDisplay, Source string }
-  func NormalizeAlias(s string) string   // lower、去空白与常见分隔符（- _ . / 空格）
+  // 归一化口径统一走 domain.NormalizeAlias（lower + 去全部空白与分隔符，保留 '+' 与 '#'），
+  // 本包**不另写一套**（Task 5 强制约束 9 已要求落库走 domain.NormalizeAlias）。
   func DeriveAliases(products []domain.AffectedProduct) []Alias
   func LoadSeedAliases(fsys fs.FS, path string) ([]Alias, error)
   ```
   `Source` 取值：`seed` | `curated` | `derived_cpe` | `derived_domestic`。
 
+**强制约束（2026-12-04 补）**
+1. **归一化只有一处**：一律调用 `domain.NormalizeAlias`，**禁止**在 `internal/etl` 再定义同名函数或另写口径（两套口径会让 `product_aliases.alias_norm` 唯一键与实际落库值不一致）。
+2. **归一后为空的别名必须跳过**（`domain.NormalizeAlias("")` / 纯符号输入 → 空串 → 不产生 Alias 行）。
+3. **种子文件与派生别名都要走同一归一**；`AliasNorm` 落库前再过一次 `domain.NormalizeAlias`，`Vendor`/`Product` 走 `domain.NormalizeVendor` / `domain.NormalizeProduct`。
+4. 种子 JSON 的字段名保持示例里的 `alias` / `vendor` / `product`，`LoadSeedAliases` 负责映射到 `Alias` 结构并归一。
+
 - [ ] **Step 1: 写失败的测试**
 
 ```go
-func TestNormalizeAlias(t *testing.T) {
+func TestNormalizeAlias_DelegatesToDomain(t *testing.T) {
     // "Node.js" → "nodejs"；"Open SSL" → "openssl"；"  Django  " → "django"
+    // 断言 etl 侧结果与 domain.NormalizeAlias 完全一致（含 "C++" 保留 '+'、纯符号回落空串）
 }
 func TestDeriveAliases_FromProducts(t *testing.T) {
     // product="nginx" vendor="f5" → AliasNorm "nginx"、Source "derived_cpe"
@@ -1189,6 +1197,13 @@ Expected: 提交成功。
   ```
   排序：`cvss`（默认，`cvss_v3_score DESC NULLS LAST, published_at DESC`）、`published_desc`、`published_asc`、`type`。分页 `page` 默认 1，`page_size` 默认 20、最大 100。
 
+**强制约束（2026-12-04 补，来自 Task 6 复审裁定）**
+1. **必须按 `version.Match` 返回的 Kind 分派**：`exact` / `range` → 保留并置 `VersionMatch`；`none` → **过滤掉**该受影响产品行；`unknown` → **保留且不过滤**（宁不过滤不误过滤）。不得用"字符串包含/前缀匹配"另写一套版本判定。
+2. **`VersionMatch` 取 Kind 原值**（`"exact"` / `"range"` / `"unknown"`），供前端区分"精确命中 / 区间命中 / 版本不可判定"。
+3. **空查询不得 500**：software_name、keyword 均为空（去空白后）→ 返回明确错误（不是 panic，也不是全表扫描）。
+4. **别名扩展**：查询词先经别名表扩展为候选产品名集合，再匹配 `affected_products`（vendor + product 两列都用归一化小写比较）。
+5. **`withdrawn` / `rejected` 默认排除**，`IncludeWithdrawn=true` 时返回且 `Item.Status` 如实标注。
+6. 排序与分页的空值语义：`cvss_v3_score` 为空的排最后；`published_at` 为空的排最后（升序时排最前，见实现注释，需在测试中固化）。
 - [ ] **Step 1: 写失败的测试**
 
 `service_test.go`（集成测试，用 testsupport 独立 schema）：
