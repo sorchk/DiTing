@@ -19,6 +19,7 @@ const usageText = `谛听 diting —— 本地漏洞情报站
 用法：
   diting serve     启动 HTTP 服务（尚未实现）
   diting migrate   执行数据库迁移
+                   目标为远程数据库时必须显式加 --allow-remote
 
 配置全部来自环境变量，参见 .env.example 与设计文档 §13。
 `
@@ -48,10 +49,11 @@ func run(args []string) error {
 	case "migrate":
 		fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
 		fs.Usage = func() { fmt.Fprint(fs.Output(), usageText) }
+		allowRemote := fs.Bool("allow-remote", false, "允许对非本机数据库执行迁移（必须显式确认目标库）")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		return runMigrate()
+		return runMigrate(*allowRemote)
 	case "help", "-h", "--help":
 		fmt.Print(usageText)
 		return nil
@@ -79,11 +81,24 @@ func runServe() error {
 //
 // 迁移只需要数据库连接串，因此不经过完整配置校验：
 // 首次部署时可能还没有配置 OTP 密钥，不应因此无法建表。
-func runMigrate() error {
+//
+// 目标不是本机数据库时必须显式传 --allow-remote：
+// 迁移会改动目标库的表结构，误连远程库会造成难以回退的副作用，
+// 因此默认拒绝，只有确认过目标库才能放行。
+func runMigrate(allowRemote bool) error {
 	dsn, err := config.DatabaseURL(os.Getenv)
 	if err != nil {
 		return fmt.Errorf("读取数据库连接串失败：%w", err)
 	}
+
+	target, err := describeDatabaseTarget(dsn)
+	if err != nil {
+		return err
+	}
+	if !target.local && !allowRemote {
+		return fmt.Errorf("拒绝在远程数据库 %s 上执行迁移：如确认目标库无误，请显式加 --allow-remote", target.display())
+	}
+	fmt.Printf("目标数据库：%s\n", target.display())
 
 	ctx := context.Background()
 	pool, err := store.Open(ctx, dsn)
@@ -98,6 +113,45 @@ func runMigrate() error {
 	}
 	fmt.Printf("已应用 %d 个迁移\n", applied)
 	return nil
+}
+
+// databaseTarget 描述迁移的目标库。
+type databaseTarget struct {
+	host   string
+	dbName string
+	local  bool
+}
+
+// display 返回用于日志与报错的目标库描述（不含口令）。
+func (t databaseTarget) display() string {
+	return t.host + "/" + t.dbName
+}
+
+// describeDatabaseTarget 解析连接串，得到目标主机与库名，并判断是否为本机。
+func describeDatabaseTarget(dsn string) (databaseTarget, error) {
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return databaseTarget{}, fmt.Errorf("解析数据库连接串失败：%w", err)
+	}
+	host := u.Hostname()
+	dbName := strings.TrimPrefix(u.Path, "/")
+	if dbName == "" {
+		dbName = "(默认库)"
+	}
+	return databaseTarget{
+		host:   host,
+		dbName: dbName,
+		local:  isLocalHost(host),
+	}, nil
+}
+
+// isLocalHost 判断主机是否为回环地址；空主机按本机处理（本地 socket）。
+func isLocalHost(host string) bool {
+	switch host {
+	case "", "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return strings.HasPrefix(host, "127.")
 }
 
 // printSummary 打印配置摘要；密钥类项目只打印是否已配置，不打印取值。
