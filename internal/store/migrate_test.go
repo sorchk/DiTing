@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"os"
 	"strings"
 	"testing"
 
@@ -92,6 +93,91 @@ func TestMigrate_AppliesAuditLogIndexes(t *testing.T) {
 	for _, name := range want {
 		if !got[name] {
 			t.Errorf("audit_logs 缺少索引 %s", name)
+		}
+	}
+}
+
+// TestMigrate_CreatesVulnerabilityTables 断言迁移 0002 建出了漏洞侧四张表，
+// 并带上 primary_id 唯一约束与 (source, source_id) 唯一约束（设计文档 §6.2）。
+func TestMigrate_CreatesVulnerabilityTables(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate 返回错误：%v", err)
+	}
+
+	want := []string{"vulnerabilities", "vulnerability_sources", "affected_products", "product_aliases"}
+	got := tableNames(t, pool)
+	for _, name := range want {
+		if !got[name] {
+			t.Errorf("迁移后缺少表 %s", name)
+		}
+	}
+
+	cols := columnNames(t, pool, "vulnerabilities")
+	for _, c := range []string{"primary_id", "status", "is_domestic_only", "cvss_v3_score"} {
+		if !cols[c] {
+			t.Errorf("vulnerabilities 缺少列 %s", c)
+		}
+	}
+
+	// primary_id 必须唯一：规范 ID 是漏洞的唯一标识（§6.2）。
+	if !hasUniqueConstraint(t, pool, "vulnerabilities", "primary_id") {
+		t.Error("vulnerabilities 缺少 primary_id 唯一约束")
+	}
+
+	// (source, source_id) 唯一：幂等 upsert 与记录合并的硬约束（§6.4）。
+	if !hasUniqueConstraint(t, pool, "vulnerability_sources", "source", "source_id") {
+		t.Error("vulnerability_sources 缺少 (source, source_id) 唯一约束")
+	}
+
+	// 模糊检索与产品名检索依赖的两个 GIN 索引（§6.2）。
+	for _, name := range []string{"idx_vuln_text_trgm", "idx_affected_product_trgm"} {
+		if !hasIndex(t, pool, name) {
+			t.Errorf("缺少索引 %s", name)
+		}
+	}
+}
+
+// TestMigrate_CreatesEtlAndSettingsTables 断言迁移 0003 建出了 ETL 状态、
+// 向量队列、系统设置与导出模板表（设计文档 §6.3 / §6.7 / §6.8）。
+func TestMigrate_CreatesEtlAndSettingsTables(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate 返回错误：%v", err)
+	}
+
+	want := []string{"sync_state", "sync_runs", "embedding_jobs", "system_settings", "export_templates"}
+	got := tableNames(t, pool)
+	for _, name := range want {
+		if !got[name] {
+			t.Errorf("迁移后缺少表 %s", name)
+		}
+	}
+
+	// 同一漏洞只保留一个待办任务（§6.3）。
+	if !hasUniqueConstraint(t, pool, "embedding_jobs", "vulnerability_id") {
+		t.Error("embedding_jobs 缺少 vulnerability_id 唯一约束")
+	}
+}
+
+// TestMigrate_NoVectorColumnYet 断言 M1 尚未建向量三列：
+// embedding / embedding_model / embedded_at 由 M2 迁移按 EMBEDDING_DIM 建立（§6.6）。
+func TestMigrate_NoVectorColumnYet(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate 返回错误：%v", err)
+	}
+
+	cols := columnNames(t, pool, "vulnerabilities")
+	for _, c := range []string{"embedding", "embedding_model", "embedded_at"} {
+		if cols[c] {
+			t.Errorf("vulnerabilities 不应存在列 %s（该列属于 M2 迁移）", c)
 		}
 	}
 }
@@ -278,5 +364,126 @@ func TestApplyMigration_RollsBackOnError(t *testing.T) {
 	}
 	if rows != 0 {
 		t.Errorf("事务回滚后 schema_migrations 应仍为 0 行，实际 %d", rows)
+	}
+}
+
+// hasUniqueConstraint 判断指定表上是否存在覆盖给定列的唯一约束。
+//
+// 表名不带 schema 前缀，由 search_path 解析到测试 schema；
+// 约束定义从 pg_constraint 的 pg_get_constraintdef 取，形如 UNIQUE (a, b)。
+func hasUniqueConstraint(t *testing.T, pool *pgxpool.Pool, table string, cols ...string) bool {
+	t.Helper()
+	ctx := context.Background()
+
+	rows, err := pool.Query(ctx, `
+		SELECT pg_get_constraintdef(c.oid)
+		FROM pg_constraint c
+		WHERE c.conrelid = to_regclass($1) AND c.contype = 'u'`, table)
+	if err != nil {
+		t.Fatalf("查询唯一约束失败：%v", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var def string
+		if err := rows.Scan(&def); err != nil {
+			t.Fatalf("扫描唯一约束定义失败：%v", err)
+		}
+		if uniqueConstraintCols(def) == strings.Join(cols, ",") {
+			return true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历唯一约束失败：%v", err)
+	}
+	return false
+}
+
+// uniqueConstraintCols 从约束定义里取出列名序列。
+//
+// 输入形如 `UNIQUE (source, source_id)`，输出为 `source,source_id`；
+// 不符合该格式时返回空串。
+func uniqueConstraintCols(def string) string {
+	open := strings.Index(def, "(")
+	closeIdx := strings.LastIndex(def, ")")
+	if open < 0 || closeIdx <= open {
+		return ""
+	}
+	inner := strings.TrimSpace(def[open+1 : closeIdx])
+	parts := strings.Split(inner, ",")
+	for i, p := range parts {
+		parts[i] = strings.TrimSpace(p)
+	}
+	return strings.Join(parts, ",")
+}
+
+// hasIndex 判断当前 schema 下是否存在指定名称的索引。
+func hasIndex(t *testing.T, pool *pgxpool.Pool, name string) bool {
+	t.Helper()
+	ctx := context.Background()
+
+	var exists bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM pg_indexes
+			WHERE schemaname = current_schema() AND indexname = $1
+		)`, name).Scan(&exists); err != nil {
+		t.Fatalf("查询索引 %s 失败：%v", name, err)
+	}
+	return exists
+}
+
+// TestDocsDbScripts_CreateSameTables 断言 docs/db 下的升级脚本可以独立、幂等地
+// 建出与 Go 迁移相同的表结构（AGENTS.md §4 要求两处 DDL 保持一致）。
+//
+// 脚本在测试 schema 内执行（测试连接池的 search_path 指向测试 schema），
+// 不会触碰应用库的 public schema。
+func TestDocsDbScripts_CreateSameTables(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	scripts := []string{
+		"../../docs/db/26-12-04-v0.1.0-init-schema.sql",
+		"../../docs/db/26-12-04-v0.1.0-vulnerabilities.sql",
+		"../../docs/db/26-12-04-v0.1.0-etl-settings.sql",
+	}
+	for _, path := range scripts {
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("读取升级脚本 %s 失败：%v", path, err)
+		}
+		if _, err := pool.Exec(ctx, string(body)); err != nil {
+			t.Fatalf("执行升级脚本 %s 失败：%v", path, err)
+		}
+		// 幂等：重复执行同一脚本不应报错。
+		if _, err := pool.Exec(ctx, string(body)); err != nil {
+			t.Fatalf("重复执行升级脚本 %s 失败：%v", path, err)
+		}
+	}
+
+	want := []string{
+		"users", "sessions", "auth_challenges", "user_passkeys", "user_recovery_codes",
+		"mcp_tokens", "audit_logs", "schema_migrations",
+		"vulnerabilities", "vulnerability_sources", "affected_products", "product_aliases",
+		"sync_state", "sync_runs", "embedding_jobs", "system_settings", "export_templates",
+	}
+	got := tableNames(t, pool)
+	for _, name := range want {
+		if !got[name] {
+			t.Errorf("升级脚本执行后缺少表 %s", name)
+		}
+	}
+
+	cols := columnNames(t, pool, "vulnerabilities")
+	for _, c := range []string{"primary_id", "status", "is_domestic_only", "cvss_v3_score"} {
+		if !cols[c] {
+			t.Errorf("vulnerabilities 缺少列 %s", c)
+		}
+	}
+	if !hasUniqueConstraint(t, pool, "vulnerability_sources", "source", "source_id") {
+		t.Error("vulnerability_sources 缺少 (source, source_id) 唯一约束")
+	}
+	if !hasUniqueConstraint(t, pool, "embedding_jobs", "vulnerability_id") {
+		t.Error("embedding_jobs 缺少 vulnerability_id 唯一约束")
 	}
 }
