@@ -635,11 +635,19 @@ func collectStructure(t *testing.T, pool *pgxpool.Pool, schema string) schemaStr
 		indexes:     map[string]string{},
 	}
 
+	// 列类型取 pg_catalog.format_type(atttypid, atttypmod)：它连同长度、精度、
+	// 数组元素类型一起输出（character varying(20) / numeric(3,1) / text[]），
+	// 而 information_schema.columns.data_type 只给基类型名，三类差异都看不出来。
 	rows, err := pool.Query(ctx, `
-		SELECT table_name, column_name, ordinal_position, data_type, is_nullable, column_default
-		FROM information_schema.columns
-		WHERE table_schema = $1
-		ORDER BY table_name, ordinal_position`, schema)
+		SELECT c.table_name, c.column_name, c.ordinal_position,
+		       pg_catalog.format_type(a.atttypid, a.atttypmod),
+		       c.is_nullable, c.column_default
+		FROM information_schema.columns c
+		JOIN pg_catalog.pg_namespace n ON n.nspname = c.table_schema
+		JOIN pg_catalog.pg_class r ON r.relnamespace = n.oid AND r.relname = c.table_name
+		JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid AND a.attname = c.column_name
+		WHERE c.table_schema = $1 AND a.attnum > 0 AND NOT a.attisdropped
+		ORDER BY c.table_name, c.ordinal_position`, schema)
 	if err != nil {
 		t.Fatalf("查询列定义失败：%v", err)
 	}
@@ -736,7 +744,8 @@ func compareStructures(t *testing.T, label string, mig, docs map[string]string) 
 //
 // 比对方式：在两个独立测试 schema 里分别建结构（一套跑 Go 迁移，一套跑
 // docs/db 脚本），然后双向比对三类结构定义：
-//  1. 列定义：column_name / ordinal_position / data_type / is_nullable / column_default；
+//  1. 列定义：column_name / ordinal_position / 列类型（format_type，含长度、
+//     精度与数组元素类型）/ is_nullable / column_default；
 //  2. 约束定义：contype + pg_get_constraintdef；
 //  3. 索引定义：pg_indexes.indexdef。
 //
@@ -793,6 +802,53 @@ func TestDocsDbScripts_MatchMigrations(t *testing.T) {
 	compareStructures(t, "列定义", mig.columns, docs.columns)
 	compareStructures(t, "约束定义", mig.constraints, docs.constraints)
 	compareStructures(t, "索引定义", mig.indexes, docs.indexes)
+}
+
+// TestCollectStructure_DetectsTypeModifierDiff 断言列类型的**修饰符**差异
+// 会被采集出来。
+//
+// information_schema.columns.data_type 只给基类型名，VARCHAR(20) 与 VARCHAR(10)、
+// NUMERIC(3,1) 与 NUMERIC(5,2)、TEXT[] 与 INTEGER[] 的基类型完全相同；
+// 只有 pg_catalog.format_type 会连同长度、精度、数组元素类型一起输出，
+// 否则这些真实差异在结构漂移比对里会漏检。
+//
+// 本用例只在隔离的测试 schema 里建临时表（测试结束随 schema 一起删除），
+// 不会触碰应用库的 public schema。
+func TestCollectStructure_DetectsTypeModifierDiff(t *testing.T) {
+	ctx := context.Background()
+	pool := testsupport.NewTestDB(t)
+	schema := currentSchema(t, pool)
+
+	if _, err := pool.Exec(ctx, `
+		CREATE TABLE t_varchar_short (a VARCHAR(10));
+		CREATE TABLE t_varchar_long (a VARCHAR(20));
+		CREATE TABLE t_numeric_low (a NUMERIC(3,1));
+		CREATE TABLE t_numeric_high (a NUMERIC(5,2));
+		CREATE TABLE t_array_text (a TEXT[]);
+		CREATE TABLE t_array_int (a INTEGER[]);
+	`); err != nil {
+		t.Fatalf("建表失败：%v", err)
+	}
+
+	st := collectStructure(t, pool, schema)
+	pairs := []struct {
+		name string
+		a, b string
+	}{
+		{"VARCHAR 长度", "t_varchar_short.a", "t_varchar_long.a"},
+		{"NUMERIC 精度", "t_numeric_low.a", "t_numeric_high.a"},
+		{"数组元素类型", "t_array_text.a", "t_array_int.a"},
+	}
+	for _, p := range pairs {
+		x, okx := st.columns[p.a]
+		y, oky := st.columns[p.b]
+		if !okx || !oky {
+			t.Fatalf("未采集到列定义：%s=%v %s=%v", p.a, okx, p.b, oky)
+		}
+		if x == y {
+			t.Errorf("%s差异未被采集到：%s 与 %s 采集值相同：%s", p.name, p.a, p.b, x)
+		}
+	}
 }
 
 // TestMigrate_CoexistsWithDocsScripts 断言「先手工执行 docs/db 升级脚本，
