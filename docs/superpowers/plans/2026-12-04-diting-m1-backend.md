@@ -645,10 +645,20 @@ Expected: FAIL —— `undefined: NewPipeline`
 
 `Run(ctx, source)`：
 1. 找名为 source 的 adapter；找不到 → 返回错误。
-2. 从 `sync_state` 读游标 → `adapter.Fetch` → 逐条 `upsertRecord`。
-3. 更新 `sync_state`（`cursor` = `batch.Next` 的 JSON、`last_success_at`、`last_status='ok'`、`records_total` 累加）。
-4. 写 `sync_runs`（`status='running'` → 完成后 `status='ok'`、`fetched`、`upserted`、`failed`、`finished_at`）。
-5. 适配器报错 → 写 `sync_runs.status='failed'` 与 `last_error`，更新 `sync_state.last_status='failed'`，**返回错误但不 panic**。
+2. 从 `sync_state` 读游标。
+3. **窗口循环**（来源可分窗口时，如 NVD 的 ≤120 天切片）：
+   - 循环调用 `adapter.Fetch(ctx, cur)`，**每次返回一个窗口**；
+   - 逐条 `upsertRecord`，单条失败只计入 `Result.Failed`，不影响其它记录；
+   - **每轮结束立即持久化游标**（`sync_state.cursor` = 本轮 `batch.Next` 的 JSON、
+     `records_total` 累加本轮条数、`last_success_at=NOW()`）——
+     这样进程中断时不会丢掉已入库窗口的进度；
+   - 终止条件（满足其一即停）：`batch.Next.Extra["more"]` 不为真 / `ctx` 取消 / 迭代上限（默认 1000 轮）。
+   - **适配器契约（各适配器统一遵守）**：`Next.Extra["more"]=true` 表示还有后续窗口；
+     下一窗口起点写进 `Next.Extra["next_start"]`（RFC3339，键名由来源自定）；
+     没有后续窗口时 `more` 缺省或为假。适配器**不得**在一次 `Fetch` 里把全部窗口拉完。
+4. 汇总写 `sync_runs`（`status='running'` → 完成后 `status='ok'`、`fetched`、`upserted`、`failed`、`finished_at`）。
+5. 适配器报错 → 写 `sync_runs.status='failed'` 与 `last_error`，更新 `sync_state.last_status='failed'`，**返回错误但不 panic**；
+   已经入库的轮次保留（游标已在每轮结束时持久化）。
 6. `RunAll` 逐个源执行，单源失败不影响其它源（收集结果）。
 
 - [ ] **Step 6: 运行测试确认通过**
@@ -848,6 +858,14 @@ Expected: 提交成功。
 **强制约束（2026-12-04 实测 + 附录 A.2 订正，逐条可验证）**
 1. **增量参数名必须是 `lastModStartDate` / `lastModEndDate`**。写成 `lastModifiedStartDate` / `lastModifiedEndDate` 会得到 **HTTP 404 + 空 body + 响应头 `message: Invalid parameter: lastModifiedEndDate`** → 适配器必须把这种 404 识别为**参数错误并返回错误**，**不得**当成"无数据"静默结束（静默结束 = 永久漏抓）。
 2. 单次查询窗口跨度上限 **120 天** → 首次全量必须**按 ≤120 天切片回溯**（从最早年份起），单窗取不到全量。
+   **窗口语义（2026-12-04 控制器裁定）**：**一次 `Fetch` 只返回一个窗口**，不得在适配器内部把 85 个窗口一次性拉完。
+   - 还有后续窗口时：`Next.Extra["more"] = true`，并把下一窗口起点写进 `Next.Extra["next_start"]`（RFC3339）；
+   - 已到最新时：`Next.Extra["more"]` 缺省或为假；
+   - 首次全量的起点取 `cur.Extra["next_start"]` → `cur.LastModified` → 最早可用日期（1999-01-01），逐窗口回溯；
+   - 窗口端点重叠无缝隙（下一窗口起点 = 本窗口终点），避免同一条记录落在两窗之间被漏掉；
+   - 理由：一次 `Fetch` 塞进 43 万条记录既占内存又不可中断 —— 进程挂掉就丢掉整段进度；
+     改成"一窗一轮、管线每轮持久化游标"之后，中断只丢一个窗口的进度。
+   - `MaxRecords` 封顶旋钮保留（单窗条数上限，默认 0=不限）；`MaxWindows` 旋钮**删除**（窗口数由管线循环控制）。
 3. `vulnerabilities[].cve.affected[]`（实测新字段）`[{source, affectedData:[{vendor, product, versions:[{version, status}]}]}]` —— vendor / product / version 可能是 `"n/a"` 占位 → **必须跳过占位**。
 4. `weaknesses[].description[].value` 可能是 `NVD-CWE-Other` / `NVD-CWE-noinfo` → CWE 抽取只接受 `CWE-\d+`。
 5. **CVSS 取值位置两样**：`cvssMetricV31` > `cvssMetricV30` > `cvssMetricV40` > `cvssMetricV2`；**`cvssMetricV2` 的 `baseSeverity` 在 metric 层**（`cvssData` 内没有该字段），V30/V31/V40 的在 `cvssData.baseSeverity` → 两处都要读。同一 CVE 有 Primary + Secondary 多条 → 优先 `type=="Primary"` 且 `source` 含 `nvd`。
