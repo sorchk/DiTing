@@ -255,8 +255,20 @@ func cloneTimePtr(v *time.Time) *time.Time {
 // 身份候选
 // ---------------------------------------------------------------------------
 
-// idInTextPattern 匹配文本中的公开漏洞标识（CVE / CNNVD / CNVD / GHSA / OSV / AVD）。
-var idInTextPattern = regexp.MustCompile(`(?i)(CVE|CNNVD|CNVD|GHSA|OSV|AVD)-[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*`)
+// idInTextPattern 匹配文本中的公开漏洞标识（CVE / CNNVD / CNVD / GHSA / OSV / AVD
+// 以及 GO- / PYSEC- / RUSTSEC- / DSA- / USN- 等生态级 advisory 编号）。
+//
+// 前缀表来自 domain 层的全局家族注册表（domain.GlobalIDFamilyPrefixes）：
+// 参考链接里能解析出哪些公开编号，必须与"哪些编号被当成全局唯一编号"是同一份口径，
+// 否则会出现"家族表认得 GO-、链接解析却不认 GO-"的裂缝
+// （Minor-3-1 与 Minor-3-2 叠加时尤其致命：链接里解析不出编号，跨源链接无从谈起）。
+//
+// 编号体允许出现 ':'（如 "RHSA-2021:0001"），但每个分隔段都必须以字母数字开头，
+// 因此不会把 "osv:GO-2021-0001" 里的命名空间分隔符吃进编号体
+// （匹配从 "GO-" 开始，':' 在匹配起点之前）。
+var idInTextPattern = regexp.MustCompile(`(?i)(` +
+	strings.Join(domain.GlobalIDFamilyPrefixes(), "|") +
+	`)[A-Za-z0-9]+(?:[._:-][A-Za-z0-9]+)*`)
 
 // identityCandidates 拆分来源记录的身份候选：
 //
@@ -269,6 +281,10 @@ var idInTextPattern = regexp.MustCompile(`(?i)(CVE|CNNVD|CNVD|GHSA|OSV|AVD)-[A-Z
 //     非 CVE 主键的行——CVE 之间的关联必须由记录自身声明，
 //     否则一条漏洞的"相关链接"会把两个不相关的 CVE 错误合并。
 //     referenced 是唯一的跨来源合并通道。
+//     候选同时包含**裸 id** 与**命名空间形态**（"<来源>:<裸 id>"）：
+//     库内的规范 ID 可能是命名空间形态（源内局部编号的规范形态、
+//     或历史数据），只拿裸 id 去比永远不相等，显式跨源链接会失效
+//     （Minor-3-2）。
 //
 // 归一口径：三个候选一律经 domain.NormalizePrimaryID 归一，
 // 与写入路径（upsertRecordTx）共用同一个函数。
@@ -286,6 +302,12 @@ var idInTextPattern = regexp.MustCompile(`(?i)(CVE|CNNVD|CNVD|GHSA|OSV|AVD)-[A-Z
 // "只匹配同源"的通道再也命中不了本来源自己那一行（库里存的是命名空间形态），
 // 同源匹配就得全靠明细行兜底。带上之后同源匹配依旧由本通道承担，
 // 且命名空间里含来源名，跨源不可能互相命中。
+//
+// 命名空间候选只在"源内局部编号"时追加（不是无条件追加）：
+// 全局唯一家族编号的库内规范形态是**裸编号**（canonicalPrimaryID 的回落规则），
+// "<source>:<全局编号>" 这种形态库里不存在，加了也是永不命中的死候选；
+// 源内局部编号的库内规范形态才是命名空间形态，必须显式带上才能命中。
+// 这条分支由 TestIdentityCandidates_NamespacedForms 固化（Minor-3-5）。
 func identityCandidates(rec domain.SourceRecord) (primary, sourceID, referenced []string) {
 	primary = appendNonEmpty(primary, domain.NormalizePrimaryID(rec.Vulnerability.PrimaryID))
 	sourceID = appendNonEmpty(sourceID, domain.NormalizePrimaryID(rec.SourceID))
@@ -294,10 +316,51 @@ func identityCandidates(rec domain.SourceRecord) (primary, sourceID, referenced 
 	}
 	for _, u := range rec.Vulnerability.RefURLs {
 		for _, m := range idInTextPattern.FindAllString(u, -1) {
-			referenced = appendNonEmpty(referenced, domain.NormalizePrimaryID(m))
+			id := domain.NormalizePrimaryID(m)
+			if id == "" {
+				continue
+			}
+			referenced = appendNonEmpty(referenced, id)
+			// 命名空间形态候选（Minor-3-2）：
+			// 库内可能存在 "<来源>:<编号>" 形态的规范 ID（源内局部编号的规范形态，
+			// 以及历史数据），裸 id 与之不相等 → 显式跨源链接失效
+			// （同一条 advisory 在库里落成两行）。
+			// 这里同时试"当前来源"与全部受控来源的命名空间形态。
+			for _, ns := range referenceNamespaces(rec.Source) {
+				referenced = appendNonEmpty(referenced, ns+":"+id)
+			}
 		}
 	}
 	return primary, sourceID, referenced
+}
+
+// referenceNamespaces 返回参考链接候选要尝试的命名空间（不含冒号）。
+//
+// 取值：当前来源 + 全部受控来源（domain.ControlledSources），去重后按出现顺序返回。
+//
+// 为什么试"全部受控来源"而不只是当前来源：
+// 参考链接里解析出的裸 id 只说明"有个叫这个的编号"，不说明它是**哪个来源**的编号。
+// 库内源内局部编号的规范形态是 "<来源>:<编号>"，只有带上正确的来源名才相等。
+// 若只试当前来源，指向**另一来源**局部编号的显式链接永远命不中
+// （Minor-3-2 的复审用例）。受控来源集合是入库层承认的来源标识，
+// 覆盖了库里可能出现的命名空间形态；非受控来源（如 govuln）写出的
+// "<来源>:<编号>" 无法从裸 id 反推，这类行只能靠主键/源内通道命中。
+func referenceNamespaces(source string) []string {
+	out := make([]string, 0, len(domain.ControlledSources())+1)
+	seen := map[string]bool{}
+	add := func(s string) {
+		s = domain.NormalizeSource(s)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	add(source)
+	for _, s := range domain.ControlledSources() {
+		add(s)
+	}
+	return out
 }
 
 // localNamespacedID 把源内局部编号包装成带源命名空间的规范 ID。
@@ -333,10 +396,18 @@ func localNamespacedID(source, sourceID string) string {
 
 // canonicalPrimaryID 返回记录应写入的规范 ID（vulnerabilities.primary_id）。
 //
+// 一句话口径：**入库层身份键一律取 `vulnerabilities.primary_id`**，
+// 不得从 MergeVulnerability 的输出取身份
+// （MergeVulnerability 的 PrimaryID 只回答"这些记录在讲哪个漏洞"，
+// 见 internal/etl/merge.go 的【口径提示（Minor-1）】与
+// internal/etl/store_internal_test.go 的
+// TestMergeVulnerability_PrimaryIDIsNotDBCanonicalID）。
+//
 // 口径（控制器裁定）：
 //   - 优先取记录自身的 primary_id（经 domain.NormalizePrimaryID 归一）；
 //   - primary_id 为空时回落 source_id，但**必须按 ID 家族区分**：
-//     全局唯一家族（CVE/CNNVD/CNVD/GHSA/OSV/AVD）的编号直接回落为 source_id；
+//     全局唯一家族（CVE/CNNVD/CNVD/GHSA/OSV/AVD/GO/PYSEC/…）的编号
+//     直接回落为 source_id；
 //     源内局部编号（纯数字、短编号等）回落为 "<source>:<source_id>"，
 //     即加源命名空间（见 localNamespacedID）。
 //   - 两者都为空 → 返回空串，表示没有可用主键，调用方按既有路径跳过。
