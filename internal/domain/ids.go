@@ -11,9 +11,11 @@ const (
 	priorityAVD       = 10
 )
 
-// SourcePriority 返回来源的默认优先级权重，数值越大越权威：
+// DefaultSourcePriority 返回来源的默认优先级权重，数值越大越权威：
 // cvelistv5(50) > nvd(40) > cnnvd(30) > osv(20) > avd(10)；未知来源为 0。
-func SourcePriority(source string) int {
+//
+// 注意：函数名不叫 SourcePriority，以免与 SourceRecord.SourcePriority 字段同名混淆。
+func DefaultSourcePriority(source string) int {
 	switch strings.ToLower(strings.TrimSpace(source)) {
 	case "cvelistv5":
 		return priorityCvelistV5
@@ -63,7 +65,13 @@ func HasCNVDID(id string) bool {
 //  3. 最后取其余候选中按出现顺序的第一个非空值。
 //
 // 候选中的空串与纯空白串会被忽略；返回值已去除首尾空白。
-// 全部候选为空时返回空串。
+// 全部候选为空时返回空串（调用方必须显式跳过空 primary_id）。
+//
+// 大小写归一：CVE- / CNNVD- / CNVD- 前缀的 ID 统一转大写
+// （"cve-2024-0001" → "CVE-2024-0001"），
+// 与数据库 primary_id 的大小写敏感 UNIQUE 约束口径一致，
+// 避免同一漏洞因大小写不同产生重复行。
+// 其它来源的 ID（GHSA-…、OSV-…、AVD-… 等）保持原样，仅去除首尾空白。
 func ChoosePrimaryID(candidates []string) string {
 	var cnnvd, cnvd, other string
 	for _, raw := range candidates {
@@ -74,14 +82,14 @@ func ChoosePrimaryID(candidates []string) string {
 		switch {
 		case HasCVEID(c):
 			// CVE 优先级最高，命中即返回。
-			return c
+			return strings.ToUpper(c)
 		case HasCNNVDID(c):
 			if cnnvd == "" {
-				cnnvd = c
+				cnnvd = strings.ToUpper(c)
 			}
 		case HasCNVDID(c):
 			if cnvd == "" {
-				cnvd = c
+				cnvd = strings.ToUpper(c)
 			}
 		default:
 			if other == "" {

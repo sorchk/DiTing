@@ -1,11 +1,8 @@
-// Package domain 定义 ETL 归一化与检索层共用的领域模型。
-//
-// 该包只包含纯数据结构与纯函数，不依赖数据库、HTTP 或任何外部服务，
-// 以便在各层（适配器、管线、检索）中复用同一套语义。
 package domain
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -41,17 +38,20 @@ const (
 
 // Rank 返回严重等级的比较权重，数值越大越严重：
 // critical(5) > high(4) > medium(3) > low(2) > unknown(1)，空串为 0。
+//
+// 比较前先去除首尾空白并转小写，因此 "HIGH"、" critical " 这类
+// 真实数据中的异形取值与规范取值等价（大小写不敏感）。
 func (s Severity) Rank() int {
-	switch s {
-	case SeverityCritical:
+	switch strings.ToLower(strings.TrimSpace(string(s))) {
+	case string(SeverityCritical):
 		return 5
-	case SeverityHigh:
+	case string(SeverityHigh):
 		return 4
-	case SeverityMedium:
+	case string(SeverityMedium):
 		return 3
-	case SeverityLow:
+	case string(SeverityLow):
 		return 2
-	case SeverityUnknown:
+	case string(SeverityUnknown):
 		return 1
 	default:
 		return 0
@@ -61,13 +61,16 @@ func (s Severity) Rank() int {
 // Terminality 返回状态的"终态程度"，数值越大越终态：
 // rejected(3) > withdrawn(2) > active(1)，空串为 0。
 // 终态不被后续同步覆盖（spec §6.4 记录生命周期）。
+//
+// 比较前先去除首尾空白并转小写，因此 "REJECTED"、"  withdrawn " 这类
+// 真实数据中的异形取值与规范取值等价（大小写不敏感）。
 func (s Status) Terminality() int {
-	switch s {
-	case StatusRejected:
+	switch strings.ToLower(strings.TrimSpace(string(s))) {
+	case string(StatusRejected):
 		return 3
-	case StatusWithdrawn:
+	case string(StatusWithdrawn):
 		return 2
-	case StatusActive:
+	case string(StatusActive):
 		return 1
 	default:
 		return 0
@@ -137,6 +140,13 @@ type AffectedProduct struct {
 	// VersionExact 精确受影响版本。
 	VersionExact string
 	// VersionRangeRaw 源原文版本区间，用于展示与回溯。
+	//
+	// 不变量：domain 输出的受影响产品该字段恒非空——
+	// 为空时由 EnsureVersionRangeRaw 回填稳定兜底键
+	// （version_start|version_end|version_exact，三者皆空时为 unspecified），
+	// 使去重口径与数据库唯一键
+	// UNIQUE (vulnerability_id, source, vendor, product, version_range_raw)
+	// 完全一致，且 version_range_raw NOT NULL 约束不会失败。
 	VersionRangeRaw string
 }
 
@@ -154,17 +164,32 @@ type SourceRecord struct {
 	// Affected 该源解析出的受影响产品。
 	Affected []AffectedProduct
 	// Status 该源声明的生效状态（withdrawn/rejected 等）。
+	// 与 Vulnerability.Status 共同参与终态判定，见 EffectiveStatus。
 	Status Status
 	// SourcePriority 可选的显式源优先级，数值越大越权威；
-	// 0 表示按来源名取默认档位（cvelistv5 > nvd > cnnvd > osv > avd）。
+	// 0 表示按来源名取默认档位（DefaultSourcePriority：
+	// cvelistv5 > nvd > cnnvd > osv > avd）。
+	// 显式优先级同时参与 CVSS 选择，优先于来源名默认档位。
 	SourcePriority int
 }
 
-// EffectiveStatus 返回该记录的有效状态：优先取 SourceRecord.Status，
-// 为空时回退到 Vulnerability.Status，两者都为空视为未声明。
+// EffectiveStatus 返回该记录的有效状态。
+//
+// SourceRecord.Status 与 Vulnerability.Status 两个字段都参与判定，
+// 取终态更强者：rejected > withdrawn > active；
+// 这样 "源声明 active + 漏洞字段声明 rejected" 不会被 active 吞掉终态。
+// 两个字段都为空（未声明）时返回空串；取值先经 NormalizeStatus 归一化
+// （"REJECTED"、"  withdrawn " 等异形取值同样有效）。
 func (r SourceRecord) EffectiveStatus() Status {
-	if r.Status != "" {
-		return r.Status
+	best := Status("")
+	for _, raw := range []Status{r.Status, r.Vulnerability.Status} {
+		if strings.TrimSpace(string(raw)) == "" {
+			continue
+		}
+		s := Status(NormalizeStatus(string(raw)))
+		if s.Terminality() > best.Terminality() {
+			best = s
+		}
 	}
-	return r.Vulnerability.Status
+	return best
 }

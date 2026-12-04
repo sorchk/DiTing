@@ -425,3 +425,298 @@ func TestMergeAffected_DoesNotMutateInput(t *testing.T) {
 		t.Fatalf("入参被修改: %+v", existing[0])
 	}
 }
+
+// TestMergeVulnerability_NormalizesSeverityAndStatus 覆盖异形 severity / status：
+// 大写、带空白、非法值都要得到确定的结果。
+func TestMergeVulnerability_NormalizesSeverityAndStatus(t *testing.T) {
+	got := etl.MergeVulnerability([]domain.SourceRecord{
+		{Source: "cvelistv5", SourceID: "CVE-2024-0001", Vulnerability: domain.Vulnerability{
+			Severity: "HIGH",
+		}},
+	})
+	if got.Severity != domain.SeverityHigh {
+		t.Fatalf("Severity = %q, 期望 high", got.Severity)
+	}
+
+	got = etl.MergeVulnerability([]domain.SourceRecord{
+		{Source: "nvd", SourceID: "CVE-2024-0001", Vulnerability: domain.Vulnerability{
+			Severity: " critical ",
+		}},
+	})
+	if got.Severity != domain.SeverityCritical {
+		t.Fatalf("Severity = %q, 期望 critical", got.Severity)
+	}
+
+	// 非法 severity 回落 unknown。
+	got = etl.MergeVulnerability([]domain.SourceRecord{
+		{Source: "nvd", SourceID: "CVE-2024-0001", Vulnerability: domain.Vulnerability{
+			Severity: "bogus",
+		}},
+	})
+	if got.Severity != domain.SeverityUnknown {
+		t.Fatalf("Severity = %q, 期望 unknown", got.Severity)
+	}
+
+	// 大写 REJECTED 不能被当成 active。
+	got = etl.MergeVulnerability([]domain.SourceRecord{
+		{Source: "cvelistv5", SourceID: "CVE-2024-0001", Status: "REJECTED"},
+	})
+	if got.Status != domain.StatusRejected {
+		t.Fatalf("Status = %q, 期望 rejected", got.Status)
+	}
+
+	// 带空白的 withdrawn 同样有效。
+	got = etl.MergeVulnerability([]domain.SourceRecord{
+		{Source: "nvd", SourceID: "CVE-2024-0001", Status: "  withdrawn "},
+	})
+	if got.Status != domain.StatusWithdrawn {
+		t.Fatalf("Status = %q, 期望 withdrawn", got.Status)
+	}
+
+	// 非法 status 回落 active。
+	got = etl.MergeVulnerability([]domain.SourceRecord{
+		{Source: "nvd", SourceID: "CVE-2024-0001", Status: "bogus"},
+	})
+	if got.Status != domain.StatusActive {
+		t.Fatalf("Status = %q, 期望 active", got.Status)
+	}
+}
+
+// TestMergeVulnerability_StatusConflictTakesStrongerTerminality 覆盖双 status 字段冲突：
+// 源级 Status 与漏洞级 Status 都参与判定，取终态更强者。
+func TestMergeVulnerability_StatusConflictTakesStrongerTerminality(t *testing.T) {
+	cases := []struct {
+		name   string
+		record domain.SourceRecord
+		want   domain.Status
+	}{
+		{
+			name:   "active + rejected → rejected",
+			record: domain.SourceRecord{Source: "nvd", SourceID: "CVE-2024-0001", Status: domain.StatusActive, Vulnerability: domain.Vulnerability{Status: domain.StatusRejected}},
+			want:   domain.StatusRejected,
+		},
+		{
+			name:   "withdrawn + active → withdrawn",
+			record: domain.SourceRecord{Source: "nvd", SourceID: "CVE-2024-0001", Status: domain.StatusWithdrawn, Vulnerability: domain.Vulnerability{Status: domain.StatusActive}},
+			want:   domain.StatusWithdrawn,
+		},
+		{
+			name:   "rejected + withdrawn → rejected",
+			record: domain.SourceRecord{Source: "nvd", SourceID: "CVE-2024-0001", Status: domain.StatusRejected, Vulnerability: domain.Vulnerability{Status: domain.StatusWithdrawn}},
+			want:   domain.StatusRejected,
+		},
+		{
+			name:   "大写 active + 小写 rejected → rejected",
+			record: domain.SourceRecord{Source: "nvd", SourceID: "CVE-2024-0001", Status: "ACTIVE", Vulnerability: domain.Vulnerability{Status: "rejected"}},
+			want:   domain.StatusRejected,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := etl.MergeVulnerability([]domain.SourceRecord{tc.record})
+			if got.Status != tc.want {
+				t.Fatalf("Status = %q, 期望 %q", got.Status, tc.want)
+			}
+		})
+	}
+}
+
+// TestMergeVulnerability_CVSSSameSource 断言最终 CVSS 分数与向量来自同一条来源记录。
+func TestMergeVulnerability_CVSSSameSource(t *testing.T) {
+	// NVD 只有分数、cvelistV5 只有向量：不允许混搭，
+	// 优先选择"同时具备 score 与 vector"的最佳来源。
+	got := etl.MergeVulnerability([]domain.SourceRecord{
+		{Source: "nvd", SourceID: "CVE-2024-0001", Vulnerability: domain.Vulnerability{
+			CVSSv3Score: f64(7.5),
+		}},
+		{Source: "cvelistv5", SourceID: "CVE-2024-0001", Vulnerability: domain.Vulnerability{
+			CVSSv3Score:  f64(9.8),
+			CVSSv3Vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+		}},
+	})
+	if got.CVSSv3Score == nil || *got.CVSSv3Score != 9.8 {
+		t.Fatalf("CVSSv3Score = %v, 期望 9.8（来自 cvelistv5）", got.CVSSv3Score)
+	}
+	if got.CVSSv3Vector != "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H" {
+		t.Fatalf("CVSSv3Vector = %q, 期望与分数同源的 cvelistv5 向量", got.CVSSv3Vector)
+	}
+
+	// 两个来源都只有分数（都缺向量）：取 CVSS 优先级更高的来源（NVD），
+	// 分数与（空）向量仍同源。
+	got = etl.MergeVulnerability([]domain.SourceRecord{
+		{Source: "nvd", SourceID: "CVE-2024-0001", Vulnerability: domain.Vulnerability{CVSSv3Score: f64(7.5)}},
+		{Source: "cvelistv5", SourceID: "CVE-2024-0001", Vulnerability: domain.Vulnerability{CVSSv3Score: f64(9.8)}},
+	})
+	if got.CVSSv3Score == nil || *got.CVSSv3Score != 7.5 {
+		t.Fatalf("CVSSv3Score = %v, 期望 7.5（NVD 的 CVSS 优先级更高）", got.CVSSv3Score)
+	}
+	if got.CVSSv3Vector != "" {
+		t.Fatalf("CVSSv3Vector = %q, 期望空串（不得跨源取向量）", got.CVSSv3Vector)
+	}
+}
+
+// TestMergeVulnerability_ExplicitPriorityAffectsCVSS 断言显式 SourcePriority 参与 CVSS 选择。
+func TestMergeVulnerability_ExplicitPriorityAffectsCVSS(t *testing.T) {
+	got := etl.MergeVulnerability([]domain.SourceRecord{
+		{Source: "nvd", SourceID: "CVE-2024-0001", Vulnerability: domain.Vulnerability{
+			CVSSv3Score:  f64(7.5),
+			CVSSv3Vector: "nvd 向量",
+		}},
+		{Source: "osv", SourceID: "OSV-2024-1", SourcePriority: 100, Vulnerability: domain.Vulnerability{
+			CVSSv3Score:  f64(5.3),
+			CVSSv3Vector: "osv 向量",
+		}},
+	})
+	if got.CVSSv3Score == nil || *got.CVSSv3Score != 5.3 {
+		t.Fatalf("CVSSv3Score = %v, 期望 5.3（显式优先级最高）", got.CVSSv3Score)
+	}
+	if got.CVSSv3Vector != "osv 向量" {
+		t.Fatalf("CVSSv3Vector = %q, 期望 %q（与分数同源）", got.CVSSv3Vector, "osv 向量")
+	}
+}
+
+// TestMergeVulnerability_NoPointerAliasing 断言输出不与入参共享指针。
+func TestMergeVulnerability_NoPointerAliasing(t *testing.T) {
+	published := tm("2024-05-01T00:00:00Z")
+	modified := tm("2024-06-01T00:00:00Z")
+	score := 9.8
+	rec := domain.SourceRecord{
+		Source:   "nvd",
+		SourceID: "CVE-2024-0001",
+		Vulnerability: domain.Vulnerability{
+			CVSSv3Score:  &score,
+			CVSSv3Vector: "nvd 向量",
+			PublishedAt:  published,
+			ModifiedAt:   modified,
+		},
+	}
+	got := etl.MergeVulnerability([]domain.SourceRecord{rec})
+
+	// 修改入参指向的值，结果不应受影响。
+	score = 1.0
+	*published = *tm("1999-01-01T00:00:00Z")
+	*modified = *tm("1999-01-01T00:00:00Z")
+
+	if got.CVSSv3Score == nil || *got.CVSSv3Score != 9.8 {
+		t.Fatalf("CVSSv3Score = %v, 期望 9.8（不应被入参修改污染）", got.CVSSv3Score)
+	}
+	if got.PublishedAt == nil || !got.PublishedAt.Equal(*tm("2024-05-01T00:00:00Z")) {
+		t.Fatalf("PublishedAt = %v, 期望 2024-05-01（不应被入参修改污染）", got.PublishedAt)
+	}
+	if got.ModifiedAt == nil || !got.ModifiedAt.Equal(*tm("2024-06-01T00:00:00Z")) {
+		t.Fatalf("ModifiedAt = %v, 期望 2024-06-01（不应被入参修改污染）", got.ModifiedAt)
+	}
+}
+
+// TestMergeVulnerability_PrimaryIDNormalized 断言 primary_id 大小写归一。
+func TestMergeVulnerability_PrimaryIDNormalized(t *testing.T) {
+	got := etl.MergeVulnerability([]domain.SourceRecord{
+		{Source: "cvelistv5", SourceID: "cve-2024-0001"},
+	})
+	if got.PrimaryID != "CVE-2024-0001" {
+		t.Fatalf("PrimaryID = %q, 期望 CVE-2024-0001", got.PrimaryID)
+	}
+
+	got = etl.MergeVulnerability([]domain.SourceRecord{
+		{Source: "cnnvd", SourceID: " cnnvd-2024-0002 "},
+	})
+	if got.PrimaryID != "CNNVD-2024-0002" {
+		t.Fatalf("PrimaryID = %q, 期望 CNNVD-2024-0002", got.PrimaryID)
+	}
+
+	got = etl.MergeVulnerability([]domain.SourceRecord{
+		{Source: "osv", SourceID: "GHSA-xxx"},
+	})
+	if got.PrimaryID != "GHSA-xxx" {
+		t.Fatalf("PrimaryID = %q, 期望 GHSA-xxx", got.PrimaryID)
+	}
+}
+
+// TestMergeVulnerability_RefURLsCaseInsensitive 断言参考链接去重大小写不敏感。
+func TestMergeVulnerability_RefURLsCaseInsensitive(t *testing.T) {
+	got := etl.MergeVulnerability([]domain.SourceRecord{
+		{Source: "nvd", SourceID: "CVE-2024-0001", Vulnerability: domain.Vulnerability{
+			RefURLs: []string{"https://Example.com/A"},
+		}},
+		{Source: "cvelistv5", SourceID: "CVE-2024-0001", Vulnerability: domain.Vulnerability{
+			RefURLs: []string{"https://example.com/a"},
+		}},
+	})
+	if len(got.RefURLs) != 1 {
+		t.Fatalf("RefURLs = %v, 期望大小写不敏感去重后只剩 1 条", got.RefURLs)
+	}
+}
+
+// TestMergeAffected_AlignsWithDatabaseUniqueKey 断言输出与数据库唯一键口径一致：
+// version_range_raw 恒非空，且 source 不同的两条记录不会被互相覆盖。
+func TestMergeAffected_AlignsWithDatabaseUniqueKey(t *testing.T) {
+	existing := []domain.AffectedProduct{
+		{Source: "nvd", Vendor: "f5", Product: "nginx", VersionStart: "1.0.0", VersionEnd: "2.0.0", RangeKind: "semver"},
+	}
+	incoming := []domain.AffectedProduct{
+		{Source: "osv", Vendor: "f5", Product: "nginx", VersionStart: "1.0.0", VersionEnd: "2.0.0", RangeKind: "semver"},
+	}
+	got := etl.MergeAffected(existing, incoming)
+
+	if len(got) != 2 {
+		t.Fatalf("source 不同的两条记录不应互相覆盖, 实际 %d 条: %+v", len(got), got)
+	}
+	keys := map[string]bool{}
+	for _, p := range got {
+		if p.VersionRangeRaw == "" {
+			t.Fatalf("VersionRangeRaw 必须非空: %+v", p)
+		}
+		key := p.Source + "|" + p.Vendor + "|" + p.Product + "|" + p.VersionRangeRaw
+		if keys[key] {
+			t.Fatalf("唯一键重复: %q", key)
+		}
+		keys[key] = true
+	}
+	if got[0].Source != "nvd" || got[1].Source != "osv" {
+		t.Fatalf("source 应保持区分: %+v", got)
+	}
+}
+
+// TestMergeAffected_NormalizesVendorProduct 断言 vendor / product 归一化小写。
+func TestMergeAffected_NormalizesVendorProduct(t *testing.T) {
+	got := etl.MergeAffected(nil, []domain.AffectedProduct{
+		{Source: "NVD", Vendor: " F5 Networks ", Product: "NGINX", VersionRangeRaw: ">=1.0.0"},
+	})
+	if len(got) != 1 {
+		t.Fatalf("应只有 1 条, 实际 %d 条", len(got))
+	}
+	if got[0].Vendor != "f5 networks" || got[0].Product != "nginx" {
+		t.Fatalf("vendor/product 未归一化: %+v", got[0])
+	}
+	if got[0].Source != "nvd" {
+		t.Fatalf("source 未归一化: %+v", got[0])
+	}
+}
+
+// TestMergeAffected_FallbackKeyIdempotent 断言兜底键稳定且合并幂等。
+func TestMergeAffected_FallbackKeyIdempotent(t *testing.T) {
+	rec := []domain.AffectedProduct{
+		{Source: "osv", Vendor: "nodejs", Product: "node", VersionStart: "1.0.0", VersionEnd: "2.0.0"},
+	}
+	first := etl.MergeAffected(nil, rec)
+	if len(first) != 1 {
+		t.Fatalf("应只有 1 条, 实际 %d 条", len(first))
+	}
+	if first[0].VersionRangeRaw == "" {
+		t.Fatal("VersionRangeRaw 必须非空")
+	}
+
+	second := etl.MergeAffected(first, rec)
+	if len(second) != 1 {
+		t.Fatalf("再次合并后应仍只有 1 条, 实际 %d 条", len(second))
+	}
+	if second[0].VersionRangeRaw != first[0].VersionRangeRaw {
+		t.Fatalf("兜底键不稳定: %q vs %q", first[0].VersionRangeRaw, second[0].VersionRangeRaw)
+	}
+
+	// 三字段皆空时使用明确的兜底常量。
+	empty := etl.MergeAffected(nil, []domain.AffectedProduct{{Source: "osv", Vendor: "nodejs", Product: "node"}})
+	if len(empty) != 1 || empty[0].VersionRangeRaw != domain.UnspecifiedVersionRangeRaw {
+		t.Fatalf("三字段皆空时应回填 %q, 实际 %+v", domain.UnspecifiedVersionRangeRaw, empty)
+	}
+}

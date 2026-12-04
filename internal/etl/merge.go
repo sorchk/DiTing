@@ -1,6 +1,3 @@
-// Package etl 实现数据源归一化与字段冲突合并（spec §6.4）。
-//
-// 本文件只包含纯函数，不涉及数据库与网络访问。
 package etl
 
 import (
@@ -17,15 +14,38 @@ const explicitPriorityBase = 1000
 // unknownRangeKind 是 range_kind 的兜底值（数据库默认 'unknown'）。
 const unknownRangeKind = "unknown"
 
+// CVSS 选择的来源名默认档位（数值越大越优先）。
+const (
+	cvssTierNVD       = 300
+	cvssTierCvelistV5 = 200
+	cvssTierOtherBase = 100
+)
+
 // MergeVulnerability 把同一漏洞的多条来源记录合并为一条归一化记录。
 //
 // 字段冲突规则见 spec §6.4：
 //   - 标题、描述、类型：按源优先级 cvelistv5 > nvd > cnnvd > osv > avd 取第一个非空值；
-//   - CVSS：优先 NVD，缺失时用 cvelistV5，都没有再回退到其它来源；
+//   - CVSS：分数与向量必须来自同一条来源记录（不允许跨源混搭），
+//     优先选择同时具备 score 与 vector 的记录；
+//     来源顺序为 显式 SourcePriority > NVD > cvelistV5 > 其它；
 //   - published_at 取最早，modified_at 取最晚；
-//   - severity 取更严重者（critical > high > medium > low > unknown）；
-//   - status 取更"终态"者（rejected > withdrawn > active），终态不被 active 覆盖；
+//   - severity 取更严重者（critical > high > medium > low > unknown），
+//     该规则忽略源优先级，只看档位严格程度；
+//   - status 取更"终态"者（rejected > withdrawn > active），
+//     源级 Status 与漏洞级 Status 两个字段都参与判定，终态不被 active 覆盖；
 //   - is_domestic_only：来源含 cnnvd/cnvd 且整组无任何 CVE 关联时为 true。
+//
+// 所有 severity / status 取值在入口统一经 domain.NormalizeSeverity /
+// domain.NormalizeStatus 归一化（大小写不敏感），避免真实数据里
+// "HIGH"、"REJECTED" 之类大写取值被当成未知值。
+//
+// 输出不与入参共享底层数据：指针字段（CVSS 分数、发布时间、修改时间）
+// 均为新分配的副本，调用方后续修改入参不会污染结果。
+//
+// 空 PrimaryID 的约定：本函数在没有任何可用 ID 候选时返回 PrimaryID == ""。
+// 调用方（Task 5 入库层）必须显式跳过 PrimaryID == "" 的记录，
+// 计入 sync_runs.failed 并写 last_error，
+// 绝不能插入空串——vulnerabilities.primary_id 是 NOT NULL UNIQUE。
 func MergeVulnerability(sources []domain.SourceRecord) domain.Vulnerability {
 	out := domain.Vulnerability{
 		Severity: domain.SeverityUnknown,
@@ -51,18 +71,16 @@ func MergeVulnerability(sources []domain.SourceRecord) domain.Vulnerability {
 		}
 	}
 
-	// severity：取更严重者。
+	// severity：取更严重者——忽略源优先级，只按档位严格程度取最大，
+	// 保证不会因为高优先级来源给出较宽松评级而掩盖更严重的评级。
 	for _, r := range ordered {
-		s := r.Vulnerability.Severity
+		s := domain.Severity(domain.NormalizeSeverity(string(r.Vulnerability.Severity)))
 		if s.Rank() > out.Severity.Rank() {
 			out.Severity = s
 		}
 	}
-	if out.Severity == "" {
-		out.Severity = domain.SeverityUnknown
-	}
 
-	// CVSS：优先 NVD，缺失时用 cvelistV5。
+	// CVSS：分数与向量必须同源（见 pickCVSS）。
 	cvssCandidates := orderCVSSCandidates(ordered)
 	out.CVSSv3Score, out.CVSSv3Vector = pickCVSS(cvssCandidates,
 		func(r domain.SourceRecord) *float64 { return r.Vulnerability.CVSSv3Score },
@@ -71,18 +89,20 @@ func MergeVulnerability(sources []domain.SourceRecord) domain.Vulnerability {
 		func(r domain.SourceRecord) *float64 { return r.Vulnerability.CVSSv4Score },
 		func(r domain.SourceRecord) string { return r.Vulnerability.CVSSv4Vector })
 
-	// published_at 取最早，modified_at 取最晚。
+	// published_at 取最早，modified_at 取最晚（复制指针值，不与入参共享）。
 	for _, r := range ordered {
 		v := r.Vulnerability
 		if v.PublishedAt != nil && (out.PublishedAt == nil || v.PublishedAt.Before(*out.PublishedAt)) {
-			out.PublishedAt = v.PublishedAt
+			t := *v.PublishedAt
+			out.PublishedAt = &t
 		}
 		if v.ModifiedAt != nil && (out.ModifiedAt == nil || v.ModifiedAt.After(*out.ModifiedAt)) {
-			out.ModifiedAt = v.ModifiedAt
+			t := *v.ModifiedAt
+			out.ModifiedAt = &t
 		}
 	}
 
-	// status：取更终态者。
+	// status：取更终态者（源级与漏洞级两个字段都参与判定）。
 	out.Status = mergeStatus(sources)
 
 	// is_domestic_only：国内源且整组无 CVE 关联。
@@ -92,15 +112,21 @@ func MergeVulnerability(sources []domain.SourceRecord) domain.Vulnerability {
 	out.CWEIDs = mergeCWEIDs(ordered)
 	out.RefURLs = mergeRefURLs(ordered)
 
-	// primary_id：按 C1 回退链在所有候选中挑选。
+	// primary_id：按 C1 回退链在所有候选中挑选（domain 负责大小写归一）。
 	out.PrimaryID = domain.ChoosePrimaryID(primaryIDCandidates(ordered))
 
 	return out
 }
 
 // MergeAffected 合并受影响产品列表，按
-// (source, vendor, product, version_range_raw) 去重；
-// version_range_raw 为空时用 version_start|version_end|version_exact 拼稳定键。
+// (source, vendor, product, version_range_raw) 去重，
+// 与数据库唯一键 UNIQUE (vulnerability_id, source, vendor, product, version_range_raw) 同口径。
+//
+// version_range_raw 为空时由 domain.EnsureVersionRangeRaw 回填稳定兜底键
+// （version_start|version_end|version_exact，三者皆空时为 unspecified），
+// 保证输出恒满足 version_range_raw NOT NULL 不变量。
+// source / vendor / product 在输出前归一化（去空白、转小写），
+// 使内存去重键与数据库中实际落库的值逐字一致。
 //
 // 重复项保留信息更完整的一条：已有记录的非空字段不被新记录的空值覆盖，
 // 新记录可以补齐已有记录缺失的字段。入参切片不会被修改。
@@ -109,6 +135,7 @@ func MergeAffected(existing, incoming []domain.AffectedProduct) []domain.Affecte
 	index := make(map[string]int, len(existing)+len(incoming))
 
 	appendOne := func(p domain.AffectedProduct) {
+		p = domain.EnsureVersionRangeRaw(p)
 		key := affectedKey(p)
 		if i, ok := index[key]; ok {
 			out[i] = mergeAffectedItem(out[i], p)
@@ -142,62 +169,97 @@ func effectivePriority(r domain.SourceRecord) int {
 	if r.SourcePriority > 0 {
 		return explicitPriorityBase + r.SourcePriority
 	}
-	return domain.SourcePriority(r.Source)
+	return domain.DefaultSourcePriority(r.Source)
 }
 
-// orderCVSSCandidates 按 CVSS 优先级重排候选：NVD → cvelistV5 → 其它来源。
+// orderCVSSCandidates 按 CVSS 优先级重排候选：
+// 显式 SourcePriority 最高，其次 NVD → cvelistV5 → 其它来源（按默认档位排序）。
 func orderCVSSCandidates(ordered []domain.SourceRecord) []domain.SourceRecord {
-	var nvd, cvelist, rest []domain.SourceRecord
-	for _, r := range ordered {
-		switch strings.ToLower(strings.TrimSpace(r.Source)) {
-		case "nvd":
-			nvd = append(nvd, r)
-		case "cvelistv5":
-			cvelist = append(cvelist, r)
-		default:
-			rest = append(rest, r)
-		}
-	}
-	out := make([]domain.SourceRecord, 0, len(ordered))
-	out = append(out, nvd...)
-	out = append(out, cvelist...)
-	out = append(out, rest...)
+	out := make([]domain.SourceRecord, len(ordered))
+	copy(out, ordered)
+	sort.SliceStable(out, func(i, j int) bool {
+		return cvssPriority(out[i]) > cvssPriority(out[j])
+	})
 	return out
 }
 
-// pickCVSS 从候选记录中挑出 CVSS 分数与向量：两者分别取第一个非空值。
+// cvssPriority 返回记录在 CVSS 选择中的优先级：
+// 显式 SourcePriority（>0）最高；否则按来源名默认档位 NVD > cvelistV5 > 其它。
+func cvssPriority(r domain.SourceRecord) int {
+	if r.SourcePriority > 0 {
+		return explicitPriorityBase + r.SourcePriority
+	}
+	switch strings.ToLower(strings.TrimSpace(r.Source)) {
+	case "nvd":
+		return cvssTierNVD
+	case "cvelistv5":
+		return cvssTierCvelistV5
+	default:
+		return cvssTierOtherBase + domain.DefaultSourcePriority(r.Source)
+	}
+}
+
+// pickCVSS 从候选记录中挑出 CVSS 分数与向量。
+//
+// 同源约束：最终输出的 score 与 vector 必须来自同一条来源记录，
+// 不允许出现"分数来自 cvelistV5、向量来自 NVD"的混搭。
+// 选择顺序：
+//  1. 优先选择同时具备 score 与 vector 的记录；
+//  2. 没有这样的记录时，选择第一条具备 score 的记录（分数更关键，向量留空）；
+//  3. 仍没有分数时，选择第一条具备 vector 的记录。
 func pickCVSS(records []domain.SourceRecord,
 	score func(domain.SourceRecord) *float64,
 	vector func(domain.SourceRecord) string) (*float64, string) {
-	var s *float64
-	var v string
+	// 第一轮：同时具备 score 与 vector。
 	for _, r := range records {
-		if s == nil {
-			if x := score(r); x != nil {
-				s = x
-			}
-		}
-		if v == "" {
-			v = vector(r)
-		}
+		s := score(r)
+		v := strings.TrimSpace(vector(r))
 		if s != nil && v != "" {
-			break
+			return cloneFloat(s), v
 		}
 	}
-	return s, v
+	// 第二轮：只有 score。
+	for _, r := range records {
+		if s := score(r); s != nil {
+			return cloneFloat(s), strings.TrimSpace(vector(r))
+		}
+	}
+	// 第三轮：只有 vector。
+	for _, r := range records {
+		if v := strings.TrimSpace(vector(r)); v != "" {
+			return nil, v
+		}
+	}
+	return nil, ""
+}
+
+// cloneFloat 复制分数指针指向的值，避免输出与入参共享底层数据。
+func cloneFloat(v *float64) *float64 {
+	if v == nil {
+		return nil
+	}
+	f := *v
+	return &f
 }
 
 // mergeStatus 取更终态的 status（rejected > withdrawn > active）。
+//
+// SourceRecord.Status 与 Vulnerability.Status 两个字段都参与判定
+// （见 domain.SourceRecord.EffectiveStatus），
+// 两者冲突时取终态更强者，避免终态被 active 吞掉。
+// 全部记录都未声明或取值非法时按 active 处理。
 func mergeStatus(records []domain.SourceRecord) domain.Status {
-	best := domain.Status("")
+	best := domain.StatusActive
+	bestTerminality := best.Terminality()
 	for _, r := range records {
 		s := r.EffectiveStatus()
-		if s.Terminality() > best.Terminality() {
-			best = s
+		if s == "" {
+			continue
 		}
-	}
-	if best == "" {
-		return domain.StatusActive
+		if s.Terminality() > bestTerminality {
+			best = s
+			bestTerminality = s.Terminality()
+		}
 	}
 	return best
 }
@@ -261,6 +323,7 @@ func mergeCWEIDs(ordered []domain.SourceRecord) []string {
 }
 
 // mergeRefURLs 合并参考链接并集，按优先级顺序去重。
+// 去重口径与 CWE 一致：大小写不敏感（比较前先 TrimSpace）。
 func mergeRefURLs(ordered []domain.SourceRecord) []string {
 	var out []string
 	seen := make(map[string]bool)
@@ -270,10 +333,11 @@ func mergeRefURLs(ordered []domain.SourceRecord) []string {
 			if v == "" {
 				continue
 			}
-			if seen[v] {
+			key := strings.ToLower(v)
+			if seen[key] {
 				continue
 			}
-			seen[v] = true
+			seen[key] = true
 			out = append(out, v)
 		}
 	}
@@ -294,15 +358,14 @@ func primaryIDCandidates(ordered []domain.SourceRecord) []string {
 	return out
 }
 
-// affectedKey 计算受影响产品的去重键。
+// affectedKey 计算受影响产品的去重键，
+// 与数据库唯一键 (vulnerability_id, source, vendor, product, version_range_raw) 同口径
+// （vulnerability_id 在内存合并阶段是隐含的外层上下文）。
+// 各字段均取归一化后的实际落库值，保证内存判定与数据库判定一致。
 func affectedKey(p domain.AffectedProduct) string {
 	rangeKey := strings.TrimSpace(p.VersionRangeRaw)
 	if rangeKey == "" {
-		rangeKey = strings.Join([]string{
-			strings.TrimSpace(p.VersionStart),
-			strings.TrimSpace(p.VersionEnd),
-			strings.TrimSpace(p.VersionExact),
-		}, "|")
+		rangeKey = domain.VersionRangeFallbackKey(p)
 	}
 	return strings.Join([]string{
 		strings.TrimSpace(p.Source),

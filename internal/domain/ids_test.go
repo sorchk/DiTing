@@ -16,8 +16,12 @@ func TestChoosePrimaryID_Priority(t *testing.T) {
 		{"只有 CNVD", []string{"CNVD-2024-002"}, "CNVD-2024-002"},
 		{"源自身 ID 按出现顺序", []string{"OSV-2024-1"}, "OSV-2024-1"},
 		{"源自身 ID 取第一个非空", []string{"AVD-2024-9", "OSV-2024-1"}, "AVD-2024-9"},
-		{"大小写不敏感的 CVE", []string{"ghsa-x", "cve-2024-1234"}, "cve-2024-1234"},
+		{"大小写不敏感的 CVE 归一为大写", []string{"ghsa-x", "cve-2024-1234"}, "CVE-2024-1234"},
 		{"去除首尾空白", []string{"  CVE-2024-1234  "}, "CVE-2024-1234"},
+		{"国内源编号归一为大写", []string{" cnnvd-2024-0002 "}, "CNNVD-2024-0002"},
+		{"CNVD 编号归一为大写", []string{"cnvd-2024-0003"}, "CNVD-2024-0003"},
+		{"GHSA 保持原样", []string{"GHSA-xxxx-yyyy-zzzz"}, "GHSA-xxxx-yyyy-zzzz"},
+		{"OSV 保持原样", []string{"osv-2024-1"}, "osv-2024-1"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -55,7 +59,7 @@ func TestChoosePrimaryID_SkipsEmptyBeforeReal(t *testing.T) {
 	}
 }
 
-func TestSourcePriority(t *testing.T) {
+func TestDefaultSourcePriority(t *testing.T) {
 	cases := []struct {
 		source string
 		want   int
@@ -70,11 +74,11 @@ func TestSourcePriority(t *testing.T) {
 		{"  NVD  ", 40},
 	}
 	for _, tc := range cases {
-		if got := SourcePriority(tc.source); got != tc.want {
-			t.Fatalf("SourcePriority(%q) = %d, 期望 %d", tc.source, got, tc.want)
+		if got := DefaultSourcePriority(tc.source); got != tc.want {
+			t.Fatalf("DefaultSourcePriority(%q) = %d, 期望 %d", tc.source, got, tc.want)
 		}
 	}
-	if SourcePriority("cvelistv5") <= SourcePriority("nvd") {
+	if DefaultSourcePriority("cvelistv5") <= DefaultSourcePriority("nvd") {
 		t.Fatal("cvelistv5 的优先级应高于 nvd")
 	}
 }
@@ -103,5 +107,41 @@ func TestHasCVEID(t *testing.T) {
 		if HasCVEID(s) {
 			t.Fatalf("%q 不应识别为 CVE", s)
 		}
+	}
+}
+
+// TestChoosePrimaryID_NormalizesCase 覆盖 primary_id 大小写归一：
+// CVE-/CNNVD-/CNVD- 前缀统一大写，其它来源保持原样（仅去空白）。
+func TestChoosePrimaryID_NormalizesCase(t *testing.T) {
+	cases := []struct {
+		name       string
+		candidates []string
+		want       string
+	}{
+		{"小写 CVE 归一", []string{"cve-2024-0001"}, "CVE-2024-0001"},
+		{"混合大小写 CVE 归一", []string{"Cve-2024-0001"}, "CVE-2024-0001"},
+		{"带空白的小写 CNNVD 归一", []string{" cnnvd-2024-0002 "}, "CNNVD-2024-0002"},
+		{"带空白的小写 CNVD 归一", []string{" cnvd-2024-0003 "}, "CNVD-2024-0003"},
+		{"GHSA 保持原样", []string{"GHSA-xxx"}, "GHSA-xxx"},
+		{"OSV 保持原样", []string{"OSV-2024-1"}, "OSV-2024-1"},
+		{"AVD 保持原样", []string{"  AVD-2024-9  "}, "AVD-2024-9"},
+		{"小写 GHSA 保持原样", []string{"ghsa-xxx"}, "ghsa-xxx"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ChoosePrimaryID(tc.candidates); got != tc.want {
+				t.Fatalf("ChoosePrimaryID(%q) = %q, 期望 %q", tc.candidates, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestChoosePrimaryID_NoCaseCollision 断言同一漏洞的大小写变体归一为同一个 ID，
+// 与数据库 primary_id 的大小写敏感 UNIQUE 约束口径一致。
+func TestChoosePrimaryID_NoCaseCollision(t *testing.T) {
+	got := ChoosePrimaryID([]string{"cve-2024-0001"})
+	other := ChoosePrimaryID([]string{"CVE-2024-0001"})
+	if got != other {
+		t.Fatalf("大小写变体应归一为同一 ID, 实际 %q 与 %q", got, other)
 	}
 }
