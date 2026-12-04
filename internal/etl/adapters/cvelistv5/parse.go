@@ -213,13 +213,11 @@ func maxEntryTime(entries []deltaEntry) time.Time {
 // ---------------------------------------------------------------------------
 
 const (
-	// extraPendingIDs 保存本轮选取的变更 ID 集合（JSON 数组）。
-	//
-	// 增量清单命中 304（内容未变）时不会返回正文，适配器靠这个集合
-	// 继续处理上一轮的变更条目 —— **必须保留，不得清空**。
-	extraPendingIDs = "pending_ids"
-	// extraPendingEntries 保存与 extraPendingIDs 同序的条目详情
-	// （含 githubLink 与 dateUpdated），供 304 分支直接取记录 URL。
+	// extraPendingIDs / extraPendingEntries 是早期口径的"变更集合"键，
+	// 2026-12-04 起不再写入：上游清单是变更记录集合、不是待办队列，
+	// 把已成功的条目留在游标里只会让命中 304 的稳态轮次重复下载上一轮全部条目。
+	// 常量保留仅用于清理旧游标里的残留字段。
+	extraPendingIDs     = "pending_ids"
 	extraPendingEntries = "pending_entries"
 	// extraFailedIDs 保存本轮获取/解析失败的 CVE ID（JSON 数组），下轮重试。
 	extraFailedIDs = "failed_ids"
@@ -340,8 +338,8 @@ func decodeEntries(s string) []deltaEntry {
 
 // mergeExtra 复制游标的扩展字段作为下一轮扩展字段的基底。
 //
-// 口径：**只合并，不整体覆盖清空** —— 上游 304 时没有新清单，
-// 上一轮留下的 pending 集合必须原样保留，否则稳态下每轮都要重抓全部条目。
+// 口径：**只合并，不整体覆盖清空** —— 失败集合必须跨轮保留，
+// 否则失败条目永远得不到重试。
 func mergeExtra(cur etl.Cursor) map[string]string {
 	out := make(map[string]string, len(cur.Extra)+4)
 	for k, v := range cur.Extra {

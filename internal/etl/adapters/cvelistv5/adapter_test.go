@@ -470,24 +470,33 @@ func TestFetch_RetriesFailedIDsNextRound(t *testing.T) {
 	}
 }
 
-// TestFetch_NotModifiedKeepsPendingIDs 验证 304 时上一轮的变更集合不被清空，
-// 且游标扩展字段只合并不覆盖。
-func TestFetch_NotModifiedKeepsPendingIDs(t *testing.T) {
+// TestFetch_NotModifiedRetriesOnlyFailedEntries 验证命中 304 时**只重试未成功的条目**，
+// 已成功的条目不会重复下载（清单是变更记录集合，不是待办队列）。
+func TestFetch_NotModifiedRetriesOnlyFailedEntries(t *testing.T) {
 	f := newFakeUpstream(t)
 	a := newAdapter(f)
+
+	// 让 CVE-2024-0001 第一轮的所有重试都失败（失败次数设大，
+	// 覆盖适配器的 3 次指数退避重试）。
+	f.mu.Lock()
+	f.failures["CVE-2024-0001"] = 99
+	f.mu.Unlock()
 
 	first, err := a.Fetch(context.Background(), etl.Cursor{})
 	if err != nil {
 		t.Fatalf("第一轮 Fetch 返回错误：%v", err)
 	}
-	wantPending := decodeIDs(first.Next.Extra[extraPendingIDs])
-	if len(wantPending) != 6 {
-		t.Fatalf("第一轮 pending_ids = %v，期望 6 条", wantPending)
+	failed := decodeIDs(first.Next.Extra[extraFailedIDs])
+	if len(failed) != 1 || failed[0] != "CVE-2024-0001" {
+		t.Fatalf("第一轮 failed_ids = %v，期望 [CVE-2024-0001]", failed)
 	}
+	firstRecordReqs := f.requestPaths()
+	successPath := "/cves/2024/12xxx/CVE-2024-12345.json"
 
-	// 第二轮：上游返回 304。
+	// 第二轮：上游返回 304，同时那条失败记录恢复可读。
 	f.mu.Lock()
 	f.manifestStatus = http.StatusNotModified
+	f.failures["CVE-2024-0001"] = 0
 	f.mu.Unlock()
 
 	cur := first.Next
@@ -497,20 +506,84 @@ func TestFetch_NotModifiedKeepsPendingIDs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("304 轮次 Fetch 返回错误：%v", err)
 	}
-	gotPending := decodeIDs(second.Next.Extra[extraPendingIDs])
-	if len(gotPending) != len(wantPending) {
-		t.Errorf("304 后 pending_ids = %v，期望保留 %v", gotPending, wantPending)
+	// 只有失败的那条被重试并成功。
+	if len(second.Records) != 1 {
+		t.Fatalf("304 轮次记录数 = %d，期望 1（只重试失败条目）", len(second.Records))
 	}
-	for _, id := range wantPending {
-		if !containsID(gotPending, id) {
-			t.Errorf("304 后 pending_ids 丢失 %s", id)
-		}
+	if second.Records[0].SourceID != "CVE-2024-0001" {
+		t.Errorf("304 轮次记录 ID = %q，期望 CVE-2024-0001", second.Records[0].SourceID)
 	}
+	if len(decodeIDs(second.Next.Extra[extraFailedIDs])) != 0 {
+		t.Errorf("304 轮次 failed_ids = %v，期望为空", decodeIDs(second.Next.Extra[extraFailedIDs]))
+	}
+	// 已成功的条目不得被重复下载。
+	if n := f.countRequests(successPath); n != 1 {
+		t.Errorf("%s 被请求 %d 次，期望 1 次（已成功的条目不应重复下载）", successPath, n)
+	}
+	// 清单每轮请求一次（第二轮是 304 条件请求，无正文）。
+	if n := f.countRequests("/" + manifestPath); n != 2 {
+		t.Errorf("清单被请求 %d 次，期望 2 次（每轮一次）", n)
+	}
+	if len(firstRecordReqs) == 0 {
+		t.Error("第一轮没有任何请求")
+	}
+	// 游标扩展字段只合并不覆盖。
 	if second.Next.Extra["custom_key"] != "custom_value" {
 		t.Errorf("游标扩展字段被整体覆盖清空：custom_key = %q", second.Next.Extra["custom_key"])
 	}
 	if second.Next.ETag != first.Next.ETag {
 		t.Errorf("304 后 ETag = %q，期望沿用 %q", second.Next.ETag, first.Next.ETag)
+	}
+}
+
+// TestFetch_NotModifiedWithoutFailuresIsNoop 验证 304 且没有失败条目时，
+// 本轮是空操作：不下载记录、不重下清单、不动水位线。
+func TestFetch_NotModifiedWithoutFailuresIsNoop(t *testing.T) {
+	f := newFakeUpstream(t)
+	a := newAdapter(f)
+
+	first, err := a.Fetch(context.Background(), etl.Cursor{})
+	if err != nil {
+		t.Fatalf("第一轮 Fetch 返回错误：%v", err)
+	}
+	if len(first.Records) == 0 {
+		t.Fatal("第一轮没有记录")
+	}
+	firstPaths := f.requestPaths()
+
+	f.mu.Lock()
+	f.manifestStatus = http.StatusNotModified
+	f.mu.Unlock()
+
+	// 旧游标里可能残留早期口径的 pending_* 字段，必须被清掉。
+	stale := first.Next
+	stale.Extra[extraPendingIDs] = `["CVE-2024-0002"]`
+	stale.Extra[extraPendingEntries] = `[{"cveId":"CVE-2024-0002"}]`
+
+	second, err := a.Fetch(context.Background(), stale)
+	if err != nil {
+		t.Fatalf("304 轮次 Fetch 返回错误：%v", err)
+	}
+	if len(second.Records) != 0 {
+		t.Errorf("304 轮次记录数 = %d，期望 0", len(second.Records))
+	}
+	if !second.Next.LastModified.Equal(first.Next.LastModified) {
+		t.Errorf("304 轮次水位线 = %v，期望不变 %v", second.Next.LastModified, first.Next.LastModified)
+	}
+	// 清单每轮请求一次（第二轮是 304 条件请求，无正文）。
+	if n := f.countRequests("/" + manifestPath); n != 2 {
+		t.Errorf("清单被请求 %d 次，期望 2 次（每轮一次）", n)
+	}
+	// 304 轮次不得新增任何记录请求：请求总数必须与第一轮结束时相同。
+	if n := len(f.requestPaths()); n != len(firstPaths)+1 {
+		t.Errorf("第二轮新增请求数 = %d，期望 1（只有清单的 304 条件请求）", n-len(firstPaths))
+	}
+	if len(second.Next.Extra[extraFailedIDs]) != 0 {
+		t.Errorf("failed_ids = %v，期望为空", second.Next.Extra[extraFailedIDs])
+	}
+	// 旧游标残留的 pending_* 字段必须被清掉。
+	if second.Next.Extra[extraPendingIDs] != "" || second.Next.Extra[extraPendingEntries] != "" {
+		t.Errorf("pending_* 残留：%v", second.Next.Extra)
 	}
 }
 
