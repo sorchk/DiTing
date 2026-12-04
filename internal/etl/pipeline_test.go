@@ -1142,3 +1142,117 @@ func TestCrossSourceCanonicalIDAlignment(t *testing.T) {
 		})
 	}
 }
+
+// ---------------------------------------------------------------------------
+// 修复轮 3（2026-12-04）回归用例：回落规范 ID 按家族区分（Important-F2）
+// ---------------------------------------------------------------------------
+
+// TestCanonicalIDFamilyFallback 覆盖"primary_id 为空时回落 source_id"的家族口径。
+//
+// 背景（Important-F2）：回落逻辑此前把 source_id 直接当规范 ID。
+// 但 source_id 并不总是全局唯一的公开编号：
+//   - 纯数字 / 短编号只是**源内局部编号**（"12345" 在两个来源里指两条不同的漏洞）；
+//   - CVE-/CNNVD-/CNVD-/GHSA-/OSV-/AVD- 形态才是**全局唯一家族**编号。
+//
+// 修复前，两个来源的 "12345" 会落到同一个 primary_id 上，
+// 两个互不相干的漏洞被静默合并进同一行（标题、严重性、引用被混合），
+// 后续向量化与检索会输出错误内容。
+//
+// 修复口径（控制器裁定）：
+//   - 全局唯一家族 → 回落为 source_id 本身（与其它来源的同名行合并是正确行为）；
+//   - 源内局部编号 → 回落为 "<source>:<source_id>"，加源命名空间，
+//     保证跨源不撞唯一键、不静默并成一条不相干的漏洞。
+//
+// 每个场景连续跑两轮，验证幂等：行数与规范 ID 集合保持不变。
+func TestCanonicalIDFamilyFallback(t *testing.T) {
+	cases := []struct {
+		name        string
+		batches     []etl.Batch
+		wantVulns   int
+		wantSources int
+		wantOwners  int
+		wantPrimary []string
+	}{
+		{
+			// Important-F2 复现：两个来源的 source_id 都是 "12345"（源内局部编号），
+			// primary_id 都为空。
+			// 修复前：第一条建行 primary_id="12345"，第二条按规范 ID 复查命中该行
+			// → 无条件并入 → 两个不相干的漏洞被合并成 1 行（实测 Upserted:1 Failed:0
+			// 但漏洞行只有 1 行），明细 2 行挂在同一条漏洞上。
+			// 修复后：各自加源命名空间 → 2 行漏洞 + 2 行明细，数据不丢。
+			name: "两源同号且 primary_id 为空不得合并成一行",
+			batches: []etl.Batch{
+				{Records: []domain.SourceRecord{newRecord("srca", "12345", "")}},
+				{Records: []domain.SourceRecord{newRecord("srcb", "12345", "")}},
+			},
+			wantVulns:   2,
+			wantSources: 2,
+			wantOwners:  2,
+			wantPrimary: []string{"srca:12345", "srcb:12345"},
+		},
+		{
+			// 全局唯一家族（CVE）的回落仍必须能并入既有行：
+			// source_id="CVE-2024-9001" 落到已有的 cvelistv5 CVE 行上，
+			// 两行明细挂在同一条漏洞行。
+			name: "全局唯一家族的回落仍能并入既有行",
+			batches: []etl.Batch{
+				{Records: []domain.SourceRecord{newRecord("cvelistv5", "CVE-2024-9001", "CVE-2024-9001")}},
+				{Records: []domain.SourceRecord{newRecord("osv", "CVE-2024-9001", "")}},
+			},
+			wantVulns:   1,
+			wantSources: 2,
+			wantOwners:  1,
+			wantPrimary: []string{"CVE-2024-9001"},
+		},
+		{
+			// 源内局部编号的同源重复同步：同一来源同一 source_id 必须仍命中同一行，
+			// 不因加命名空间而分裂成两行。
+			name: "源内局部编号的同源重复同步仍命中同一行",
+			batches: []etl.Batch{
+				{Records: []domain.SourceRecord{newRecord("srca", "12345", "")}},
+				{Records: []domain.SourceRecord{newRecord("srca", "12345", "")}},
+			},
+			wantVulns:   1,
+			wantSources: 1,
+			wantOwners:  1,
+			wantPrimary: []string{"srca:12345"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := newTestPool(t)
+			// 连续两轮：既验证首轮入库，也验证重复入库的幂等性。
+			for round := 1; round <= 2; round++ {
+				results := runBatches(t, pool, "mixed", tc.batches)
+				for i, res := range results {
+					wantUpserted := len(tc.batches[i].Records)
+					if res.Upserted != wantUpserted || res.Failed != 0 {
+						t.Fatalf("第 %d 轮第 %d 批统计 = %+v，期望 upserted=%d failed=0",
+							round, i+1, res, wantUpserted)
+					}
+				}
+				mustCount(t, pool, tc.wantVulns, `SELECT count(*) FROM vulnerabilities`)
+				mustCount(t, pool, tc.wantSources, `SELECT count(*) FROM vulnerability_sources`)
+			}
+
+			got := mustStrings(t, pool, `SELECT primary_id FROM vulnerabilities`)
+			want := append([]string{}, tc.wantPrimary...)
+			sort.Strings(got)
+			sort.Strings(want)
+			if len(got) != len(want) {
+				t.Fatalf("primary_id 集合 = %v，期望 %v", got, want)
+			}
+			for i := range got {
+				if got[i] != want[i] {
+					t.Fatalf("primary_id 集合 = %v，期望 %v", got, want)
+				}
+			}
+			// 明细必须挂到漏洞行上，不能有孤儿。
+			mustCount(t, pool, tc.wantOwners, `SELECT count(DISTINCT vulnerability_id) FROM vulnerability_sources`)
+			mustCount(t, pool, 0, `
+				SELECT count(*) FROM vulnerability_sources s
+				WHERE NOT EXISTS (SELECT 1 FROM vulnerabilities v WHERE v.id = s.vulnerability_id)`)
+		})
+	}
+}
