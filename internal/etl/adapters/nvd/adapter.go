@@ -75,6 +75,8 @@ const (
 	extraFailedIDs = "failed_ids"
 	// extraSkippedCount 是游标里"本轮跳过记录数"的键名。
 	extraSkippedCount = "skipped_count"
+	// extraMore 是游标里"还有后续窗口"的键名（值为 "true" 时表示还有）。
+	extraMore = "more"
 )
 
 // Adapter 是 NVD API 2.0 适配器。
@@ -97,9 +99,6 @@ type Adapter struct {
 	Backoff time.Duration
 	// ResultsPerPage 是分页大小（上限 2000）。
 	ResultsPerPage int
-	// MaxWindows 是单次 Fetch 最多推进的窗口数；<=0 表示不限（默认），
-	// 即一直推进到当前时间。用于给批次规模封顶。
-	MaxWindows int
 	// MaxRecords 是单次 Fetch 最多返回的记录数；<=0 表示不限（默认）。
 	// 触发上限时当前窗口已抓完，游标记录下一个窗口起点，不丢数据。
 	MaxRecords int
@@ -186,10 +185,11 @@ func (a *Adapter) backoff(attempt int) time.Duration {
 	return d
 }
 
-// Fetch 抓取一批 NVD 记录。
+// Fetch 抓取**一个窗口**的 NVD 记录。
 //
-// 一次 Fetch 按 **≤120 天的窗口逐窗推进**：每个窗口把该窗口内的全部分页
-// 取完后再进入下一个窗口，直到覆盖到当前时间（或触发 MaxWindows / MaxRecords 上限）。
+// 窗口语义（NVD 单次查询跨度上限 120 天，控制器裁定 2026-12-04）：
+// 一次 Fetch 只返回一个窗口，多窗推进由管线循环完成 —— 这样每轮结束都能
+// 持久化游标，进程中断只丢一个窗口的进度，而不是整段全量。
 //
 // 窗口起点：
 //   - 游标 Extra["next_start"]（上一窗的下一起点）优先；
@@ -199,9 +199,10 @@ func (a *Adapter) backoff(attempt int) time.Duration {
 //
 // 游标语义：
 //   - LastModified 是增量水位线，只前进不后退；
-//   - Extra["next_start"] 是下一个窗口的起点，覆盖到当前时间后为空串，
-//     后续抓取退化为按 LastModified 的增量抓取；
-//   - Extra["failed_ids"] / Extra["skipped_count"] 记录本轮解析失败的 CVE。
+//   - Extra["more"] 为 true 表示还有后续窗口；
+//   - Extra["next_start"] 是下一个窗口的起点（= 本窗终点，端点重叠由入库层
+//     幂等去重，保证窗口之间没有时间缝隙）；
+//   - Extra["failed_ids"] / Extra["skipped_count"] 记录解析失败的 CVE。
 func (a *Adapter) Fetch(ctx context.Context, cur etl.Cursor) (etl.Batch, error) {
 	start, err := a.windowStart(cur)
 	if err != nil {
@@ -209,68 +210,68 @@ func (a *Adapter) Fetch(ctx context.Context, cur etl.Cursor) (etl.Batch, error) 
 	}
 	now := time.Now().UTC()
 
-	var (
-		records   []domain.SourceRecord
-		failedIDs []string
-		skipped   int
-		maxLM     = cur.LastModified
-		nextStart string
-	)
-
-	for windows := 0; ; windows++ {
-		if start.After(now) {
-			// 游标指向未来，已经没有可抓取的数据。
-			nextStart = ""
-			break
-		}
-
-		end := start.Add(windowSpan)
-		reachedNow := false
-		if !end.Before(now) {
-			end = now
-			reachedNow = true
-		}
-
-		res, err := a.fetchWindow(ctx, start, end)
-		if err != nil {
-			return etl.Batch{}, err
-		}
-		records = append(records, res.records...)
-		failedIDs = append(failedIDs, res.failedIDs...)
-		skipped += res.skipped
-		if res.maxLastModified.After(maxLM) {
-			maxLM = res.maxLastModified
-		}
-
-		if reachedNow {
-			// 已覆盖到当前时间：没有下一个窗口了。
-			nextStart = ""
-			break
-		}
-
-		// 下一个窗口从本窗终点开始（端点重叠，由入库层幂等去重），
-		// 保证窗口之间没有时间缝隙，不会漏抓。
-		start = end
-		nextStart = end.UTC().Format(dateLayout)
-
-		if a.MaxWindows > 0 && windows+1 >= a.MaxWindows {
-			break
-		}
-		if a.MaxRecords > 0 && len(records) >= a.MaxRecords {
-			break
-		}
+	if start.After(now) {
+		// 游标指向未来，已经没有可抓取的数据。
+		return etl.Batch{Records: nil, Next: a.nextCursor(cur, cur.LastModified, "", false, nil, 0)}, nil
 	}
 
-	next := etl.Cursor{ETag: cur.ETag, Token: cur.Token, LastModified: maxLM}
+	end := start.Add(windowSpan)
+	reachedNow := false
+	if !end.Before(now) {
+		end = now
+		reachedNow = true
+	}
+
+	res, err := a.fetchWindow(ctx, start, end)
+	if err != nil {
+		return etl.Batch{}, err
+	}
+
+	maxLM := cur.LastModified
+	if res.maxLastModified.After(maxLM) {
+		maxLM = res.maxLastModified
+	}
+
+	// 还有后续窗口：下一窗起点 = 本窗终点（端点重叠，不留时间缝隙）。
+	nextStart := ""
+	more := false
+	if !reachedNow {
+		nextStart = end.UTC().Format(dateLayout)
+		more = true
+	}
+	// 单窗条数封顶时，本窗已抓完但仍有后续窗口 —— 游标指向下一窗起点。
+	if a.MaxRecords > 0 && len(res.records) >= a.MaxRecords && nextStart == "" && !reachedNow {
+		nextStart = end.UTC().Format(dateLayout)
+		more = true
+	}
+
+	return etl.Batch{Records: res.records, Next: a.nextCursor(cur, maxLM, nextStart, more, res.failedIDs, res.skipped)}, nil
+}
+
+// nextCursor 组装返回的游标：保留调用方的 Extra 键（只合并不清空），
+// 再写入本轮的窗口与失败统计。
+func (a *Adapter) nextCursor(cur etl.Cursor, maxLastModified time.Time, nextStart string, more bool, failedIDs []string, skipped int) etl.Cursor {
+	next := etl.Cursor{ETag: cur.ETag, Token: cur.Token, LastModified: maxLastModified}
 	next.Extra = map[string]string{}
 	for k, v := range cur.Extra {
 		next.Extra[k] = v
 	}
 	next.Extra[extraNextStart] = nextStart
 	next.Extra[extraSkippedCount] = strconv.Itoa(skipped)
-	next.Extra[extraFailedIDs] = strings.Join(failedIDs, ",")
-
-	return etl.Batch{Records: records, Next: next}, nil
+	if len(failedIDs) > 0 {
+		// 失败 ID 跨轮累计（只合并不清空）：已有值在前，本轮追加。
+		if prev := next.Extra[extraFailedIDs]; prev != "" {
+			next.Extra[extraFailedIDs] = prev + "," + strings.Join(failedIDs, ",")
+		} else {
+			next.Extra[extraFailedIDs] = strings.Join(failedIDs, ",")
+		}
+	}
+	if more {
+		next.Extra[extraMore] = "true"
+	} else {
+		delete(next.Extra, extraMore)
+	}
+	return next
 }
 
 // windowResult 是单个时间窗的抓取结果。

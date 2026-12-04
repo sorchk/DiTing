@@ -103,13 +103,12 @@ func newTestServer(t *testing.T,
 
 // newTestAdapter 构造测试用适配器：放宽限速，避免用例被官方限速拖慢。
 //
-// 默认只推进一个时间窗，让用例聚焦"单窗"语义；逐窗推进的行为由
-// TestFetch_SweepsWindowsUntilNow 覆盖（那里把 MaxWindows 置 0 表示不限）。
+// 一次 Fetch 只返回一个窗口（控制器裁定 2026-12-04），窗口推进由管线负责，
+// 因此这里不需要任何窗口数上限。
 func newTestAdapter(baseURL string) *Adapter {
 	a := New(baseURL, &http.Client{Timeout: 10 * time.Second}, "", "DiTing-ETL/test")
 	a.RateLimit = 100000
 	a.RateWindow = time.Millisecond
-	a.MaxWindows = 1
 	return a
 }
 
@@ -167,7 +166,6 @@ func TestFetch_UsesAPIKeyAndUserAgent(t *testing.T) {
 
 	withKey := New(base, &http.Client{Timeout: 5 * time.Second}, "secret-key", "DiTing-ETL/1.0 (test)")
 	withKey.RateLimit = 100000
-	withKey.MaxWindows = 1 // 只推进一个窗口，便于断言首个请求的头部
 	if _, err := withKey.Fetch(context.Background(), etl.Cursor{}); err != nil {
 		t.Fatalf("抓取失败：%v", err)
 	}
@@ -490,52 +488,139 @@ func TestFetch_WindowsAreAtMost120Days(t *testing.T) {
 	}
 }
 
-// TestFetch_SweepsWindowsUntilNow 逐窗推进：一次 Fetch 内部从最早年份起，
-// 按 ≤120 天的窗口一路推进到当前时间（单窗取不到全量，必须切片）。
-func TestFetch_SweepsWindowsUntilNow(t *testing.T) {
+// TestFetch_ReturnsSingleWindowPerCall 一次 Fetch 只返回一个窗口：
+// 两次调用各只发一组请求，且第二次的起点等于第一次返回的 next_start。
+func TestFetch_ReturnsSingleWindowPerCall(t *testing.T) {
 	f, base := newTestServer(t, nil)
 	a := newTestAdapter(base)
-	a.MaxWindows = 0 // 不限：一直推进到当前时间
+
+	first, err := a.Fetch(context.Background(), etl.Cursor{})
+	if err != nil {
+		t.Fatalf("第一次抓取失败：%v", err)
+	}
+	if first.Next.Extra[extraNextStart] == "" {
+		t.Fatalf("期望第一个窗口返回 next_start，实际 %#v", first.Next.Extra)
+	}
+	requestsAfterFirst := f.count()
+
+	cur := first.Next
+	cur.LastModified = time.Time{} // 让起点由 next_start 决定
+	second, err := a.Fetch(context.Background(), cur)
+	if err != nil {
+		t.Fatalf("第二次抓取失败：%v", err)
+	}
+	if f.count() <= requestsAfterFirst {
+		t.Fatalf("期望第二次抓取发出新请求，实际请求总数 %d", f.count())
+	}
+
+	// 第二次请求的起点必须等于第一次返回的 next_start。
+	q := f.request(requestsAfterFirst)
+	gotStart, err := time.Parse(dateLayout, q.Get("lastModStartDate"))
+	if err != nil {
+		t.Fatalf("第二窗起点格式错误：%v", err)
+	}
+	wantStart, err := time.Parse(dateLayout, first.Next.Extra[extraNextStart])
+	if err != nil {
+		t.Fatalf("next_start 格式错误：%v", err)
+	}
+	if !gotStart.Equal(wantStart) {
+		t.Fatalf("第二窗起点 %s 与上一窗返回的 next_start %s 不一致", gotStart, wantStart)
+	}
+	if second.Next.Extra[extraNextStart] == "" {
+		t.Fatalf("期望第二窗也返回 next_start，实际 %#v", second.Next.Extra)
+	}
+}
+
+// TestFetch_SetsMoreAndNextStart 还有后续窗口时：more=true 且 next_start = 本窗终点。
+func TestFetch_SetsMoreAndNextStart(t *testing.T) {
+	f, base := newTestServer(t, nil)
+	a := newTestAdapter(base)
 
 	batch, err := a.Fetch(context.Background(), etl.Cursor{})
 	if err != nil {
 		t.Fatalf("抓取失败：%v", err)
 	}
-	if f.count() < 2 {
-		t.Fatalf("期望逐窗推进（多次请求），实际 %d 次", f.count())
+	if batch.Next.Extra[extraMore] != "true" {
+		t.Fatalf("期望 more=true，实际 %#v", batch.Next.Extra)
 	}
-
-	var prevEnd time.Time
-	for i := 0; i < f.count(); i++ {
-		q := f.request(i)
-		start, err1 := time.Parse(dateLayout, q.Get("lastModStartDate"))
-		end, err2 := time.Parse(dateLayout, q.Get("lastModEndDate"))
-		if err1 != nil || err2 != nil {
-			t.Fatalf("第 %d 窗时间参数格式错误：%v / %v", i, err1, err2)
-		}
-		if end.Sub(start) > 120*24*time.Hour {
-			t.Fatalf("第 %d 窗跨度 %v 超过 120 天上限", i, end.Sub(start))
-		}
-		if i == 0 {
-			if start.Format(dateLayout) != earliestDate {
-				t.Fatalf("期望全量起点 %s，实际 %s", earliestDate, start.Format(dateLayout))
-			}
-		} else if !start.Equal(prevEnd) {
-			t.Fatalf("第 %d 窗起点 %s 与上一窗终点 %s 不连续", i, start, prevEnd)
-		}
-		prevEnd = end
-	}
-
-	last := f.request(f.count() - 1)
-	lastEnd, err := time.Parse(dateLayout, last.Get("lastModEndDate"))
+	q := f.request(0)
+	end, err := time.Parse(dateLayout, q.Get("lastModEndDate"))
 	if err != nil {
-		t.Fatalf("末窗时间参数格式错误：%v", err)
+		t.Fatalf("窗口终点格式错误：%v", err)
 	}
-	if time.Since(lastEnd) > time.Minute {
-		t.Fatalf("期望末窗覆盖到当前时间，实际结束于 %s", lastEnd)
+	if got := batch.Next.Extra[extraNextStart]; got != end.Format(dateLayout) {
+		t.Fatalf("期望 next_start=%s（等于本窗终点），实际 %q", end.Format(dateLayout), got)
+	}
+}
+
+// TestFetch_MoreFalseAtLatest 窗口已覆盖到当前时间时：more 为假。
+func TestFetch_MoreFalseAtLatest(t *testing.T) {
+	_, base := newTestServer(t, nil)
+	a := newTestAdapter(base)
+
+	// 游标起点落在当前时间附近：窗口直接覆盖到 now，没有后续窗口。
+	batch, err := a.Fetch(context.Background(), etl.Cursor{LastModified: time.Now().UTC().Add(-time.Hour)})
+	if err != nil {
+		t.Fatalf("抓取失败：%v", err)
+	}
+	if batch.Next.Extra[extraMore] != "" {
+		t.Fatalf("覆盖到当前时间后 more 应为空，实际 %q", batch.Next.Extra[extraMore])
 	}
 	if batch.Next.Extra[extraNextStart] != "" {
 		t.Fatalf("覆盖到当前时间后 next_start 应为空，实际 %q", batch.Next.Extra[extraNextStart])
+	}
+}
+
+// TestFetch_ResumesFromCursorNextStart 按游标里的 next_start 续取。
+func TestFetch_ResumesFromCursorNextStart(t *testing.T) {
+	f, base := newTestServer(t, nil)
+	a := newTestAdapter(base)
+
+	const resume = "2024-03-01T00:00:00.000"
+	if _, err := a.Fetch(context.Background(), etl.Cursor{Extra: map[string]string{extraNextStart: resume}}); err != nil {
+		t.Fatalf("抓取失败：%v", err)
+	}
+	q := f.request(0)
+	gotStart, err := time.Parse(dateLayout, q.Get("lastModStartDate"))
+	if err != nil {
+		t.Fatalf("起点格式错误：%v", err)
+	}
+	want, err := time.Parse(dateLayout, resume)
+	if err != nil {
+		t.Fatalf("续取起点格式错误：%v", err)
+	}
+	if !gotStart.Equal(want) {
+		t.Fatalf("期望从游标 next_start %s 续取，实际 %s", want, gotStart)
+	}
+}
+
+// TestFetch_WindowEdgesDoNotGap 相邻两窗共享端点时间：同一条记录不会被漏掉。
+func TestFetch_WindowEdgesDoNotGap(t *testing.T) {
+	f, base := newTestServer(t, nil)
+	a := newTestAdapter(base)
+
+	first, err := a.Fetch(context.Background(), etl.Cursor{})
+	if err != nil {
+		t.Fatalf("第一次抓取失败：%v", err)
+	}
+	cur := first.Next
+	cur.LastModified = time.Time{}
+	if _, err := a.Fetch(context.Background(), cur); err != nil {
+		t.Fatalf("第二次抓取失败：%v", err)
+	}
+
+	q0 := f.request(0)
+	end0, err := time.Parse(dateLayout, q0.Get("lastModEndDate"))
+	if err != nil {
+		t.Fatalf("第一窗终点格式错误：%v", err)
+	}
+	q1 := f.request(1)
+	start1, err := time.Parse(dateLayout, q1.Get("lastModStartDate"))
+	if err != nil {
+		t.Fatalf("第二窗起点格式错误：%v", err)
+	}
+	if !start1.Equal(end0) {
+		t.Fatalf("第二窗起点 %s 与第一窗终点 %s 之间存在时间缝隙", start1, end0)
 	}
 }
 
