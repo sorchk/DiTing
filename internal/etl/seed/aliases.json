@@ -1,0 +1,22 @@
+[
+  {"alias": "nodejs", "vendor": "nodejs", "product": "node"},
+  {"alias": "node", "vendor": "nodejs", "product": "node"},
+  {"alias": "openssl", "vendor": "openssl", "product": "openssl"},
+  {"alias": "nginx", "vendor": "f5", "product": "nginx"},
+  {"alias": "apache", "vendor": "apache", "product": "httpd"},
+  {"alias": "django", "vendor": "django", "product": "django"},
+  {"alias": "flask", "vendor": "pallets", "product": "flask"},
+  {"alias": "requests", "vendor": "psf", "product": "requests"},
+  {"alias": "laravel", "vendor": "laravel", "product": "laravel"},
+  {"alias": "spring", "vendor": "vmware", "product": "spring_framework"},
+  {"alias": "springboot", "vendor": "vmware", "product": "spring_boot"},
+  {"alias": "tomcat", "vendor": "apache", "product": "tomcat"},
+  {"alias": "mysql", "vendor": "oracle", "product": "mysql"},
+  {"alias": "postgres", "vendor": "postgresql", "product": "postgresql"},
+  {"alias": "redis", "vendor": "redis", "product": "redis"},
+  {"alias": "vue", "vendor": "vuejs", "product": "vue"},
+  {"alias": "react", "vendor": "facebook", "product": "react"},
+  {"alias": "Apache HTTP Server", "vendor": "ASF", "product": "HTTP Server"},
+  {"alias": "WordPress", "vendor": "WordPress", "product": "WordPress"},
+  {"alias": "  MySQL Server  ", "vendor": "Oracle", "product": "MySQL"}
+]
