@@ -155,6 +155,22 @@ func LoadFromEnv(getenv func(string) string) (*Config, error) {
 	return c, nil
 }
 
+// DatabaseURL 只解析数据库连接串，不做其他配置校验。
+//
+// 迁移命令只需要数据库连接串，不应被 OTP 密钥等与数据库无关的校验项挡住，
+// 因此单独提供这个轻量入口。返回的连接串已去掉首尾空白；
+// 未设置或只有空白时返回错误，错误信息包含环境变量名 DATABASE_URL。
+func DatabaseURL(getenv func(string) string) (string, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	dsn := strings.TrimSpace(getenv("DATABASE_URL"))
+	if dsn == "" {
+		return "", errors.New("DATABASE_URL 未设置")
+	}
+	return dsn, nil
+}
+
 // Validate 校验配置，返回全部问题的合并错误；错误信息中包含出问题的环境变量名。
 //
 // 对同一个变量只报一次错：OTP 密钥的长度问题在解析阶段（parseOTPEncryptionKey）已经报过，

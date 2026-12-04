@@ -196,3 +196,87 @@ func columnNames(t *testing.T, pool *pgxpool.Pool, table string) map[string]bool
 	}
 	return names
 }
+
+// TestParseMigrationName 断言迁移文件名必须是 NNNN_名称.sql 形式。
+func TestParseMigrationName(t *testing.T) {
+	cases := []struct {
+		name    string
+		want    string
+		wantErr bool
+	}{
+		{name: "0001_auth.sql", want: "0001_auth"},
+		{name: "0002_vuln_data.sql", want: "0002_vuln_data"},
+		{name: "1_auth.sql", wantErr: true},
+		{name: "00001_auth.sql", wantErr: true},
+		{name: "0001.sql", wantErr: true},
+		{name: "auth.sql", wantErr: true},
+		{name: "0001_auth.txt", wantErr: true},
+		{name: "0001_auth", wantErr: true},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := parseMigrationName(c.name)
+			if c.wantErr {
+				if err == nil {
+					t.Fatalf("期望 %q 报错，实际返回 %q", c.name, got)
+				}
+				if !strings.Contains(err.Error(), c.name) {
+					t.Errorf("错误信息应包含文件名 %q，实际：%v", c.name, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("期望 %q 合法，实际：%v", c.name, err)
+			}
+			if got != c.want {
+				t.Errorf("版本 = %q，期望 %q", got, c.want)
+			}
+		})
+	}
+}
+
+// TestApplyMigration_RollsBackOnError 断言迁移 SQL 出错时事务整体回滚：
+// 不留下表，也不留下迁移记录。
+func TestApplyMigration_RollsBackOnError(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("获取连接失败：%v", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, schemaMigrationsDDL); err != nil {
+		t.Fatalf("创建 schema_migrations 表失败：%v", err)
+	}
+
+	bad := migration{
+		version: "9999_broken",
+		body:    []byte("CREATE TABLE should_not_exist (id INT);\nTHIS IS NOT VALID SQL;"),
+	}
+	if err := applyMigration(ctx, conn, bad, checksum(bad.body)); err == nil {
+		t.Fatal("非法 SQL 应导致 applyMigration 返回错误")
+	}
+
+	var exists bool
+	if err := conn.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.tables
+			WHERE table_schema = current_schema() AND table_name = 'should_not_exist'
+		)`).Scan(&exists); err != nil {
+		t.Fatalf("查询表是否存在失败：%v", err)
+	}
+	if exists {
+		t.Error("事务回滚后 should_not_exist 表不应存在")
+	}
+
+	var rows int
+	if err := conn.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&rows); err != nil {
+		t.Fatalf("统计 schema_migrations 失败：%v", err)
+	}
+	if rows != 0 {
+		t.Errorf("事务回滚后 schema_migrations 应仍为 0 行，实际 %d", rows)
+	}
+}

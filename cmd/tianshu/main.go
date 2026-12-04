@@ -76,14 +76,17 @@ func runServe() error {
 }
 
 // runMigrate 连接数据库并执行全部未应用的迁移。
+//
+// 迁移只需要数据库连接串，因此不经过完整配置校验：
+// 首次部署时可能还没有配置 OTP 密钥，不应因此无法建表。
 func runMigrate() error {
-	cfg, err := config.Load()
+	dsn, err := config.DatabaseURL(os.Getenv)
 	if err != nil {
-		return fmt.Errorf("配置校验失败：%w", err)
+		return fmt.Errorf("读取数据库连接串失败：%w", err)
 	}
 
 	ctx := context.Background()
-	pool, err := store.Open(ctx, cfg.DatabaseURL)
+	pool, err := store.Open(ctx, dsn)
 	if err != nil {
 		return fmt.Errorf("连接数据库失败：%w", err)
 	}

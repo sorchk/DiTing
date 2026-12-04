@@ -2,8 +2,10 @@
 --
 -- 本文件内容照抄设计文档 §6.1 的 DDL。已发布的迁移不得修改，
 -- 后续结构调整一律新增迁移文件，否则迁移器会因校验和不一致而报错。
-CREATE EXTENSION IF NOT EXISTS pg_trgm;
--- vector 扩展在 M2 迁移启用，M1 不建
+-- 显式指定 public：扩展对象必须落在固定 schema，
+-- 否则在 search_path 被改写时会落到别的 schema 里。
+CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
+-- vector 扩展在 M2 迁移启用，M1 不建（届时同样使用 WITH SCHEMA public）
 
 CREATE TABLE users (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

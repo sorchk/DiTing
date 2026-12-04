@@ -340,3 +340,47 @@ func TestLoad(t *testing.T) {
 		t.Errorf("BindAddr = %q，期望 %q", c.BindAddr, "127.0.0.1:9191")
 	}
 }
+
+// TestDatabaseURL 覆盖只解析数据库连接串的轻量入口。
+func TestDatabaseURL(t *testing.T) {
+	cases := []struct {
+		name    string
+		value   string
+		want    string
+		wantErr bool
+	}{
+		{name: "未设置", value: "", wantErr: true},
+		{name: "只有空白", value: "   \t ", wantErr: true},
+		{name: "正常值", value: "postgres://tianshu:tianshu@localhost:5432/tianshu", want: "postgres://tianshu:tianshu@localhost:5432/tianshu"},
+		{name: "前后空白被去除", value: "  postgres://tianshu:tianshu@localhost:5432/tianshu\n", want: "postgres://tianshu:tianshu@localhost:5432/tianshu"},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := DatabaseURL(func(key string) string {
+				if key == "DATABASE_URL" {
+					return c.value
+				}
+				return ""
+			})
+			if c.wantErr {
+				if err == nil {
+					t.Fatalf("期望报错，实际返回 %q", got)
+				}
+				if !strings.Contains(err.Error(), "DATABASE_URL") {
+					t.Errorf("错误信息应包含 DATABASE_URL，实际：%v", err)
+				}
+				if got != "" {
+					t.Errorf("出错时不应返回连接串，实际 %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("期望无错误，实际：%v", err)
+			}
+			if got != c.want {
+				t.Errorf("DatabaseURL = %q，期望 %q", got, c.want)
+			}
+		})
+	}
+}
