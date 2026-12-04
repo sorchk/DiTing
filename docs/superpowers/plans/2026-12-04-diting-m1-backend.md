@@ -165,7 +165,7 @@ docs/superpowers/plans/               本计划
   func Load() (*Config, error)                                    // os.Getenv
   func (c *Config) Validate() error
   ```
-  `Config.ETLOsvEcosystems` 默认 `[]string{"npm","pypi","go","maven","debian","alpine"}`；`Config.ETLSources` 默认 `[]string{"cvelistv5","nvd","osv","cnnvd"}`；`Config.EmbeddingDim` 默认 1024。
+  `Config.ETLOsvEcosystems` 默认 `[]string{"npm","pypi","go","maven","debian","alpine"}`；`Config.ETLSources` 默认 `[]string{"cvelistv5","nvd","osv"}`（**三源**；CNNVD 走手工导入，见 Task 10 与 D21）；`Config.EmbeddingDim` 默认 1024。
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -174,7 +174,7 @@ docs/superpowers/plans/               本计划
 ```go
 func TestLoadFromEnv_Defaults(t *testing.T) {
     c, err := LoadFromEnv(func(string) string { return "" })
-    // 断言：BIND_ADDR 默认 "127.0.0.1:9191"；ETLSources 四源；
+    // 断言：BIND_ADDR 默认 "127.0.0.1:9191"；ETLSources 三源（cvelistv5/nvd/osv）；
     // ETLOsvEcosystems 六生态；EmbeddingDim == 1024；SessionTTL == 168h
 }
 func TestLoadFromEnv_MissingDatabaseURL(t *testing.T) {
