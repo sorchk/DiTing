@@ -11,6 +11,7 @@
    - **漏洞检索服务**：按软件名 / 版本 / 关键词检索；按版本区间语义判定受影响情况（精确命中、区间命中、无法判定保留、不匹配过滤）；支持 CVSS、发布时间、类型四种排序与分页。
    - **认证基础**：Argon2id 密码哈希、服务端会话、登录限流与账号锁定、首个管理员引导创建、用户管理接口、审计日志写入。
    - **MCP 服务**：自研 Streamable HTTP MCP（2026-07-28 规范），提供 `server/discover`、`tools/list`、`tools/call`；工具 `search_vulnerabilities` 与 `get_vulnerability`；静态 Bearer Token 认证，令牌在数据库中管理。
+   - **旧版 MCP 客户端兼容层**：官方 SDK（MCP Inspector、Claude Desktop）仍停在 `2025-11-25`，`/mcp` 增加 `initialize` 握手 + `Mcp-Session-Id` 会话的兼容路径，使这些客户端可直连；2026-07-28 严格路径不受影响（漏带头仍报 `-32020`，未知版本仍报 `-32022`）。
    - **系统设置**：Embedding / Rerank 地址、令牌、维度与超时等运行时可调项；敏感项 AES-GCM 加密存储且只回显是否已配置；支持 HTTP / SOCKS5 代理的客户端工厂。
    - **命令行**：服务启动（REST + MCP 同端口）、数据库迁移、全量归档导入、手工导入、别名种子、打印初始化令牌、本机破窗重置密码。
    - **MCP 令牌管理命令**：`diting mcp-token create --name <名称> [--user <用户名>]`（明文只显示一次，库里只存 SHA-256 摘要与前缀）与 `diting mcp-token list`；M1 阶段没有管理界面，这是拿到可用令牌的唯一入口。
@@ -45,6 +46,7 @@
    - 检索性能实测 P95 约 38ms（1000 条漏洞、200 次查询），远低于 500ms 的目标。
    - 数据库结构迁移改为应用内嵌执行，配套 `docs/db/` 下的人工升级脚本，并加结构漂移比对测试防止两边走样。
    - 增加端到端冒烟测试：建库迁移 → ETL 灌入样例 → 管理员登录 → REST 检索 → MCP 工具调用一条链路走通。
+   - 用官方 MCP Inspector 2.17（CLI 模式）实测通过 `tools/list` 与 `tools/call`，设计文档里程碑 M1-19 由此闭环；配套脚本 `.smoke/inspector.sh`。
    - 新增真实上游冒烟用例（`-tags live`，默认不编译）：cvelistV5 / NVD / OSV 三个适配器直连上游验证响应形状，另有一条用真实 cvelistV5 数据跑完整落库路径；本轮据此发现并修复了 `packageName` 兜底缺陷。
    - CNNVD XML 解析改为流式：识别到记录元素只解码这一棵子树，内存占用不再随 XML 包体积增长。
    - CNNVD 目录导入改为单个包失败不中断整批，全部处理完后汇总失败清单并以非 0 退出码结束。

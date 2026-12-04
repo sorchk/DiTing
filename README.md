@@ -13,7 +13,7 @@
 | 多源 ETL | cvelistV5 / NVD / OSV 每日增量同步；CNNVD 走手工导入 | ✅ |
 | 漏洞检索 | 结构化模糊 + 版本区间判定 + 排序分页 | ✅ |
 | 账号与认证 | 密码登录、会话、二次因子（待 M1.5） | 密码登录 ✅，TOTP/Passkey ⏳ |
-| MCP 服务 | 自研 Streamable HTTP MCP（2026-07-28 规范） | ✅ |
+| MCP 服务 | 自研 Streamable HTTP MCP（2026-07-28 规范，兼带 2025-11-25 兼容层） | ✅ |
 | 管理接口 | 用户、MCP 令牌、系统设置、审计 | ✅ |
 | 语义检索 / Rerank | pgvector + Embedding + Rerank | ⏳ M2 |
 | Web 前端 | Next.js 静态导出，由 Go 托管 | ⏳ 计划 2 |
@@ -35,6 +35,7 @@
 
 - REST 与 MCP 共用同一套 service 层，行为一致。
 - MCP 用**静态命名 Bearer Token** 认证，令牌在数据库中管理（管理端创建，明文只显示一次）。
+- `/mcp` 同时接受 2025-11-25 及更早的客户端（MCP Inspector、Claude Desktop 等）：这类客户端走 `initialize` 兼容路径，新版 2026-07-28 客户端走无状态严格路径。
 - 前端查询走 REST，不走 MCP。
 
 ## 依赖

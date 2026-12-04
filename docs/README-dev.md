@@ -117,3 +117,40 @@ cd .worktrees/taskN
 - `_meta` 的 `io.modelcontextprotocol/protocolVersion` 与 `io.modelcontextprotocol/clientCapabilities` 都是**必填**字段，缺失（或 `clientCapabilities` 不是对象）按 malformed request 拒绝：HTTP 400 + `-32602`（`InvalidParams`）。
 - 每个成功结果的 `_meta` 都带 `io.modelcontextprotocol/serverInfo`，每个 result 都带 `resultType: "complete"`。
 - 令牌无效、已吊销、已过期统一返回 HTTP 401，响应头 `WWW-Authenticate: Bearer realm="diting", error="invalid_token"`（**不带** `resource_metadata`——本服务用静态令牌，不提供 OAuth 资源服务器元数据）。
+
+### 旧版客户端兼容层（2025-11-25 及更早）
+
+官方 MCP SDK（MCP Inspector、Claude Desktop 等都用它）目前仍停留在 `2025-11-25`：只会发 `initialize`，不带任何 `Mcp-*` 头。为了让这些客户端能连上，`/mcp` 保留一层兼容层（实现见 `internal/mcp/legacy.go`，口径见设计文档 §8.5）：
+
+| 请求特征 | 走哪条路径 |
+| --- | --- |
+| 版本头是 `2026-07-28`，或 body `_meta` 声明 `2026-07-28` | 2026-07-28 严格路径（漏带头会明确报 `-32020`） |
+| 版本头是已知旧版本（`2025-11-25` / `2025-06-18` / `2025-03-26` / `2024-11-05`） | 兼容层 |
+| 完全没有版本信息 | 兼容层 |
+| 版本头是未知版本 | 严格路径，返回 `-32022` |
+
+兼容层行为：`initialize` 协商版本（不认识的版本回落 `2025-11-25`）并签发 `Mcp-Session-Id`；`notifications/*` 回 202；支持 `ping`、`tools/list`、`tools/call`；结果不带 `resultType`，`tools/call` 回 `content` 文本块 + `structuredContent`，工具级失败（如查不到漏洞）用 `isError: true`。会话 1 小时过期，过期后回 404 让客户端重新握手。不实现旧版 GET SSE 流与 `resources/*`、`prompts/*`（GET /mcp 仍 405）。
+
+### 用官方 Inspector 实测
+
+```bash
+# 一次性安装（装在仓库内：$HOME 只读）
+cd .mcpcheck && npm_config_cache=$PWD/.npm-cache npm install @modelcontextprotocol/inspector
+
+# 先起 serve，并铸造令牌：diting mcp-token create --name inspector --allow-remote
+INSPECTOR=./.mcpcheck/node_modules/.bin/mcp-inspector
+TOKEN=dtk_xxx
+$INSPECTOR --cli --transport http --server-url http://127.0.0.1:9191/mcp \
+  --header "Authorization: Bearer $TOKEN" --method tools/list
+$INSPECTOR --cli --transport http --server-url http://127.0.0.1:9191/mcp \
+  --header "Authorization: Bearer $TOKEN" --method tools/call \
+  --tool-name search_vulnerabilities --tool-arg software_name=nginx --tool-arg version=1.5.0
+```
+
+`--tool-arg` 的值是纯数字时会按 JSON 数字发送（`version=1.5` 会变成数字 `1.5` 并被工具拒绝），版本串请写成 `1.5.0` 这类非数字形式。
+
+`bash .smoke/inspector.sh` 把上述流程跑全：建隔离 schema、迁移、灌数据、初始化管理员、铸造令牌、Inspector 调 `tools/list` 与 `tools/call`，并断言审计里有 `mcp.tool_call` 且 `public` schema 未被触碰。
+
+### 初始化接口的令牌怎么传
+
+`POST /api/v1/setup` 只接受 `X-Setup-Token` 请求头或请求体的 `bootstrap_token` 字段（不是 `token`）；令牌来源优先级：环境变量 `SETUP_TOKEN` > `system_settings` 里的 `auth.setup_token`。

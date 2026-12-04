@@ -39,9 +39,13 @@
    「启动自动生成并打印」从未实现 → `api.Deps.BootstrapToken` + `serve` 内 `bootstrapSetupToken`。
 6. cvelistV5 受影响产品在 CNA 只给 `packageName` 时产出空产品名 → 用 `packageName` 兜底。
 
-**未完成、待用户决定的事项**：①把 4 个迁移应用到远程库 `public`（需先审核 DDL 摘要，至今 public 仍是 0 表）；
-②M1-19「MCP Inspector 实测」受官方 SDK 版本落后所限（1.32.2 只到 2025-11-25），待选等官方 /
-加 legacy `initialize` 兼容层 / 仅文档说明。
+**M1-19 处置结论（2026-12-05）**：官方 MCP SDK 1.32.2 只到 `2025-11-25`（无 `server/discover`、
+不带 `Mcp-Method`），Stock 客户端连不上 2026-07-28 严格路径。按用户选择实现**旧版兼容层**
+（`internal/mcp/legacy.go`，设计文档 §8.5），并用官方 MCP Inspector 2.17 的 CLI 模式实测通过
+`tools/list` 与 `tools/call`（脚本 `.smoke/inspector.sh`，含审计与 `public` 未被触碰的断言）。
+严格路径行为未放松：漏带版本头仍 `-32020`，未知版本仍 `-32022`。
+
+**未完成、待用户决定的事项**：把 4 个迁移应用到远程库 `public`（需先审核 DDL 摘要，至今 public 仍是 0 表）。
 
 ---
 

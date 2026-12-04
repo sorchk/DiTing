@@ -682,6 +682,38 @@ PRD 2.4 要求 Tool 响应 `_meta` 含 `enhancement_status` / `degraded` / `degr
 - 令牌不绑定用户权限（v1.0 所有令牌权限相同），但 `created_by` 与令牌名会写入审计。
 - 每次 `tools/call` 写 `audit_logs`：`action='mcp.tool_call'`、`mcp_token_id`、`detail = {tool, params_summary, duration_ms, result_count, degraded}`。`server/discover` 与 `tools/list` 不写审计（避免噪音；我的决定）。
 
+### 8.5 旧版兼容层（2025-11-25 及更早）
+
+**动因**：2026-07-28 把协议改成无状态单端点（`initialize` → `server/discover`，取消协议级会话，
+`Mcp-Method`/`Mcp-Name`/`MCP-Protocol-Version` 头必填）。但官方 SDK 与其驱动的客户端
+（MCP Inspector 2.17、Claude Desktop 等）目前仍只实现到 2025-11-25，只会发 `initialize`
+且不带任何 `Mcp-*` 头。若严格回绝，M1-19「MCP Inspector 实测」无法验收，且用户拿去接真实
+客户端会全部连不上。因此 `/mcp` 在保留 2026-07-28 严格实现的同时，增加一条旧版兼容通道。
+
+**分流口径**（在认证与 Origin 校验之后判定，实现见 `internal/mcp/legacy.go`）：
+
+| 请求特征 | 走向 |
+|---|---|
+| body `_meta.io.modelcontextprotocol/protocolVersion` == `2026-07-28` | 2026-07-28 严格路径（漏带头/头不一致照旧报 `-32020`，**不会**被静默降级） |
+| 无 body 版本，`MCP-Protocol-Version` 头是已知旧版本（`2025-11-25` 等） | 旧版兼容层 —— 官方 SDK 在 `initialize` 之后会给每个请求补该头，若不这样判，其后的 `tools/list` 会因缺 `Mcp-Method` 被误判 `-32020` |
+| 完全没有版本信息（无头、`_meta` 无版本） | 旧版兼容层（旧客户端从不带这些头） |
+| 版本头是未知版本 | 2026-07-28 严格路径，返回 `-32022` |
+
+**兼容层行为**：
+
+- `initialize`：按客户端请求版本协商（支持 `2025-11-25`/`2025-06-18`/`2025-03-26`/`2024-11-05`，
+  不支持的版本回退到 `2025-11-25`），返回 `protocolVersion`、`capabilities.tools`、
+  `serverInfo`、`instructions`，并在响应头签发 `Mcp-Session-Id`（进程内会话，TTL 1 小时，
+  过期或伪造的会话头返回 404，客户端重新握手即可）。
+- `notifications/initialized`、`notifications/cancelled` → 202 无响应体。
+- `ping` → `{}`；`tools/list` → 工具清单（旧版信封，**不带** `resultType`）。
+- `tools/call` → 与严格路径共用执行逻辑，返回 `content[{type:"text"}]` +
+  `structuredContent` + `isError`；工具级失败（如查不到漏洞）用 `isError=true` 而不是协议错误。
+- 未知方法 → `-32601`；未知工具/参数不合法 → `-32602`；HTTP 状态统一 200（旧版口径）。
+- 审计口径不变：`tools/call` 照旧写 `mcp.tool_call`。
+- 兼容层**不**实现旧版的 SSE（GET）流与 `resources`/`prompts`：`GET /mcp` 仍返回 405，
+  未实现能力不在 `capabilities` 里声明，客户端不会去调。
+
 ## 9. REST API（前端与运维使用）
 
 统一前缀 `/api/v1`，JSON 请求/响应，错误体 `{"error": {"code": "...", "message": "..."}}`。鉴权 = session cookie；写操作要求 CSRF 头。
@@ -864,11 +896,11 @@ ETL_AVD_CRAWL_INTERVAL=24h
 - M1-16 `server/discover` 实现
 - M1-17 `tools/list`（两个工具的 schema）+ `tools/call` 骨架（暂用纯工程检索结果）
 - M1-18 MCP Bearer Token 校验中间件 + 审计（令牌表在 M1 即建好）
-- M1-19 MCP Inspector 实测（2026-07-28 模式）；记录 Claude Desktop 等客户端兼容性结论
+- M1-19 MCP Inspector 实测（**结论已出**：官方 SDK 停留 2025-11-25，Inspector 2.17 用 `initialize` 握手；因此 `/mcp` 增加 8.5 的旧版兼容层，Inspector 可直接 `initialize`→`tools/list`→`tools/call` 通过；2026-07-28 严格路径用报文级断言覆盖）
 - M1-20 前端脚手架（Next.js + shadcn base + 静态导出）+ 登录页骨架 + Radix 检查
 - M1-21 系统设置表与读写 service（6.8：缓存与失效、secret AES-GCM 加密、审计 `settings.update`）+ 代理感知的 HTTP 客户端工厂（`http.Transport.Proxy`）
 
-**M1 验收**：ETL 能把**三源**（cvelistV5 / NVD / OSV）数据落库，且 **CNNVD 手工导入通道可用**（`diting import cnnvd` 落库成功且幂等）；纯工程检索 P95 ≤500ms；能登录并建立会话；MCP Inspector 能 `server/discover`、`tools/list`、`tools/call` 并通过头校验与令牌认证；CNNVD 前置条件结论已写入文档。
+**M1 验收**：ETL 能把**三源**（cvelistV5 / NVD / OSV）数据落库，且 **CNNVD 手工导入通道可用**（`diting import cnnvd` 落库成功且幂等）；纯工程检索 P95 ≤500ms；能登录并建立会话；MCP Inspector 能连上并通过 `tools/list`、`tools/call`（经 8.5 兼容层用 `initialize` 握手；2026-07-28 的 `server/discover`、头校验与令牌认证由报文级测试覆盖）；CNNVD 前置条件结论已写入文档。
 
 ### M1.5 多因子认证完整实现
 
