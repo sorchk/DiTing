@@ -74,7 +74,12 @@
 - 主流生态（用户已确认纳入范围）：`npm`、`PyPI`、`Go`、`Maven`、`Debian`、`Alpine`。
 - 受影响产品建模约定：**优先用 `ranges`**（构造 `range_kind=semver` 的 start/end），`ranges` 缺失时才退回 `versions[]` 逐条生成 `version_exact` 记录。
 
-**A.4 CNNVD**：`XML` 前置条件（URL、字段、文件命名）尚待调研，Task 10 开工前先确认可达性与样本。
+**A.4 CNNVD**（2026-12-04 实测结论：**自动抓取不可行**，见 Task 10）
+- `https://www.cnnvd.org.cn/` 是 Vue SPA；所有 `/web/*` 路径返回同一份 985 字节的壳页面，真实接口在 `/cnnvdweb/*` 下。
+- 未签名调用返回 `{"code":5111,"success":false,"message":"缺少必要的签名校验参数！"}`（HTTP 200）或 HTTP 401。
+- 前端 `app.js` 显示签名流程：`POST /cnnvdweb/tourist/sign`（body `signStr`，头 `X-Appid` / `X-Timestamp`），`calculateGetSign` 用 `t+n+"?"+l+r+i` 拼串；官方 XML 包下载入口 `/homePage/getXmlVulDownloadList`（POST）与 `/homePage/downloadXmlVulPackage`（GET）同属"签名 + 权限"体系。
+- 备选 `https://www.cnvd.org.cn/flaw/list.htm` 实测 HTTP 521（站点故障），同样有反爬。
+- **用户决策（2026-12-04）：M1 采用"三源先行 + 手工导入"** —— 自动抓取只做 cvelistV5 / NVD / OSV 三源；CNNVD 保留适配器接口与开关（默认关闭），另提供 `diting import cnnvd <目录或文件>` 手工导入通道。
 
 ---
 
@@ -872,60 +877,83 @@ Expected: 提交成功。
 
 ---
 
-### Task 10: CNNVD XML 适配器与前置条件结论文档
+### Task 10: CNNVD 手工导入通道（解析器 + 导入命令 + 结论文档）
+
+> **决策（2026-12-04，用户确认）**：CNNVD 站点的数据接口要求前端签名（`POST /cnnvdweb/tourist/sign` + `X-Appid` / `X-Timestamp` 头），官方 XML 包下载入口同样在签名 + 权限体系内，**不做逆向抓取**。M1 的自动同步源为 **cvelistV5 + NVD + OSV 三源**；CNNVD 以「**管理员手工导入官方 XML 包**」的方式接入，适配器接口保留但默认关闭。
 
 **Files:**
-- Create: `internal/etl/adapters/cnnvd/adapter.go`, `internal/etl/adapters/cnnvd/adapter_test.go`
+- Create: `internal/etl/adapters/cnnvd/parse.go`, `internal/etl/adapters/cnnvd/parse_test.go`
+- Create: `internal/etl/importer.go`, `internal/etl/importer_test.go`
+- Modify: `cmd/diting/main.go`（新增 `import cnnvd <file|dir>` 子命令）
 - Create: `docs/etl/cnnvd.md`
 
 **Interfaces:**
-- Consumes: `etl.Adapter`
+- Consumes: `etl` Task 5 的入库管线（upsert / 合并 / `sync_runs` 记账）、`domain.SourceRecord`
 - Produces:
   ```go
   package cnnvd
-  type Adapter struct { BaseURL string; HTTP *http.Client; UA string }
-  func New(baseURL string, hc *http.Client, ua string) *Adapter
-  func (a *Adapter) Name() string { return "cnnvd" }
-  func (a *Adapter) Fetch(ctx context.Context, cur etl.Cursor) (etl.Batch, error)
+  // ParseXML 流式解析 CNNVD 官方 XML 包，返回归一化前的 SourceRecord 列表。
+  func ParseXML(r io.Reader) ([]domain.SourceRecord, error)
+
+  package etl
+  type ImportStats struct { Total, Inserted, Updated, Failed int }
+  // ImportXML 把解析结果写入漏洞库（复用 Task 5 的入库管线），并记账到 sync_runs。
+  func ImportXML(ctx context.Context, pool *pgxpool.Pool, source string, r io.Reader) (ImportStats, error)
   ```
 
 - [ ] **Step 1: 写失败的测试**
 
 ```go
-func TestFetch_ParsesXML(t *testing.T) {
-    // httptest.Server 返回一段 CNNVD 风格 XML
-    // 断言 SourceID 为 CNNVD 编号、PrimaryID 走 CNNVD 前缀、Affected 有产品名
+func TestParseXML_ParsesRecords(t *testing.T) {
+    // 内联一段 CNNVD 风格 XML（自造最小样本，字段名取自官方 XML 的实际命名）
+    // 断言：编号 → SourceID="CNNVD-2024-0001"、PrimaryID 前缀 "CNNVD-"、
+    //       标题/危害等级/影响产品（产品名 + 版本）落到 SourceRecord，
+    //       受影响产品 range_kind="unknown"、version_range_raw 存原文版本串
 }
-func TestFetch_RecordsDomesticOnly(t *testing.T) {
-    // 无 CVE 关联的 CNNVD 记录 → is_domestic_only 判定由 Task 5 合并逻辑处理；
-    // 本测试只断言记录里没有 CVE 别名
+func TestParseXML_IgnoresUnknownElements(t *testing.T) {
+    // 元素名不敏感：未知元素不报错、不影响已知字段
+}
+func TestParseXML_InvalidXML(t *testing.T) {
+    // 非法 XML → 返回错误且不 panic
+}
+func TestImportXML_WritesToDB(t *testing.T) {
+    // 用 testsupport.NewTestDB 建隔离 schema，导入一份小样本
+    // 断言：vulnerabilities 有对应行、sync_runs 记账、重复导入幂等（行数不增、updated 计数增加）
 }
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `source .toolchain/env.sh && go test ./internal/etl/adapters/cnnvd/`
-Expected: FAIL
+Run: `source .toolchain/env.sh && go test ./internal/etl/...`
+Expected: FAIL（`undefined: ParseXML` / `undefined: ImportXML`）
 
-- [ ] **Step 3: 实现适配器**
+- [ ] **Step 3: 实现 XML 解析器**
 
-用 `encoding/xml` 流式解码，元素名不敏感（用 `xml:"any"` 收集键值）。字段映射：编号 → `CNNVD-YYYY-NNNN`（源原文保留在 `version_range_raw` 同级的 raw 里）；标题、危害等级、影响产品列表（产品名 + 版本）→ 受影响产品（`range_kind="unknown"`、`version_range_raw` 存原文版本串）。
+用 `encoding/xml` 流式解码，元素名不敏感（用 `xml:"any"` 收集键值）。字段映射：编号 → `CNNVD-YYYY-NNNN`；标题、危害等级、影响产品列表（产品名 + 版本）→ 受影响产品（`range_kind="unknown"`、`version_range_raw` 存原文版本串，**遵守 Task 4 的 `VersionRangeRaw` 非空不变量**）；无 CVE 关联的记录不生成 CVE 别名。
 
-- [ ] **Step 4: 写 `docs/etl/cnnvd.md`**
+- [ ] **Step 4: 实现导入管线与 CLI**
+
+- `ImportXML` 复用 Task 5 的归一化 / 合并 / upsert 管线；`source` 固定为 `cnnvd`；每条记录失败计入 `sync_runs.failed`，不中断整批（除非整体 XML 解析失败）。
+- CLI：`diting import cnnvd <file|dir>` —— `<dir>` 时按目录内 `*.xml` 逐个导入；输出统计（总数/新增/更新/失败）；不触发定时调度，不受 `etl.avd_enabled` 影响，但受 `ETL_ENABLED`（或等价总开关）约束。
+- **不实现** `cnnvd.Adapter.Fetch`（不做 HTTP 抓取）；若 `etl.Adapter` 接口要求实现，提供一个返回 `ErrNotSupported` 的桩，并在 `docs/etl/cnnvd.md` 说明原因。
+
+- [ ] **Step 5: 写 `docs/etl/cnnvd.md`**
 
 内容必须包含（这是 PRD 要求的 M1 调研任务）：
-- CNNVD 公开数据的获取方式与**是否需要人工申请/密钥**的结论；
-- 若不可自动获取，明确降级方案（半自动导入：管理员上传 XML 文件，CLI `diting import cnnvd <file>`）；
-- 字段映射表（源字段 → 谛听字段）。
+- **实测结论**：站点为 SPA、接口在 `/cnnvdweb/*`、需要前端签名参数（`/cnnvdweb/tourist/sign` + `X-Appid` / `X-Timestamp`）、未签名返回 `5111 缺少必要的签名校验参数！`；XML 包下载入口 `/homePage/getXmlVulDownloadList` 同属签名 + 权限体系；**结论：不做逆向自动抓取**。
+- **获取方式**：管理员从官方渠道获取年度 XML 包（人工申请 / 官网下载），本地存放路径与命名约定。
+- **导入操作手册**：`diting import cnnvd <file|dir>` 用法、统计含义、失败排查。
+- **字段映射表**（源字段 → 谛听字段）。
+- **CNVD 备选评估**：`https://www.cnvd.org.cn/flaw/list.htm` 实测 HTTP 521（站点故障）且同样有反爬，暂不采用。
 
-- [ ] **Step 5: 运行测试确认通过**
+- [ ] **Step 6: 运行测试确认通过**
 
-Run: `source .toolchain/env.sh && go test ./internal/etl/adapters/cnnvd/`
+Run: `source .toolchain/env.sh && go test ./internal/etl/...`
 Expected: 全部 PASS
 
-- [ ] **Step 6: 提交**
+- [ ] **Step 7: 提交**
 
-Run: `git add -A && git commit -m "feat: CNNVD XML 适配器与数据获取前置条件结论文档"`
+Run: `git add -A && git commit -m "feat: CNNVD 手工导入通道、XML 解析器与数据获取前置条件结论文档"`
 Expected: 提交成功。
 
 ---

@@ -61,7 +61,7 @@ Go + Gin；自研 Streamable HTTP MCP 对齐 2026-07-28；PostgreSQL + pgvector�
 | D7 | Passkey 支持无用户名登录（discoverable credentials） |
 | D8 | 前端静态导出，由 Go 托管；开发期 Next.js 跑 3000，把 `/api`、`/mcp` 代理到 9191 |
 | D9 | MCP 令牌存数据库，admin 在界面创建/吊销，明文只显示一次；审计能落到令牌 |
-| D10 | 部署环境可出网：ETL 直连 cvelistV5 / NVD / OSV / CNNVD；v1.0 不做离线导入通道 |
+| D10 | 部署环境可出网：ETL 直连 cvelistV5 / NVD / OSV 三源；**CNNVD 走管理员手工导入官方 XML 包**（站点接口需前端签名，不做逆向抓取），见 D21 |
 | D11 | 首次导入为全量历史；OSV 只接主流生态：npm、PyPI、Go、Maven、Debian、Alpine |
 | D12 | 规模基线：十几人并发、4C8G、保留全部来源的 raw JSON（磁盘预算 5–15 GB）；G2/G3 的 P95 以此为测 |
 | D13 | 用户通过单一固定域名访问（内网 DNS 或 hosts）；不支持 IP 或多域名，Passkey 依赖此前提 |
@@ -72,6 +72,7 @@ Go + Gin；自研 Streamable HTTP MCP 对齐 2026-07-28；PostgreSQL + pgvector�
 | D18 | 抓取频率与 User-Agent 可在页面配置（同步间隔、AVD 开关与间隔、UA），无需重启 |
 | D19 | 首次全量向量回填必须在上线前完成；进度可见，未完成不算交付 |
 | D20 | 支持配置 HTTP / SOCKS5 代理，用于漏洞源抓取与外网模型 API 请求 |
+| D21 | CNNVD 不做逆向自动抓取（站点需前端签名），改为管理员手工导入官方 XML 包（`diting import cnnvd`）；M1 自动同步源为 cvelistV5 / NVD / OSV 三源 |
 
 **环境约束**：纯本地内网闭环；依赖极简——不引入消息队列、Redis、外部调度器、Node 常驻进程。
 
@@ -712,7 +713,7 @@ type RawRecord struct {
 | cvelistV5 | GitHub 仓库 JSON | 增量包或按 `modified` 索引 | 机制待 M1 spike 确认 |
 | NVD API 2.0 | REST | `lastModStartDate`/`lastModEndDate` + 分页 | API Key 可配（`ETL_NVD_API_KEY`），无 Key 速率受限 |
 | OSV | GCS 批量包 | 各 ecosystem `all.zip` + `modified` 时间 | 生态范围由 `ETL_OSV_ECOSYSTEMS` 控制，默认 npm、pypi、go、maven、debian、alpine；**全量历史**（D11） |
-| CNNVD | XML | 待验证 | **前置条件（是否需密钥/认证）M1 调研并写入部署文档**；门槛过高则降级为半自动导入源 |
+| CNNVD | XML | 管理员手工导入（`diting import cnnvd <file\|dir>`） | **2026-12-04 实测**：站点为 SPA，接口在 `/cnnvdweb/*` 且需前端签名（`/cnnvdweb/tourist/sign` + `X-Appid`/`X-Timestamp`），未签名返回 `5111 缺少必要的签名校验参数！`；官方 XML 包下载入口同属签名+权限体系 → 不做逆向自动抓取，改为手工导入通道；CNVD 备选实测 HTTP 521，暂不采用 |
 | AVD（P2/M3） | colly 网页抓取 | 列表页翻页 + 去重 | 默认关闭；失败静默跳过；仅列表页核心字段 |
 
 **调度**：进程内 ticker（`ETL_SYNC_INTERVAL`，默认 24h），启动时错峰 + 抖动；用 PostgreSQL advisory lock 保证同一源同一时刻只有一个同步在跑；手动触发与定时共用同一入口。
@@ -823,7 +824,7 @@ ETL_AVD_CRAWL_INTERVAL=24h
 - M1-03 cvelistV5 适配器（含增量机制 spike）
 - M1-04 NVD API 适配器（分页、速率限制、API Key）
 - M1-05 OSV 适配器（`ETL_OSV_ECOSYSTEMS` 六个主流生态，全量历史）
-- M1-06 CNNVD 前置条件调研（**PRD 要求的 M1 任务**），产出写入部署文档；不可用则降级方案
+- M1-06 CNNVD 前置条件调研（**PRD 要求的 M1 任务**，**结论已出**：站点需前端签名，不做逆向；降级为管理员手工导入官方 XML 包，CLI `diting import cnnvd <file\|dir>`），产出写入 `docs/etl/cnnvd.md` 与部署文档
 - M1-07 归一化与合并规则实现（6.4）+ 幂等 upsert + 生命周期（撤回 / 重键 / 合并）
 - M1-08 别名映射构建（C3）：从已入库数据派生（NVD CPE 的 vendor/product、国内源的产品名）+ 仓库内人工种子（含中文软件名）
 - M1-09 纯工程检索（别名 + trgm + 版本区间）+ 排序分页 + `version_match` + `include_withdrawn`
@@ -840,7 +841,7 @@ ETL_AVD_CRAWL_INTERVAL=24h
 - M1-20 前端脚手架（Next.js + shadcn base + 静态导出）+ 登录页骨架 + Radix 检查
 - M1-21 系统设置表与读写 service（6.8：缓存与失效、secret AES-GCM 加密、审计 `settings.update`）+ 代理感知的 HTTP 客户端工厂（`http.Transport.Proxy`）
 
-**M1 验收**：ETL 能把四源数据落库；纯工程检索 P95 ≤500ms；能登录并建立会话；MCP Inspector 能 `server/discover`、`tools/list`、`tools/call` 并通过头校验与令牌认证；CNNVD 前置条件有结论。
+**M1 验收**：ETL 能把**三源**（cvelistV5 / NVD / OSV）数据落库，且 **CNNVD 手工导入通道可用**（`diting import cnnvd` 落库成功且幂等）；纯工程检索 P95 ≤500ms；能登录并建立会话；MCP Inspector 能 `server/discover`、`tools/list`、`tools/call` 并通过头校验与令牌认证；CNNVD 前置条件结论已写入文档。
 
 ### M1.5 多因子认证完整实现
 
@@ -894,7 +895,7 @@ ETL_AVD_CRAWL_INTERVAL=24h
 - **R3 go-passkeys 只做验证**：challenge 生成与存储、`PublicKeyCredentialCreationOptions/RequestOptions` 的 JSON 拼装、`userHandle` 映射都要自己实现。M1.5-02 先做 spike。
 - **R4 Next.js 静态导出的限制**：不能用 middleware、server actions、动态路由参数；需确认当前 Next.js 版本对 App Router + `output: 'export'` 的行为。
 - **R5 数据源增量机制与体量**：cvelistV5 增量包与 OSV GCS 清单的具体形式需 M1 spike；首次全量（OSV 六生态全量历史）的时间窗、`affected_products` 行数与磁盘占用需实测，并按 D12 的 5–15 GB 预算核对，超出则回到用户确认缩减生态或历史范围。
-- **R6 CNNVD 前置条件未知**：可能需密钥或人工申请，M1 调研后可能降级为半自动源。
+- **R6 CNNVD 数据获取门槛（已消解为已知约束）**：站点接口需前端签名且 XML 包下载需权限，**不做逆向**；改为管理员手工获取官方 XML 包 + CLI 导入。风险转为"管理员拿不到包"——此时国内源数据缺失，但不影响三源主链路。
 - **R7 客户端兼容性**：Claude Desktop 当前版本若仅支持 legacy `initialize`，则 M1 验收中该项记为已知限制，并触发 legacy 兼容层立项评估（D3）。
 - **R8 HNSW 增量写入**：每日同步的写入延迟需 M2 压测，必要时调 `ef_construction`/`m` 或评估 IVFFlat。
 - **R9 中文关键字检索**：pg_trgm 对中文可用但索引较大；v1.0 不引入 zhparser，必要时再评估。
