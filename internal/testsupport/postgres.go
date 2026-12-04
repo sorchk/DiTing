@@ -28,6 +28,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -36,12 +37,6 @@ import (
 )
 
 const (
-	// defaultDatabaseURL 是项目自有远程库的默认连接串。
-	//
-	// 取值来源依次为：DITING_TEST_DATABASE_URL > DATABASE_URL > 本常量。
-	// 集成测试直接连远程实例跑，因此这里内置项目自己的库地址。
-	defaultDatabaseURL = "postgres://diting:elc_k1J4LqYPmiG_Cs1D099E@127.0.0.1:5436/diting"
-
 	// testDatabaseURLEnv 是测试专用的连接串环境变量名，优先级最高。
 	testDatabaseURLEnv = "DITING_TEST_DATABASE_URL"
 
@@ -57,20 +52,27 @@ const vectorExtension = "vector"
 
 // testDatabaseURL 按优先级解析测试用的数据库连接串。
 //
-// DITING_TEST_DATABASE_URL 优先，其次 DATABASE_URL，都没有则用 defaultDatabaseURL。
+// DITING_TEST_DATABASE_URL 优先，其次 DATABASE_URL。两者都没有时返回空串，
+// 由调用方跳过测试——连接串（含口令）只从环境变量读取，代码与仓库里不留明文口令。
 func testDatabaseURL() string {
 	for _, key := range []string{testDatabaseURLEnv, databaseURLEnv} {
-		if v := os.Getenv(key); v != "" {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 			return v
 		}
 	}
-	return defaultDatabaseURL
+	return ""
+}
+
+// skipWithoutDatabaseURL 在没有配置数据库连接串时跳过测试。
+func skipWithoutDatabaseURL(t *testing.T) {
+	t.Helper()
+	t.Skip("需要 PostgreSQL：请设置 DATABASE_URL 或 DITING_TEST_DATABASE_URL（仓库本地 .env 已提供，make test 会自动加载）")
 }
 
 // NewTestDB 建立一个只属于本次测试的 PostgreSQL 连接池（独立 schema）。
 //
 // 行为：
-//   - 连接串取 DITING_TEST_DATABASE_URL / DATABASE_URL，缺省为 defaultDatabaseURL；
+//   - 连接串取 DITING_TEST_DATABASE_URL / DATABASE_URL，两者都没有则跳过测试；
 //   - 在目标库里创建独立 schema `diting_test_<pid>_<unixnano>`；
 //   - 连接池的 search_path 设为 "<测试 schema>, public"；
 //   - 在 public 幂等安装 pg_trgm（trusted 扩展，用户已批准）；
@@ -83,6 +85,9 @@ func NewTestDB(t *testing.T) *pgxpool.Pool {
 
 	ctx := context.Background()
 	dsn := testDatabaseURL()
+	if dsn == "" {
+		skipWithoutDatabaseURL(t)
+	}
 
 	base, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
@@ -150,6 +155,9 @@ func RequireVector(t *testing.T) {
 
 	ctx := context.Background()
 	dsn := testDatabaseURL()
+	if dsn == "" {
+		skipWithoutDatabaseURL(t)
+	}
 
 	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
