@@ -1,0 +1,97 @@
+# 开发说明
+
+## 环境
+
+| 组件 | 说明 |
+| --- | --- |
+| Go | 仓库内自带工具链 `.toolchain/go`（linux/arm64，Go 1.27） |
+| 数据库 | 项目自有 PostgreSQL 实例，连接串写在 `.env` 的 `DATABASE_URL` |
+| 扩展 | `pgvector`（向量）与 `pg_trgm`（模糊检索） |
+
+### 加载工具链
+
+`/home` 只读、`/tmp` 每次命令后清空，所以 Go 工具链与模块缓存都放在仓库内。**每条命令前都要先加载环境**：
+
+```bash
+cd /home/sorc/workspaces/DiTing
+source .toolchain/env.sh     # 设置 PATH / GOPATH / GOMODCACHE / GOCACHE
+```
+
+`env.sh` 会把 `GOMODCACHE`、`GOCACHE` 指向仓库内的 `.toolchain/` 目录，避免依赖只读的系统目录。
+
+## 配置
+
+```bash
+cp .env.example .env
+$EDITOR .env
+```
+
+- `.env` **不入库**（已在 `.gitignore` 中）。
+- 所有配置项与设计文档 §13 一一对应；`internal/config.LoadFromEnv` 会做校验，失败时返回错误且不返回半成品配置。
+- 关键项：`DATABASE_URL`、`OTP_ENCRYPTION_KEY`（32 字节 hex）、`BIND_ADDR`（默认 `127.0.0.1:9191`）、`PUBLIC_ORIGIN`、`SETUP_TOKEN`。
+
+## 数据库
+
+```bash
+# 执行迁移（远程库必须显式确认目标）
+./bin/diting migrate --allow-remote
+
+# 只看会执行什么
+./bin/diting migrate --allow-remote --dry-run   # 若已实现
+```
+
+- 迁移 SQL 位于 `internal/store/migrations/`，由 `internal/store/migrate.go` 内嵌执行，带 advisory lock 与校验和。
+- `docs/db/` 下有等价的**人工升级脚本**（文件名格式：`年-月-日-v当前版本号-功能名.sql`），用于手工执行场景。
+- `internal/store/migrate_test.go` 会把两条路径分别建库执行并**逐列 / 逐约束 / 逐索引比对**，防止文档脚本与内嵌迁移走样。
+
+### 测试隔离
+
+- 集成测试统一使用 `internal/testsupport.NewTestDB`：在 `diting` 库里建独立 schema `diting_test_<pid>_<nano>`，测试结束自动 `DROP SCHEMA CASCADE`。
+- **严禁**对 `public` schema 做任何写操作；`diting migrate` 之外不要手工执行 DDL。
+- 测试账号没有 `CREATEDB` 权限，因此隔离靠 schema 而不是独立数据库。
+
+## 跑测试
+
+```bash
+source .toolchain/env.sh
+set -a; . ./.env; set +a      # 测试需要 DATABASE_URL
+
+go test ./... -count=1         # 全量
+go test ./internal/mcp/ -v    # 单包
+go vet ./... && gofmt -l internal/ cmd/   # 静态检查（gofmt 不要带 "."，会扫到 .toolchain）
+```
+
+- **SKIP 不等于通过**：用例被跳过时要查明原因（通常是环境变量没加载）。
+- 性能基准默认关闭，显式开启：`DITING_BENCH=1 go test ./internal/search/ -run TestSearchP95`。
+
+## worktree 并行开发
+
+```bash
+git worktree add .worktrees/taskN -b feat/taskN
+cp .env .worktrees/taskN/          # worktree 不共享未跟踪文件
+cd .worktrees/taskN
+```
+
+- worktree 副本内**不要执行 git 写操作**（`.git` 指向共享 gitdir，容易误改主分支 HEAD）；提交回主分支由主工作区统一执行。
+- `.worktrees/` 已写入 `.git/info/exclude`，不会入库。
+
+## MCP 手工验证
+
+服务启动后（`./bin/diting serve`），用 MCP Inspector 连 `http://localhost:9191/mcp`：
+
+1. 在管理界面创建一个 MCP 令牌（明文只显示一次）。
+2. Inspector 里把 Authorization 头设为 `Bearer <令牌>`。
+3. 调用 `server/discover`，应返回 `supportedVersions: ["2026-07-28"]` 与 `io.modelcontextprotocol/serverInfo`。
+4. 调用 `tools/list`，应看到 `search_vulnerabilities` 与 `get_vulnerability`，各带 `inputSchema` / `outputSchema`。
+5. 调用 `tools/call`，结果里 `_meta` 应包含：
+   - `com.diting/enhancement-status`（M1 恒为 `none`）
+   - `com.diting/degraded`（恒为 `false`）
+   - `com.diting/degraded-reason`
+   - `com.diting/transport`（`streamable_http/2026-07-28`）
+
+### 协议注意事项
+
+- 请求头 `Mcp-Method` 必须与 body 的 `method` 一致，否则 HTTP 400 + `-32020`。
+- `tools/call` 还必须带 `Mcp-Name` 头，且与 `params.name` 一致。
+- `MCP-Protocol-Version` 头（若存在）必须与 body `_meta` 里的 `io.modelcontextprotocol/protocolVersion` 一致，否则 HTTP 400 + `-32022`。
+- 令牌无效、已吊销、已过期统一返回 HTTP 401，响应头 `WWW-Authenticate: Bearer realm="diting", error="invalid_token"`（**不带** `resource_metadata`——本服务用静态令牌，不提供 OAuth 资源服务器元数据）。

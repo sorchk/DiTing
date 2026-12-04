@@ -1,0 +1,108 @@
+# 谛听 DiTing
+
+**本地漏洞情报站** —— 把多源漏洞数据收进你自己的 PostgreSQL，用结构化检索 + 语义检索查漏洞，并以外部 AI Agent 可用的方式开放给 MCP 客户端。
+
+谛听的原则是**纯本地闭环**：数据落在你自己的库里，检索不依赖任何外部服务，AI 增强是可选的加分项而不是前置条件。
+
+---
+
+## 能力概览
+
+| 能力 | 说明 | 状态 |
+| --- | --- | --- |
+| 多源 ETL | cvelistV5 / NVD / OSV 每日增量同步；CNNVD 走手工导入 | ✅ |
+| 漏洞检索 | 结构化模糊 + 版本区间判定 + 排序分页 | ✅ |
+| 账号与认证 | 密码登录、会话、二次因子（待 M1.5） | 密码登录 ✅，TOTP/Passkey ⏳ |
+| MCP 服务 | 自研 Streamable HTTP MCP（2026-07-28 规范） | ✅ |
+| 管理接口 | 用户、MCP 令牌、系统设置、审计 | ✅ |
+| 语义检索 / Rerank | pgvector + Embedding + Rerank | ⏳ M2 |
+| Web 前端 | Next.js 静态导出，由 Go 托管 | ⏳ 计划 2 |
+
+## 架构
+
+谛听是**单进程、单端口**（默认 `9191`）：
+
+```
+                       ┌──────────────────── 谛听 (Go 单进程) ────────────────────┐
+ 浏览器 ──── http://localhost:9191 ──▶ │  静态前端（Next.js 静态产物，内嵌）      │
+                                       │  REST  /api/v1/**  （前端查询走这里）   │
+ AI Agent ── POST /mcp (Bearer Token) ▶│  MCP   /mcp       （给其它 AI 客户端） │
+                                       │        │                                │
+                                       │        ▼                                │
+                                       │  service 层 ──▶ PostgreSQL + pgvector  │
+                                       └─────────────────────────────────────────┘
+```
+
+- REST 与 MCP 共用同一套 service 层，行为一致。
+- MCP 用**静态命名 Bearer Token** 认证，令牌在数据库中管理（管理端创建，明文只显示一次）。
+- 前端查询走 REST，不走 MCP。
+
+## 依赖
+
+- Go **1.27**（仓库内 `.toolchain/` 提供工具链，见 `docs/README-dev.md`）
+- PostgreSQL **18.3** 或更高，启用 `pgvector` 与 `pg_trgm` 扩展
+- 可选：Embedding / Rerank 服务（OpenAI 兼容接口），留空即纯工程模式
+
+## 快速开始
+
+```bash
+# 1. 准备配置
+cp .env.example .env
+$EDITOR .env        # 至少填 DATABASE_URL 与 OTP_ENCRYPTION_KEY（32 字节 hex）
+
+# 2. 初始化数据库（远程库需显式确认目标）
+source .toolchain/env.sh
+./bin/diting migrate --allow-remote
+
+# 3. 构建并启动
+make build
+./bin/diting serve
+```
+
+服务默认监听 `127.0.0.1:9191`，对外访问请放在 TLS 反向代理之后。
+
+### 首次使用
+
+1. 设置 `SETUP_TOKEN`（留空则启动时随机生成并打印到日志）。
+2. 打开前端，用 `POST /api/v1/setup` 提交该令牌创建第一个管理员账号。
+3. 管理员可在管理界面创建 MCP 令牌，供外部 AI Agent 使用。
+
+## 命令一览
+
+| 命令 | 说明 |
+| --- | --- |
+| `diting serve` | 启动 HTTP 服务 |
+| `diting migrate [--allow-remote]` | 执行数据库迁移 |
+| `diting import cvelistv5 [--archive <路径> \| --url <资产地址>]` | 从 cvelistV5 全量归档导入 CVE 记录 |
+| `diting import cnnvd <文件或目录>` | 从官方 XML 包手工导入 CNNVD 记录 |
+| `diting seed aliases [--allow-remote]` | 写入内置的产品别名种子 |
+
+## 目录结构
+
+```
+cmd/diting/            命令行入口（serve / migrate / import / seed）
+internal/config/       配置加载与校验
+internal/store/        数据库连接与迁移执行器
+internal/domain/       领域模型、ID 归一、合并规则
+internal/etl/          ETL 管线与各来源适配器
+internal/search/       检索服务
+internal/auth/         密码哈希与会话
+internal/api/          REST 接口
+internal/mcp/          MCP 服务（JSON-RPC + HTTP 传输）
+internal/settings/     系统设置与代理客户端
+internal/version/      版本区间匹配
+internal/cvss/         CVSS 向量解析
+docs/                  设计与计划文档、数据库升级脚本
+```
+
+## 文档
+
+- 设计文档：`docs/superpowers/specs/2026-12-04-diting-design.md`
+- 实施计划：`docs/superpowers/plans/2026-12-04-diting-m1-backend.md`
+- 开发说明：`docs/README-dev.md`
+- 数据来源说明：`docs/etl/`
+- 变更日志：`CHANGELOG.md`
+
+## 许可
+
+内部项目，暂未指定开源许可。

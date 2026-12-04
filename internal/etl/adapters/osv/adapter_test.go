@@ -306,6 +306,63 @@ func TestParseOSV_CVSSV4KeepsVectorWithoutScore(t *testing.T) {
 	}
 }
 
+// TestParseOSV_RangesTypeSemver type=SEMVER 与 ECOSYSTEM 一样按 semver 处理。
+func TestParseOSV_RangesTypeSemver(t *testing.T) {
+	raw := `{"id":"GHSA-semver","affected":[{"package":{"name":"pkg","ecosystem":"npm"},` +
+		`"ranges":[{"type":"SEMVER","events":[{"introduced":"1.0.0","fixed":"1.2.0"}]}]}]}`
+	rec, err := parseAdvisory("npm", []byte(raw))
+	if err != nil {
+		t.Fatalf("解析失败：%v", err)
+	}
+	if rec.Affected[0].RangeKind != "semver" {
+		t.Errorf("SEMVER 的 range_kind = %q，期望 semver", rec.Affected[0].RangeKind)
+	}
+	if rec.Affected[0].VersionStart != "1.0.0" || rec.Affected[0].VersionEnd != "1.2.0" {
+		t.Errorf("版本区间未正确落库：%+v", rec.Affected[0])
+	}
+}
+
+// TestParseOSV_SeverityPrefersDatabaseSpecific 严重等级优先取 database_specific.severity。
+func TestParseOSV_SeverityPrefersDatabaseSpecific(t *testing.T) {
+	// database_specific 给出 CRITICAL，向量串算出的分数对应 medium。
+	raw := `{"id":"GHSA-sev","database_specific":{"severity":"CRITICAL"},` +
+		`"severity":[{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"}]}`
+	rec, err := parseAdvisory("npm", []byte(raw))
+	if err != nil {
+		t.Fatalf("解析失败：%v", err)
+	}
+	if rec.Vulnerability.Severity != domain.SeverityCritical {
+		t.Errorf("严重等级 = %q，期望 critical（优先 database_specific）", rec.Vulnerability.Severity)
+	}
+}
+
+// TestParseOSV_SeverityFromVectorWhenDatabaseSpecificMissing database_specific 缺失时用向量串算出的等级。
+func TestParseOSV_SeverityFromVectorWhenDatabaseSpecificMissing(t *testing.T) {
+	raw := `{"id":"GHSA-vec","severity":[{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"}]}`
+	rec, err := parseAdvisory("npm", []byte(raw))
+	if err != nil {
+		t.Fatalf("解析失败：%v", err)
+	}
+	if rec.Vulnerability.Severity != domain.SeverityMedium {
+		t.Errorf("严重等级 = %q，期望 medium（由 CVSS 分数推出）", rec.Vulnerability.Severity)
+	}
+}
+
+// TestParseOSV_WithdrawnMarksStatus withdrawn 非空 → 状态为 withdrawn。
+func TestParseOSV_WithdrawnMarksStatus(t *testing.T) {
+	raw := `{"id":"GHSA-wd","withdrawn":"2023-05-01T00:00:00Z"}`
+	rec, err := parseAdvisory("npm", []byte(raw))
+	if err != nil {
+		t.Fatalf("解析失败：%v", err)
+	}
+	if rec.Status != domain.StatusWithdrawn {
+		t.Errorf("状态 = %q，期望 withdrawn", rec.Status)
+	}
+	if rec.Vulnerability.Status != domain.StatusWithdrawn {
+		t.Errorf("漏洞状态 = %q，期望 withdrawn", rec.Vulnerability.Status)
+	}
+}
+
 // TestParseOSV_SeverityZeroIsUnknown 0 分映射为 unknown 而不是 low。
 func TestParseOSV_SeverityZeroIsUnknown(t *testing.T) {
 	raw := `{"id":"GHSA-zero","severity":[{"type":"CVSS_V3","score":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N"}]}`

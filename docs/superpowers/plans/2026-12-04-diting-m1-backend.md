@@ -1551,7 +1551,7 @@ Expected: 提交成功。
   type Deps struct {
       Search *search.Service
       Tokens TokenVerifier
-      Audit *audit.Recorder
+      Audit  AuditSink
       ServerName, ServerVersion string
       AllowedOrigins []string
   }
@@ -1559,6 +1559,11 @@ Expected: 提交成功。
       Verify(ctx context.Context, token string) (*TokenInfo, error)   // 错误时返回 ErrInvalidToken
   }
   type TokenInfo struct { ID uuid.UUID; Name string; CreatedBy uuid.UUID }
+  // 实现偏离（2026-12-04 记录）：Audit 用 mcp 包内定义的 AuditSink 接口，
+  // 而不是直接依赖 *audit.Recorder —— 理由是 mcp 包不依赖审计实现，
+  // 便于单测与替换；装配处用适配器把 mcp.AuditEvent 转成 audit.Event。
+  type AuditEvent struct { UserID, MCPTokenID *uuid.UUID; Action, Detail, IP string }
+  type AuditSink interface { Write(ctx context.Context, ev AuditEvent) error }
   var ErrInvalidToken = errors.New("invalid token")
   func HandleJSONRPC(ctx context.Context, req Request, deps Deps) (*Response, error)
   type Handler struct{ Deps Deps }
