@@ -286,6 +286,8 @@ func mergeMeta(base map[string]any, deps Deps) map[string]any {
 		version = "0.1.0"
 	}
 	base[MetaServerInfo] = ServerMeta(name, version)
+	// 回显协商后的协议版本，客户端可直接确认双方版本一致。
+	base[MetaProtocolVersion] = ProtocolVersion
 	for k, v := range EnhancementMeta("none", false, "") {
 		base[k] = v
 	}
