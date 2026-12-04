@@ -336,7 +336,10 @@ func TestRecordsSyncState(t *testing.T) {
 	pool := newTestPool(t)
 
 	good := newRecord("nvd", "CVE-2024-0001", "CVE-2024-0001")
-	empty := newRecord("nvd", "CVE-2024-0002", "")
+	// 既无 primary_id 也无 source_id：没有任何可用主键候选，必须计入失败。
+	// （primary_id 为空但 source_id 非空时按新口径回落 source_id，不再算失败，
+	// 见 TestCrossSourceCanonicalIDAlignment。）
+	empty := newRecord("nvd", "", "")
 
 	adapter := &fakeAdapter{
 		name: "nvd",
@@ -467,12 +470,15 @@ func TestAdapterErrorDoesNotBlockOthers(t *testing.T) {
 // 额外约束用例
 // ---------------------------------------------------------------------------
 
-// TestEmptyPrimaryIDIsSkipped：空 primary_id 的记录必须跳过并计入失败。
+// TestEmptyPrimaryIDIsSkipped：既无 primary_id 也无 source_id 的记录必须跳过并计入失败。
+//
+// 口径（控制器裁定）：primary_id 为空但 source_id 非空时，规范 ID 回落 source_id，
+// 属于正常入库（不算失败）；只有两者皆空才没有任何可用主键候选。
 func TestEmptyPrimaryIDIsSkipped(t *testing.T) {
 	ctx := context.Background()
 	pool := newTestPool(t)
 
-	empty := newRecord("nvd", "CVE-2024-0002", "")
+	empty := newRecord("nvd", "", "")
 	good := newRecord("nvd", "CVE-2024-0001", "CVE-2024-0001")
 	adapter := &fakeAdapter{
 		name:    "nvd",
@@ -978,4 +984,161 @@ func TestEmbeddingJobReassignedOnMerge(t *testing.T) {
 	mustCount(t, pool, 0, `SELECT count(*) FROM vulnerabilities WHERE id = $1::uuid`, dropID)
 	mustCount(t, pool, 3, `SELECT count(*) FROM vulnerability_sources`)
 	mustCount(t, pool, 1, `SELECT count(DISTINCT vulnerability_id) FROM vulnerability_sources`)
+}
+
+// ---------------------------------------------------------------------------
+// 修复轮 2（2026-12-04）回归用例：写入路径与查询路径的规范 ID 口径对齐
+// ---------------------------------------------------------------------------
+
+// TestCrossSourceCanonicalIDAlignment 覆盖"写入侧规范 ID 口径"（Critical-F1）。
+//
+// 背景：查询侧三通道里，primary 通道只用记录自身的 primary_id；
+// sourceID 通道只匹配同源行（M-2）；referenced 通道排除 CVE 主键。
+// 写入侧此前却把 source_id 与 primary_id 一起喂给 domain.ChoosePrimaryID，
+// 两侧口径不对称 —— 记录 source_id 是 CVE 形态、primary_id 是非 CVE 形态
+// （OSV/GHSA/国内编号），且该 CVE 行已存在但尚无本源明细行时：
+// 查询三通道全命不中 → 走 INSERT → 算出 CVE 形态的 newPrimary →
+// 撞 vulnerabilities_primary_id_key → 整条事务回滚，**记录被完全丢弃**。
+//
+// 场景：
+//   - 跨源形态（source_id=CVE、primary_id=OSV）：落成两条独立漏洞行 +
+//     两条明细（宁可分开也不丢数据、也不让短 ID 跨源误合并）；
+//   - primary_id 为空：回落 source_id 作为规范 ID，INSERT 前先按规范 ID 复查，
+//     已有行就并入那一行，绝不 INSERT（否则撞唯一约束丢记录）；
+//   - primary_id 与 source_id 都为空：没有任何可用主键，计入失败；
+//   - 历史数据里 source 大小写不一致时，同源判定不得失效（lower(s.source)）。
+//
+// 每个场景连续跑两轮，验证幂等：行数与规范 ID 集合保持不变。
+func TestCrossSourceCanonicalIDAlignment(t *testing.T) {
+	// legacySnapshot 模拟历史数据里 source 写成大写（"NVD"）的归一化快照。
+	const legacySnapshot = `{"version":1,"source":"NVD","source_id":"CVE-2024-9001","status":"active",` +
+		`"vulnerability":{"primary_id":"CVE-2024-9001","vuln_type":"远程代码执行","cwe_ids":[],` +
+		`"title":"历史漏洞","description":"历史描述","severity":"high","cvss_v3_score":null,` +
+		`"cvss_v3_vector":"","cvss_v4_score":null,"cvss_v4_vector":"","published_at":null,` +
+		`"modified_at":null,"is_domestic_only":false,"status":"active","ref_urls":[],` +
+		`"source_priority":0},"affected":[]}`
+
+	// seedLegacyUpperSource 预置一条历史明细行：source 写成大写 "NVD"。
+	seedLegacyUpperSource := func(t *testing.T, pool *pgxpool.Pool) {
+		t.Helper()
+		ctx := context.Background()
+		if _, err := pool.Exec(ctx,
+			`INSERT INTO vulnerabilities (primary_id, title) VALUES ('CVE-2024-9001', '历史漏洞')`); err != nil {
+			t.Fatalf("写入历史漏洞行失败：%v", err)
+		}
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO vulnerability_sources (vulnerability_id, source, source_id, raw, normalized)
+			SELECT v.id, 'NVD', 'CVE-2024-9001', '{}'::jsonb, $1::jsonb
+			FROM vulnerabilities v WHERE v.primary_id='CVE-2024-9001'`, legacySnapshot); err != nil {
+			t.Fatalf("写入历史来源明细失败：%v", err)
+		}
+	}
+
+	cases := []struct {
+		name        string
+		seed        func(t *testing.T, pool *pgxpool.Pool)
+		batches     []etl.Batch
+		wantVulns   int
+		wantSources int
+		wantOwners  int
+		wantPrimary []string
+	}{
+		{
+			// Critical-F1 复现：批次 1 建 CVE 行，批次 2 是 OSV 记录，
+			// 它的 source_id 是 CVE 形态、primary_id 是 OSV 形态。
+			// 修复前批次 2 走 INSERT 算出 "CVE-2024-9001" → 撞唯一约束
+			// → {Upserted:0, Failed:1}，OSV 记录被整条丢弃。
+			// 修复后：查询三通道全命不中（sourceID 通道只匹配同源行），
+			// 写入侧规范 ID 取记录自身的 primary_id = "OSV-2024-5555"，
+			// 复查发现该规范 ID 无既有行 → INSERT 独立的一行。
+			name: "跨源形态落成两条独立漏洞行",
+			batches: []etl.Batch{
+				{Records: []domain.SourceRecord{newRecord("cvelistv5", "CVE-2024-9001", "CVE-2024-9001")}},
+				{Records: []domain.SourceRecord{newRecord("osv", "CVE-2024-9001", "OSV-2024-5555")}},
+			},
+			wantVulns:   2,
+			wantSources: 2,
+			wantOwners:  2,
+			wantPrimary: []string{"CVE-2024-9001", "OSV-2024-5555"},
+		},
+		{
+			// primary_id 为空、source_id 非空：规范 ID 回落 source_id。
+			// 该规范 ID 已有行时（cvelistv5 的 CVE 行）必须并入那一行，
+			// 不得 INSERT —— INSERT 会撞唯一约束把整条记录丢掉。
+			name: "primary_id 为空时回落 source_id 并入既有行",
+			batches: []etl.Batch{
+				{Records: []domain.SourceRecord{newRecord("cvelistv5", "CVE-2024-9001", "CVE-2024-9001")}},
+				{Records: []domain.SourceRecord{newRecord("osv", "CVE-2024-9001", "")}},
+			},
+			wantVulns:   1,
+			wantSources: 2,
+			wantOwners:  1,
+			wantPrimary: []string{"CVE-2024-9001"},
+		},
+		{
+			// primary_id 为空、source_id 非空、且该规范 ID 尚无行：
+			// 回落 source_id 直接建行，规范 ID 就是 source_id。
+			name: "primary_id 为空时回落 source_id 建行",
+			batches: []etl.Batch{
+				{Records: []domain.SourceRecord{newRecord("nvd", "CVE-2024-7777", "")}},
+			},
+			wantVulns:   1,
+			wantSources: 1,
+			wantOwners:  1,
+			wantPrimary: []string{"CVE-2024-7777"},
+		},
+		{
+			// 历史数据里 source 写成大写 "NVD"：同源判定用 lower(s.source)，
+			// 兜住大小写不一致的历史明细行 —— 否则同源记录会被拆成两行。
+			name: "历史大写 source 仍按同源命中",
+			seed: seedLegacyUpperSource,
+			batches: []etl.Batch{
+				{Records: []domain.SourceRecord{newRecord("nvd", "CVE-2024-9001", "GHSA-legacy-0001")}},
+			},
+			wantVulns:   1,
+			wantSources: 2,
+			wantOwners:  1,
+			wantPrimary: []string{"CVE-2024-9001"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := newTestPool(t)
+			if tc.seed != nil {
+				tc.seed(t, pool)
+			}
+			// 连续两轮：既验证首轮入库，也验证重复入库的幂等性。
+			for round := 1; round <= 2; round++ {
+				results := runBatches(t, pool, "mixed", tc.batches)
+				for i, res := range results {
+					wantUpserted := len(tc.batches[i].Records)
+					if res.Upserted != wantUpserted || res.Failed != 0 {
+						t.Fatalf("第 %d 轮第 %d 批统计 = %+v，期望 upserted=%d failed=0",
+							round, i+1, res, wantUpserted)
+					}
+				}
+				mustCount(t, pool, tc.wantVulns, `SELECT count(*) FROM vulnerabilities`)
+				mustCount(t, pool, tc.wantSources, `SELECT count(*) FROM vulnerability_sources`)
+			}
+
+			got := mustStrings(t, pool, `SELECT primary_id FROM vulnerabilities`)
+			want := append([]string{}, tc.wantPrimary...)
+			sort.Strings(got)
+			sort.Strings(want)
+			if len(got) != len(want) {
+				t.Fatalf("primary_id 集合 = %v，期望 %v", got, want)
+			}
+			for i := range got {
+				if got[i] != want[i] {
+					t.Fatalf("primary_id 集合 = %v，期望 %v", got, want)
+				}
+			}
+			// 明细必须挂到漏洞行上，不能有孤儿。
+			mustCount(t, pool, tc.wantOwners, `SELECT count(DISTINCT vulnerability_id) FROM vulnerability_sources`)
+			mustCount(t, pool, 0, `
+				SELECT count(*) FROM vulnerability_sources s
+				WHERE NOT EXISTS (SELECT 1 FROM vulnerabilities v WHERE v.id = s.vulnerability_id)`)
+		})
+	}
 }

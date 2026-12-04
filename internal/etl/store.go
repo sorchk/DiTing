@@ -290,6 +290,24 @@ func identityCandidates(rec domain.SourceRecord) (primary, sourceID, referenced 
 	return primary, sourceID, referenced
 }
 
+// canonicalPrimaryID 返回记录应写入的规范 ID。
+//
+// 口径（控制器裁定）：
+//   - 优先取记录自身的 primary_id（经 domain.NormalizePrimaryID 归一）；
+//   - primary_id 为空时回落 source_id（同样经 domain.NormalizePrimaryID 归一）。
+//
+// 关键约束：**不得**把 source_id 与 primary_id 一起喂给 domain.ChoosePrimaryID。
+// source_id 是源内 ID（可能是短编号，也可能是跨来源的 CVE 形态），
+// 一起参与挑选会让 source_id 抢走规范 ID 的位置：
+// 写入侧与查询侧 primary 通道（只用 primary_id）的口径必须完全相同，
+// 否则"查得到的行"不是"写入的行"，INSERT 会撞唯一约束把记录整条丢弃。
+func canonicalPrimaryID(rec domain.SourceRecord) string {
+	if id := domain.NormalizePrimaryID(rec.Vulnerability.PrimaryID); id != "" {
+		return id
+	}
+	return domain.NormalizePrimaryID(rec.SourceID)
+}
+
 // lookupKeys 返回候选的查询键集合：去掉重复与空值。
 //
 // 归一化由 domain.NormalizePrimaryID 统一负责（只大写 CVE-/CNNVD-/CNVD- 前缀），
@@ -341,10 +359,15 @@ func appendNonEmpty(list []string, v string) []string {
 //   - 明细与派生数据：vulnerability_sources / affected_products /
 //     product_aliases / embedding_jobs。
 //
-// 空 primary_id（或空 source_id）的记录直接返回错误，由调用方计入失败，
-// 绝不插入空串。
+// 身份口径（与写入路径的规范 ID 口径一致）：
+//   - 规范 ID 只取记录自身的 primary_id；primary_id 为空时回落 source_id；
+//   - primary_id 与 source_id 都为空 → 没有任何可用主键候选，返回错误；
+//   - source_id 为空 → 无法定位来源明细行，返回错误。
+//
+// 无可用主键的记录由调用方计入失败，绝不插入空串
+// （vulnerabilities.primary_id 是 NOT NULL UNIQUE）。
 func upsertRecord(ctx context.Context, pool *pgxpool.Pool, rec domain.SourceRecord) error {
-	if strings.TrimSpace(rec.Vulnerability.PrimaryID) == "" {
+	if strings.TrimSpace(rec.Vulnerability.PrimaryID) == "" && strings.TrimSpace(rec.SourceID) == "" {
 		return ErrEmptyPrimaryID
 	}
 	if strings.TrimSpace(rec.SourceID) == "" {
@@ -398,21 +421,36 @@ func upsertRecordTx(ctx context.Context, tx pgx.Tx, rec domain.SourceRecord) err
 	var keeper vulnRow
 	created := false
 	if len(matched) == 0 {
-		// 写入路径与查询路径共用同一个归一函数：写入值必须与查询键逐字一致，
-		// 否则会因唯一键冲突把整条记录回滚丢失。
-		newPrimary := domain.NormalizePrimaryID(domain.ChoosePrimaryID([]string{
-			domain.NormalizePrimaryID(rec.Vulnerability.PrimaryID),
-			domain.NormalizePrimaryID(rec.SourceID),
-		}))
+		// 规范 ID 只取记录自身的 primary_id（为空才回落 source_id），
+		// 与查询侧 primary 通道口径完全相同：
+		// 查询侧 primary 通道查的就是 NormalizePrimaryID(primary_id)，
+		// 写入侧再把 source_id 一起喂给 ChoosePrimaryID，
+		// 会让 source_id 抢走规范 ID 的位置 —— 两侧口径一旦不同，
+		// "查得到的行"就不是"写入的行"，INSERT 会撞
+		// vulnerabilities_primary_id_key 唯一约束，整条事务回滚、记录被丢弃。
+		newPrimary := canonicalPrimaryID(rec)
 		if newPrimary == "" {
 			return ErrEmptyPrimaryID
 		}
-		primaryID := newPrimary
-		keeper, err = insertVulnerability(ctx, tx, primaryID)
+		// INSERT 前按规范 ID 复查：只要该规范 ID 已有行，就必须并入那一行，
+		// 不能 INSERT。这是防止任何口径差异再次撞唯一约束的最后一道闸。
+		// 复查只用 primary_id 精确匹配（不带 id<> 排除）：
+		// id 列是 uuid 类型，与空串比较会报
+		// "invalid input syntax for type uuid"，导致整批入库失败。
+		existing, found, err := findVulnByPrimaryExact(ctx, tx, newPrimary)
 		if err != nil {
 			return err
 		}
-		created = true
+		if found {
+			// 规范 ID 已被占用：并入既有行，走与命中候选完全相同的合并/改挂路径。
+			keeper = existing
+		} else {
+			keeper, err = insertVulnerability(ctx, tx, newPrimary)
+			if err != nil {
+				return err
+			}
+			created = true
+		}
 	} else {
 		keeper, matched = chooseKeeper(matched)
 		if len(matched) > 0 {
@@ -492,6 +530,11 @@ func appendMatched(rows []vulnRow, r vulnRow) []vulnRow {
 //   - referenced 候选只匹配非 CVE 主键的行，避免"参考链接里提到的 CVE"
 //     造成错误合并；跨来源合并只允许走这一条通道。
 //
+// 同源判定用 lower(s.source) = $3 而不是 s.source = $3：
+// 写入侧的 source 已经由 domain.NormalizeSource 归一为小写，
+// 这里再兜一层 lower()，防止历史数据里 source 的大小写不一致
+// （例如遗留的 "NVD"）导致同源判定失效、记录被拆成多行。
+//
 // 三组候选的取值都已由 domain.NormalizePrimaryID 归一，与写入路径同口径。
 func findCandidateVulns(ctx context.Context, tx pgx.Tx, source string,
 	primary, sourceID, referenced []string) ([]vulnRow, error) {
@@ -507,7 +550,7 @@ func findCandidateVulns(ctx context.Context, tx pgx.Tx, source string,
 		WHERE v.primary_id = ANY($1::text[])
 		   OR (v.primary_id = ANY($2::text[])
 		       AND EXISTS (SELECT 1 FROM vulnerability_sources s
-		                   WHERE s.vulnerability_id = v.id AND s.source = $3))
+		                   WHERE s.vulnerability_id = v.id AND lower(s.source) = $3))
 		   OR (v.primary_id = ANY($4::text[]) AND v.primary_id NOT LIKE 'CVE-%')
 		ORDER BY v.primary_id`
 	rows, err := tx.Query(ctx, q, orEmpty(primary), orEmpty(sourceID), source, orEmpty(referenced))
@@ -530,6 +573,11 @@ func findCandidateVulns(ctx context.Context, tx pgx.Tx, source string,
 }
 
 // findDetailVulnerability 查询同源同 ID 的明细行所属的漏洞行。
+//
+// 口径（控制器裁定）：source_id 保持来源原样、**大小写敏感** ——
+// 同一来源的同一个编号出现两种大小写时，会落成两条明细行（属预期行为）；
+// 漏洞行仍是同一行。明细行的唯一键 (source, source_id) 也是大小写敏感的，
+// 因此这里按 (source, source_id) 精确匹配即可。
 func findDetailVulnerability(ctx context.Context, tx pgx.Tx, source, sourceID string) (vulnRow, error) {
 	const q = `
 		SELECT v.id::text, v.primary_id
@@ -664,11 +712,14 @@ func mergeWithKeeper(ctx context.Context, tx pgx.Tx, keeper vulnRow, rec domain.
 // 若合并结果给出的规范 ID 与保留行不同：
 //   - 该 ID 已被另一行占用 → 把保留行并入那一行，重新合并；
 //   - 该 ID 尚未被占用 → 直接改键（spec §6.4 重键）。
+//
+// 规范 ID 的候选口径：只取各来源记录**自报的 primary_id**（外加保留行当前主键），
+// 详见 canonicalPrimaryOfRecords。
 func reconcilePrimaryID(ctx context.Context, tx pgx.Tx, keeper vulnRow, rec domain.SourceRecord,
 	source, sourceID string, merged domain.Vulnerability, records []domain.SourceRecord) (
 	vulnRow, domain.Vulnerability, []domain.SourceRecord, error) {
 	for i := 0; i < 8; i++ {
-		target := strings.TrimSpace(merged.PrimaryID)
+		target := canonicalPrimaryOfRecords(records, keeper.PrimaryID)
 		if target == "" || target == keeper.PrimaryID {
 			return keeper, merged, records, nil
 		}
@@ -699,6 +750,36 @@ func reconcilePrimaryID(ctx context.Context, tx pgx.Tx, keeper vulnRow, rec doma
 	return keeper, merged, records, nil
 }
 
+// canonicalPrimaryOfRecords 按 C1 回退链从合并记录的 primary_id 中选出规范 ID。
+//
+// 关键口径：候选**只取各来源记录自报的 primary_id**（外加保留行当前的主键），
+// **不取 source_id**。
+//
+// 原因：source_id 是源内 ID，可能是短编号，也可能是跨来源的 CVE 形态。
+// 若把它一起喂给 domain.ChoosePrimaryID，它会抢走规范 ID 的位置，
+// 于是"记录自报的 OSV 编号"被"CVE 形态的 source_id"顶替，
+// 两个本来无关的漏洞被并成一行 —— 而跨来源合并只允许走 RefURLs 的
+// referenced 通道（同一漏洞的跨源关联必须由记录自身声明）。
+//
+// 取舍（控制器裁定）：宁可分开，也不得丢数据、不得让短 ID 跨源误合并。
+// 因此 source_id 形态与 primary_id 形态矛盾、且目标行已存在时，
+// 两条记录落成两条独立漏洞行（各自带一条明细行）。
+//
+// 保留行当前的主键排在候选最前，保证既有行的规范 ID 稳定；
+// 只有当合并结果里出现了回退链更优先的候选（CVE > CNNVD > CNVD > 其它）时才重键。
+func canonicalPrimaryOfRecords(records []domain.SourceRecord, keeperPrimary string) string {
+	candidates := make([]string, 0, len(records)+1)
+	if id := strings.TrimSpace(keeperPrimary); id != "" {
+		candidates = append(candidates, domain.NormalizePrimaryID(id))
+	}
+	for _, r := range records {
+		if id := strings.TrimSpace(r.Vulnerability.PrimaryID); id != "" {
+			candidates = append(candidates, domain.NormalizePrimaryID(id))
+		}
+	}
+	return domain.ChoosePrimaryID(candidates)
+}
+
 // findVulnByPrimary 按规范 ID 查找漏洞行（排除 excludeID）。
 func findVulnByPrimary(ctx context.Context, tx pgx.Tx, primaryID, excludeID string) (vulnRow, bool, error) {
 	const q = `SELECT id::text, primary_id FROM vulnerabilities WHERE primary_id=$1 AND id<>$2`
@@ -709,6 +790,24 @@ func findVulnByPrimary(ctx context.Context, tx pgx.Tx, primaryID, excludeID stri
 	}
 	if err != nil {
 		return vulnRow{}, false, fmt.Errorf("查询规范 ID 冲突行失败：%w", err)
+	}
+	return r, true, nil
+}
+
+// findVulnByPrimaryExact 按规范 ID 精确查找漏洞行（不排除任何行）。
+//
+// 与 findVulnByPrimary 的区别：后者带 id<> 排除条件，而 id 列是 uuid 类型，
+// 与空串比较会报 "invalid input syntax for type uuid"（实测导致整批入库失败）。
+// 因此"INSERT 前按规范 ID 复查"必须用本函数：只按 primary_id 精确匹配。
+func findVulnByPrimaryExact(ctx context.Context, tx pgx.Tx, primaryID string) (vulnRow, bool, error) {
+	const q = `SELECT id::text, primary_id FROM vulnerabilities WHERE primary_id=$1`
+	var r vulnRow
+	err := tx.QueryRow(ctx, q, primaryID).Scan(&r.ID, &r.PrimaryID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return vulnRow{}, false, nil
+	}
+	if err != nil {
+		return vulnRow{}, false, fmt.Errorf("查询规范 ID 行失败：%w", err)
 	}
 	return r, true, nil
 }
@@ -761,6 +860,11 @@ func mergeAffectedOf(records []domain.SourceRecord, rec domain.SourceRecord) []d
 }
 
 // upsertSourceRow 写入来源明细行（含归一化快照）。
+//
+// 口径（控制器裁定）：source_id 保持来源原样、**大小写敏感**，
+// 不做大小写归一也不折叠 —— 同一来源的同一个编号出现两种大小写时，
+// 落成两条明细行（漏洞行仍是同一行），属预期行为。
+// 唯一键 (source, source_id) 与该口径一致（大小写敏感）。
 func upsertSourceRow(ctx context.Context, tx pgx.Tx, vulnID, source, sourceID string,
 	raw json.RawMessage, snapJSON []byte) error {
 	const q = `
