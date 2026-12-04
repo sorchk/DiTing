@@ -14,9 +14,15 @@
 //   - ETag：增量清单的 HTTP ETag（下一轮用 If-None-Match 做条件请求）；
 //   - Token：增量清单的 HTTP Last-Modified（无 ETag 时用 If-Modified-Since）；
 //   - LastModified：**水位线** = 已处理条目的最大 dateUpdated；
-//   - Extra：pending_ids / pending_entries（变更集合，304 时必须保留）、
-//     failed_ids / failed_entries（失败条目，下轮重试）、
+//   - Extra：failed_ids / failed_entries（本轮未成功的条目，下轮无条件重试）、
 //     skipped_count（跳过条数，交给入库层记入 sync_runs.failed）。
+//
+// 待处理集合的口径（2026-12-04 修订）：
+// 清单是上游的**变更记录集合**（滚动 30 天窗口），不是待办队列。
+// 适配器在一轮内就把本轮选中的条目全部抓取并解析完毕，
+// 因此"待处理集合"= 本轮**未成功**的条目（失败集合），而不是本轮选中的全部。
+// 若把已成功的条目也留在待处理集合里，命中 304 的稳态轮次会把上一轮
+// 全部条目重新下载一遍（上游清单实测约 10 万条量级），纯属浪费。
 package cvelistv5
 
 import (
@@ -136,15 +142,17 @@ func (a *Adapter) Fetch(ctx context.Context, cur etl.Cursor) (etl.Batch, error) 
 	var selected []deltaEntry
 	if notModified {
 		// 304：清单未变化，服务端不返回正文。
-		// 沿用上一轮的变更集合（含上轮失败待重试的条目）继续处理。
-		selected = retryEntries(cur)
-		if len(selected) == 0 {
-			// 游标里没有变更集合（例如旧版本游标）：退化为无条件再取一次，
+		// 只重试上一轮**未成功**的条目；已成功的条目不重复下载。
+		selected = decodeEntries(cur.Extra[extraFailedEntries])
+		if len(selected) == 0 && cur.LastModified.IsZero() {
+			// 冷启动兜底：游标里既没有水位线也没有失败集合，
+			// 却收到了 304（条件请求命中了未知状态）→ 无条件再取一次清单，
 			// 保证不漏抓。代价只是偶尔多下载一次清单。
 			manifest, notModified, respETag, respLastMod, err = a.fetchManifest(ctx, client, etl.Cursor{})
 			if err != nil {
 				return etl.Batch{}, err
 			}
+			notModified = false
 		}
 	}
 	if !notModified {
@@ -177,11 +185,13 @@ func (a *Adapter) Fetch(ctx context.Context, cur etl.Cursor) (etl.Batch, error) 
 		LastModified: watermark,
 		Extra:        mergeExtra(cur),
 	}
-	next.Extra[extraPendingIDs] = encodeIDs(entryIDs(selected))
-	next.Extra[extraPendingEntries] = encodeEntries(selected)
+	// 待处理集合 = 本轮未成功的条目。
 	next.Extra[extraFailedIDs] = encodeIDs(failureIDs(failures))
 	next.Extra[extraFailedEntries] = encodeEntries(failureEntries(failures))
 	next.Extra[extraSkippedCount] = strconv.Itoa(len(failures))
+	// 旧游标里可能残留 pending_* 字段（早期口径），清掉避免误导。
+	delete(next.Extra, extraPendingIDs)
+	delete(next.Extra, extraPendingEntries)
 
 	return etl.Batch{Records: records, Next: next}, nil
 }
@@ -457,13 +467,6 @@ func (a *Adapter) retryBase() time.Duration {
 		return defaultRetryBase
 	}
 	return a.RetryBase
-}
-
-// retryEntries 从游标里取出待处理的条目：上一轮的变更集合 + 失败条目。
-func retryEntries(cur etl.Cursor) []deltaEntry {
-	out := decodeEntries(cur.Extra[extraPendingEntries])
-	out = append(out, decodeEntries(cur.Extra[extraFailedEntries])...)
-	return mergeEntries(nil, out)
 }
 
 // entryIDs 返回条目列表的 CVE ID 列表。

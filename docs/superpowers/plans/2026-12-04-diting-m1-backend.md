@@ -782,7 +782,9 @@ Expected: 提交成功。
    - 重复选取的条目由入库层幂等吸收。
 5. **失败隔离（防毒丸死锁）**：单条记录获取失败或解析失败 → **跳过该条**，不中断整批；失败 ID 写入 `Next.Extra["failed_ids"]`（JSON 数组），下轮重试；本轮失败率超阈值（默认 20%，可配）才返回整批错误；跳过条数通过 `Next.Extra["skipped_count"]` 传给入库层记入 `sync_runs.failed`。
 6. **HTTP 纪律**：客户端必须设 `Timeout`（默认 60s；`http.DefaultClient` 无超时，禁止直接用）；记录级并发上限（默认 8，可配）；单条失败重试 3 次（指数退避）。
-7. **条件请求**：优先 `ETag` + `If-None-Match`；无 ETag 时用 `Last-Modified` + `If-Modified-Since`；**不得**把 GitHub blob SHA 当 `sha256:` 校验值（格式不匹配，兜底形同虚设）。命中 304 时**必须保留**上一轮的变更 ID 集合 —— `Next.Extra` 只能**合并**，不得整体覆盖清空（否则稳态每轮重复抓上一轮全部 ID）。
+7. **条件请求**：优先 `ETag` + `If-None-Match`；无 ETag 时用 `Last-Modified` + `If-Modified-Since`；**不得**把 GitHub blob SHA 当 `sha256:` 校验值（格式不匹配，兜底形同虚设）。`Next.Extra` 只能**合并**，不得整体覆盖清空（否则失败集合丢失，失败条目永远得不到重试）。
+   - **待处理集合的口径（2026-12-04 修订）**：上游清单是**变更记录集合**（滚动 30 天窗口），**不是待办队列**；适配器在一轮内就把本轮选中的条目全部抓取解析完毕。因此"待处理集合" = 本轮**未成功**的条目（`failed_ids` / `failed_entries`），**不含已成功处理的条目**。命中 304 时只重试失败条目，已成功的条目**不得重复下载**（上游清单实测约 10 万条量级，重复下载等于每轮重抓整窗口）。
+   - 早期口径用的 `pending_ids` / `pending_entries` 两个游标键**不再写入**，只保留常量用于清理旧游标残留。
 8. **CVSS**：`cvssV3_1` > `cvssV3_0` > `cvssV4_0`；**v4 也必须写 severity**（只出 v4 的记录曾整批 severity=unknown）。severity 取 `baseSeverity`，交 domain 归一。
 9. **`affected[].defaultStatus` 语义必须落地**：`default=affected` 且 `versions[]` 里没有对应条目 → **仍要产出一条受影响行**（版本未知，`range_kind=unknown`、`version_exact` 留空，`version_range_raw` 由 domain 兜底）；`default=unaffected` → **不产出**受影响行（除非 `versions[]` 里有 `status=affected` 条目）；`defaultStatus` 缺失 → 保守按 unaffected 处理。
 10. **`versions[].version` 内的比较前缀必须解析**：形如 `">= 8.0.0, < 8.10.2"`（实测存在）→ 拆成 start/end 与 inclusive 标志；`lessThan="*"`（实测 22 例）→ **无上界**；不得把整串比较表达式原样写进 `version_exact` / `version_range_raw`（会污染 `affected_products` 唯一键）。
@@ -806,7 +808,8 @@ func TestFetch_ZeroWatermarkTakesAllEntries(t *testing.T)  // 零水位线取全
 func TestFetch_IncludesEqualWatermarkEntries(t *testing.T) // dateUpdated == 水位线的条目也要取
 func TestFetch_SkipsFailedRecordAndContinues(t *testing.T) // 一条 500 → 其余仍返回，失败 ID 进 failed_ids
 func TestFetch_RetriesFailedIDsNextRound(t *testing.T)     // 下一轮重试失败 ID
-func TestFetch_NotModifiedKeepsPendingIDs(t *testing.T)   // 304 不清空 pending 集合
+func TestFetch_NotModifiedRetriesOnlyFailedEntries(t *testing.T) // 304 只重试失败条目，已成功条目不重复下载
+func TestFetch_NotModifiedWithoutFailuresIsNoop(t *testing.T)   // 304 且无失败 → 空操作，不动水位线
 func TestFetch_AppliesCVSSV4Severity(t *testing.T)         // 只有 cvssV4_0 → severity 非 unknown
 func TestParse_DefaultStatusAffectedWithoutVersions(t *testing.T)
 func TestParse_DefaultStatusUnaffectedNoRow(t *testing.T)
