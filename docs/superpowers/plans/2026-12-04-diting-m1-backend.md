@@ -510,7 +510,7 @@ Expected: 提交成功。
 - Consumes: `domain.SourceRecord`（Task 4）、`search` 无关
 
 **Task 4 评审衍生的强制约束（控制器裁决，必须实现）**
-1. **跳过空 `primary_id`**：`MergeVulnerability` 在无任何候选时返回 `PrimaryID == ""`，而 `vulnerabilities.primary_id` 是 `NOT NULL UNIQUE`。入库层必须显式跳过 `PrimaryID == ""` 的记录，计入 `sync_runs.failed` 并写 `last_error`，**不得插入空串**。
+1. **无可用主键的记录必须跳过**：`vulnerabilities.primary_id` 是 `NOT NULL UNIQUE`，入库层不得插入空串。当一条记录的 `primary_id` 与 `source_id` **都**为空时，视为无可用主键 → 跳过该记录，计入 `sync_runs.failed` 并写 `last_error`（`empty primary_id`）。当 `primary_id` 为空但 `source_id` 非空时，按强制约束 11 回落用 `source_id` 作为规范 ID。
 2. **`version_range_raw` 非空不变量**：由 `domain.MergeAffected` 保证——`VersionRangeRaw` 为空时回填兜底键（`version_start|version_end|version_exact`）。入库层据此直接用 `(vulnerability_id, source, vendor, product, version_range_raw)` 做 `ON CONFLICT DO UPDATE`，与 DB 唯一键同口径，不另造键。
 3. **`primary_id` 大小写归一**：`domain.ChoosePrimaryID` 已把 `CVE-`/`CNNVD-`/`CNVD-` 前缀统一大写；入库层必须用归一化后的值做唯一键查询与写入，**禁止**再按原始大小写另建索引或用 `LOWER()` 查询（会与唯一键口径不符）。
 4. **每源归一化快照必须落库**（新增迁移 `0004`）：`vulnerability_sources` 目前只有 `raw JSONB`，而重键/合并需要**每个来源的归一化字段**（不是原始 JSON）。`0004` 给 `vulnerability_sources` 增加 `normalized JSONB NOT NULL DEFAULT '{}'` 列，存 `domain.SourceRecord` 的归一化快照（`source`/`source_id`/`vulnerability`/`affected`/`status`）。合并与重键时从该列反序列化回 `domain.SourceRecord`，**不重新解析 raw**。同构幂等脚本同步进 `docs/db/`（首行 `SET search_path = public;`，`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`）。
