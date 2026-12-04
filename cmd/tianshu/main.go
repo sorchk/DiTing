@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -10,13 +11,14 @@ import (
 	"strings"
 
 	"github.com/tianshu/tianshu/internal/config"
+	"github.com/tianshu/tianshu/internal/store"
 )
 
 const usageText = `天枢 tianshu —— 本地漏洞情报站
 
 用法：
   tianshu serve     启动 HTTP 服务（尚未实现）
-  tianshu migrate   执行数据库迁移（尚未实现）
+  tianshu migrate   执行数据库迁移
 
 配置全部来自环境变量，参见 .env.example 与设计文档 §13。
 `
@@ -73,14 +75,25 @@ func runServe() error {
 	return nil
 }
 
-// runMigrate 执行数据库迁移。迁移执行器（store.Migrate）在后续任务实现。
+// runMigrate 连接数据库并执行全部未应用的迁移。
 func runMigrate() error {
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("配置校验失败：%w", err)
 	}
-	_ = cfg
-	fmt.Println("migrate: not implemented yet")
+
+	ctx := context.Background()
+	pool, err := store.Open(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return fmt.Errorf("连接数据库失败：%w", err)
+	}
+	defer pool.Close()
+
+	applied, err := store.MigrateWithCount(ctx, pool)
+	if err != nil {
+		return fmt.Errorf("执行迁移失败：%w", err)
+	}
+	fmt.Printf("已应用 %d 个迁移\n", applied)
 	return nil
 }
 
