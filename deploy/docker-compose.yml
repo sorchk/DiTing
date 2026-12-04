@@ -1,0 +1,21 @@
+services:
+  pg:
+    image: pgvector/pgvector:pg16
+    container_name: tianshu-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: tianshu
+      POSTGRES_PASSWORD: tianshu
+      POSTGRES_DB: tianshu
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tianshu -d tianshu"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  pgdata:

@@ -1,0 +1,309 @@
+// Package config 负责天枢服务的配置加载与启动校验。
+//
+// 配置项与设计文档 §13 的配置清单一一对应，只从环境变量读取；
+// 系统设置页对这些项的覆盖属于后续任务，不在本包范围内。
+package config
+
+import (
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// 配置项默认值（设计文档 §13）。留空即表示“未配置”的可选项直接用空串，不设默认值常量。
+const (
+	defaultBindAddr         = "127.0.0.1:9191"
+	defaultPublicOrigin     = "http://localhost:9191"
+	defaultLogLevel         = "info"
+	defaultSessionTTL       = 168 * time.Hour
+	defaultWebAuthnRPID     = "localhost"
+	defaultWebAuthnRPName   = "天枢"
+	defaultEmbeddingDim     = 1024
+	defaultEmbeddingTimeout = 2 * time.Second
+	defaultRerankTimeout    = 3 * time.Second
+	defaultETLSyncInterval  = 24 * time.Hour
+	defaultETLHTTPTimeout   = 60 * time.Second
+	defaultETLUserAgent     = "tianshu/1.0 (+local)"
+	defaultETLCrawlInterval = 24 * time.Hour
+)
+
+// Config 是服务的完整配置。
+type Config struct {
+	// 服务
+	BindAddr            string
+	PublicOrigin        string
+	LogLevel            string
+	SessionCookieSecure bool
+	SessionTTL          time.Duration
+
+	// WebAuthn
+	WebAuthnRPID     string
+	WebAuthnRPOrigin string
+	WebAuthnRPName   string
+
+	// 数据库与认证
+	DatabaseURL      string
+	OTPEncryptionKey []byte
+	SetupToken       string
+
+	// MCP
+	MCPAllowedOrigins []string
+
+	// AI 增强
+	EmbeddingBaseURL string
+	EmbeddingAPIKey  string
+	EmbeddingModel   string
+	EmbeddingDim     int
+	EmbeddingTimeout time.Duration
+	RerankBaseURL    string
+	RerankAPIKey     string
+	RerankModel      string
+	RerankTimeout    time.Duration
+	AIProxy          string
+
+	// ETL
+	ETLSources          []string
+	ETLOsvEcosystems    []string
+	ETLSyncInterval     time.Duration
+	ETLNVDAPIKey        string
+	ETLHTTPTimeout      time.Duration
+	ETLUserAgent        string
+	ETLProxy            string
+	ETLAVDEnabled       bool
+	ETLAVDCrawlInterval time.Duration
+}
+
+// Load 从进程环境变量加载配置。
+func Load() (*Config, error) {
+	return LoadFromEnv(os.Getenv)
+}
+
+// LoadFromEnv 通过给定的取值函数加载配置并完成校验。
+//
+// 无论校验是否通过，返回的 *Config 始终非 nil 且已填入默认值与解析后的值，
+// 调用方据此可以直接打印配置摘要；err 非 nil 时调用方应终止启动。
+// 错误信息中总是包含出问题的环境变量名。
+func LoadFromEnv(getenv func(string) string) (*Config, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+
+	var errs []error
+	c := &Config{}
+
+	// 服务
+	c.BindAddr = envString(getenv, "BIND_ADDR", defaultBindAddr)
+	c.PublicOrigin = envString(getenv, "PUBLIC_ORIGIN", defaultPublicOrigin)
+	c.LogLevel = envString(getenv, "LOG_LEVEL", defaultLogLevel)
+	c.SessionCookieSecure = envBool(getenv, "SESSION_COOKIE_SECURE", false, &errs)
+	c.SessionTTL = envDuration(getenv, "SESSION_TTL", defaultSessionTTL, &errs)
+
+	// WebAuthn：RP origin 默认跟随 PUBLIC_ORIGIN
+	c.WebAuthnRPID = envString(getenv, "WEBAUTHN_RP_ID", defaultWebAuthnRPID)
+	c.WebAuthnRPOrigin = envString(getenv, "WEBAUTHN_RP_ORIGIN", c.PublicOrigin)
+	c.WebAuthnRPName = envString(getenv, "WEBAUTHN_RP_NAME", defaultWebAuthnRPName)
+
+	// 数据库与认证
+	c.DatabaseURL = strings.TrimSpace(getenv("DATABASE_URL"))
+	c.SetupToken = strings.TrimSpace(getenv("SETUP_TOKEN"))
+	key, err := parseOTPEncryptionKey(getenv("OTP_ENCRYPTION_KEY"))
+	if err != nil {
+		errs = append(errs, err)
+	}
+	c.OTPEncryptionKey = key
+
+	// MCP：默认只允许 PUBLIC_ORIGIN
+	c.MCPAllowedOrigins = envList(getenv, "MCP_ALLOWED_ORIGINS", []string{c.PublicOrigin})
+
+	// AI 增强
+	c.EmbeddingBaseURL = envString(getenv, "EMBEDDING_BASE_URL", "")
+	c.EmbeddingAPIKey = strings.TrimSpace(getenv("EMBEDDING_API_KEY"))
+	c.EmbeddingModel = envString(getenv, "EMBEDDING_MODEL", "")
+	c.EmbeddingDim = envInt(getenv, "EMBEDDING_DIM", defaultEmbeddingDim, &errs)
+	c.EmbeddingTimeout = envDuration(getenv, "EMBEDDING_TIMEOUT", defaultEmbeddingTimeout, &errs)
+	c.RerankBaseURL = envString(getenv, "RERANK_BASE_URL", "")
+	c.RerankAPIKey = strings.TrimSpace(getenv("RERANK_API_KEY"))
+	c.RerankModel = envString(getenv, "RERANK_MODEL", "")
+	c.RerankTimeout = envDuration(getenv, "RERANK_TIMEOUT", defaultRerankTimeout, &errs)
+	c.AIProxy = envString(getenv, "AI_PROXY", "")
+
+	// ETL
+	c.ETLSources = envList(getenv, "ETL_SOURCES", []string{"cvelistv5", "nvd", "osv", "cnnvd"})
+	c.ETLOsvEcosystems = envList(getenv, "ETL_OSV_ECOSYSTEMS", []string{"npm", "pypi", "go", "maven", "debian", "alpine"})
+	c.ETLSyncInterval = envDuration(getenv, "ETL_SYNC_INTERVAL", defaultETLSyncInterval, &errs)
+	c.ETLNVDAPIKey = strings.TrimSpace(getenv("ETL_NVD_API_KEY"))
+	c.ETLHTTPTimeout = envDuration(getenv, "ETL_HTTP_TIMEOUT", defaultETLHTTPTimeout, &errs)
+	c.ETLUserAgent = envString(getenv, "ETL_USER_AGENT", defaultETLUserAgent)
+	c.ETLProxy = envString(getenv, "ETL_PROXY", "")
+	c.ETLAVDEnabled = envBool(getenv, "ETL_AVD_ENABLED", false, &errs)
+	c.ETLAVDCrawlInterval = envDuration(getenv, "ETL_AVD_CRAWL_INTERVAL", defaultETLCrawlInterval, &errs)
+
+	if err := c.Validate(); err != nil {
+		errs = append(errs, err)
+	}
+	return c, errors.Join(errs...)
+}
+
+// Validate 校验配置，返回全部问题的合并错误；错误信息中包含出问题的环境变量名。
+func (c *Config) Validate() error {
+	var errs []error
+
+	if strings.TrimSpace(c.DatabaseURL) == "" {
+		errs = append(errs, errors.New("DATABASE_URL 未设置"))
+	}
+	if len(c.OTPEncryptionKey) != 32 {
+		errs = append(errs, fmt.Errorf("OTP_ENCRYPTION_KEY 长度非法：期望 32 字节（64 位 hex 或 32 字节明文），实际 %d 字节", len(c.OTPEncryptionKey)))
+	}
+	if strings.TrimSpace(c.BindAddr) == "" {
+		errs = append(errs, errors.New("BIND_ADDR 未设置"))
+	}
+	if err := validateHTTPURL(c.PublicOrigin); err != nil {
+		errs = append(errs, fmt.Errorf("PUBLIC_ORIGIN 非法：%w", err))
+	}
+	if err := validateHTTPURL(c.WebAuthnRPOrigin); err != nil {
+		errs = append(errs, fmt.Errorf("WEBAUTHN_RP_ORIGIN 非法：%w", err))
+	}
+	// Passkey 只能在浏览器地址栏所对应的 origin 下使用，因此两者必须一致。
+	if c.PublicOrigin != "" && c.WebAuthnRPOrigin != "" && c.PublicOrigin != c.WebAuthnRPOrigin {
+		errs = append(errs, fmt.Errorf("WEBAUTHN_RP_ORIGIN (%s) 必须与 PUBLIC_ORIGIN (%s) 一致", c.WebAuthnRPOrigin, c.PublicOrigin))
+	}
+	if c.EmbeddingDim <= 0 {
+		errs = append(errs, fmt.Errorf("EMBEDDING_DIM 必须为正整数，实际 %d", c.EmbeddingDim))
+	}
+	if err := validateProxy(c.AIProxy); err != nil {
+		errs = append(errs, fmt.Errorf("AI_PROXY 非法：%w", err))
+	}
+	if err := validateProxy(c.ETLProxy); err != nil {
+		errs = append(errs, fmt.Errorf("ETL_PROXY 非法：%w", err))
+	}
+	return errors.Join(errs...)
+}
+
+// parseOTPEncryptionKey 解析 OTP 密钥：支持 64 位 hex 或 32 字节明文，必须恰好 32 字节。
+// 错误信息不会包含密钥内容，避免密钥泄漏到日志。
+func parseOTPEncryptionKey(raw string) ([]byte, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, errors.New("OTP_ENCRYPTION_KEY 未设置")
+	}
+	if len(s) == 64 {
+		b, err := hex.DecodeString(s)
+		if err != nil {
+			return nil, errors.New("OTP_ENCRYPTION_KEY 格式非法：期望 64 位 hex 或 32 字节明文")
+		}
+		return b, nil
+	}
+	if len(s) == 32 {
+		return []byte(s), nil
+	}
+	return nil, fmt.Errorf("OTP_ENCRYPTION_KEY 长度非法：期望 32 字节（64 位 hex 或 32 字节明文），实际 %d 字节", len(s))
+}
+
+// envString 读取字符串环境变量，未设置或为空时返回默认值。
+func envString(getenv func(string) string, key, def string) string {
+	if v := strings.TrimSpace(getenv(key)); v != "" {
+		return v
+	}
+	return def
+}
+
+// envList 读取逗号分隔的环境变量，未设置或为空时返回默认值。
+func envList(getenv func(string) string, key string, def []string) []string {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return def
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return def
+	}
+	return out
+}
+
+// envDuration 读取时长环境变量，未设置时返回默认值；非法值记入 errs。
+func envDuration(getenv func(string) string, key string, def time.Duration, errs *[]error) time.Duration {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return def
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		*errs = append(*errs, fmt.Errorf("%s 不是合法的时长：%q", key, raw))
+		return def
+	}
+	return d
+}
+
+// envInt 读取整数环境变量，未设置时返回默认值；非法值记入 errs。
+func envInt(getenv func(string) string, key string, def int, errs *[]error) int {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return def
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil {
+		*errs = append(*errs, fmt.Errorf("%s 不是合法的整数：%q", key, raw))
+		return def
+	}
+	return n
+}
+
+// envBool 读取布尔环境变量，未设置时返回默认值；非法值记入 errs。
+func envBool(getenv func(string) string, key string, def bool, errs *[]error) bool {
+	raw := strings.TrimSpace(getenv(key))
+	if raw == "" {
+		return def
+	}
+	b, err := strconv.ParseBool(raw)
+	if err != nil {
+		*errs = append(*errs, fmt.Errorf("%s 不是合法的布尔值：%q", key, raw))
+		return def
+	}
+	return b
+}
+
+// validateHTTPURL 校验必须是带主机名的 http(s) 绝对 URL。
+func validateHTTPURL(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return errors.New("未设置")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return errors.New("不是合法的 URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return errors.New("必须是 http(s) 绝对 URL")
+	}
+	if u.Host == "" {
+		return errors.New("缺少主机名")
+	}
+	return nil
+}
+
+// validateProxy 校验代理地址：留空表示直连，否则协议必须是 http/https/socks5/socks5h。
+func validateProxy(raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return errors.New("不是合法的 URL")
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+		return nil
+	}
+	return fmt.Errorf("不支持的代理协议 %q（支持 http/https/socks5/socks5h）", u.Scheme)
+}
