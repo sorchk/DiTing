@@ -720,3 +720,26 @@ func TestMergeAffected_FallbackKeyIdempotent(t *testing.T) {
 		t.Fatalf("三字段皆空时应回填 %q, 实际 %+v", domain.UnspecifiedVersionRangeRaw, empty)
 	}
 }
+
+// TestMergeAffected_MergesLastAffected 覆盖 spec §6.5 的 last_affected 语义：
+// 该字段参与受影响产品的合并（空值不被空覆盖，非空值可补齐缺失字段）。
+func TestMergeAffected_MergesLastAffected(t *testing.T) {
+	base := domain.AffectedProduct{
+		Source:          "osv",
+		Vendor:          "example",
+		Product:         "pkg",
+		RangeKind:       "semver",
+		VersionStart:    "1.0.0",
+		VersionRangeRaw: ">=1.0.0",
+	}
+	withLast := base
+	withLast.LastAffected = "1.5.0"
+
+	out := etl.MergeAffected([]domain.AffectedProduct{base}, []domain.AffectedProduct{withLast})
+	if len(out) != 1 {
+		t.Fatalf("合并后受影响产品数量 = %d，期望 1", len(out))
+	}
+	if out[0].LastAffected != "1.5.0" {
+		t.Errorf("LastAffected = %q，期望 %q", out[0].LastAffected, "1.5.0")
+	}
+}
