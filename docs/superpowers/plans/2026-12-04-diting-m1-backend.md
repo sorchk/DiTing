@@ -12,6 +12,39 @@
 
 ---
 
+## 执行状态（2026-12-04 更新）
+
+**Task 1–16 全部完成并合入主分支。** 本文正文保持计划原文，各 Step 的 `- [ ]` 勾选框是
+执行时的临时标记，未回填；实际完成情况与证据见
+`.superpowers/sdd/2026-12-04-diting-m1-backend/progress.md` 的过程账本。
+
+已交付并可运行的能力：
+
+- `cmd/diting` 子命令：`serve`、`migrate`、`import cvelistv5`、`import cnnvd`、`seed aliases`、
+  `setup-token`、`admin reset-password`、`mcp-token create|list`；远程库目标一律需 `--allow-remote`。
+- 单端口服务：`/api/v1/*` REST（认证/会话/用户管理/自助改密/检索）与 `/mcp`（MCP 2026-07-28）
+  同进程同端口，启动即迁移，后台 ETL 调度（advisory lock 防并发）。
+- 四个数据源：cvelistV5、NVD、OSV 自动增量同步；CNNVD 走官方 XML 包手工导入
+  （`diting import cnnvd`，不逆向其签名校验）。
+- 验证基线：18 个包单测全绿、`go vet` 干净、端到端烟测 28 项断言通过（REST + MCP 全链路）、
+  三个上游 `-tags live` 真实数据用例通过。
+
+**收尾阶段由整分支评审发现并修复的缺陷**（均非 16 个任务子代理引入的笔误，而是计划本身没覆盖到的装配缺口）：
+
+1. `serve` 曾是打印占位符的桩、`git grep ListenAndServe` 在主仓零命中 → 补齐真实服务装配。
+2. 无任何 MCP 令牌铸造入口 → 新增 `mcp-token create|list` 与 `internal/mcp/tokens.go`。
+3. `seed aliases` 只存在于 worktree → 接线进 `cmd/diting`。
+4. 配置里有 `ETL_SYNC_INTERVAL` 但无调度器 → 新增 `internal/etl/sched.go`（advisory lock + 抖动）。
+5. 初始化令牌闭环断裂：`/setup` 只认 `SETUP_TOKEN` 环境变量，README 承诺的
+   「启动自动生成并打印」从未实现 → `api.Deps.BootstrapToken` + `serve` 内 `bootstrapSetupToken`。
+6. cvelistV5 受影响产品在 CNA 只给 `packageName` 时产出空产品名 → 用 `packageName` 兜底。
+
+**未完成、待用户决定的事项**：①把 4 个迁移应用到远程库 `public`（需先审核 DDL 摘要，至今 public 仍是 0 表）；
+②M1-19「MCP Inspector 实测」受官方 SDK 版本落后所限（1.32.2 只到 2025-11-25），待选等官方 /
+加 legacy `initialize` 兼容层 / 仅文档说明。
+
+---
+
 ## Global Constraints
 
 - 模块路径固定为 `github.com/diting/diting`。
