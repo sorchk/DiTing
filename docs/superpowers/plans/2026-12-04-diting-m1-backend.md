@@ -246,7 +246,7 @@ Expected: FAIL —— `undefined: testsupport.NewTestDB` / `undefined: Migrate`
 
 - [ ] **Step 3: 实现 `internal/testsupport/postgres.go`**
 
-`NewTestDB` 行为：连接串取环境变量 `DITING_TEST_DATABASE_URL`（其次 `DATABASE_URL`），缺省 `postgres://diting:elc_k1J4LqYPmiG_Cs1D099E@127.0.0.1:5436/diting`；若不可连接则 `t.Skip("需要 PostgreSQL")`；**在应用库 diting 内新建独立 schema** `diting_test_<pid>_<unixnano>`（`CREATE SCHEMA`），连接池的 `search_path` 设为 `"<schema>, public"`；在 `public` 幂等安装 `pg_trgm`（trusted 扩展、用户已批准）；`vector` 该账号装不了，需要它的测试先调 `RequireVector(t)`，扩展缺失时 `t.Skip`；`t.Cleanup` 里先关 pool 再 `DROP SCHEMA IF EXISTS <schema> CASCADE`。
+`NewTestDB` 行为：连接串取环境变量 `DITING_TEST_DATABASE_URL`（其次 `DATABASE_URL`），两者都缺失时测试跳过（不内置任何默认连接串与口令）；若不可连接则 `t.Skip("需要 PostgreSQL")`；**在应用库 diting 内新建独立 schema** `diting_test_<pid>_<unixnano>`（`CREATE SCHEMA`），连接池的 `search_path` 设为 `"<schema>, public"`；在 `public` 幂等安装 `pg_trgm`（trusted 扩展、用户已批准）；`vector` 该账号装不了，需要它的测试先调 `RequireVector(t)`，扩展缺失时 `t.Skip`；`t.Cleanup` 里先关 pool 再 `DROP SCHEMA IF EXISTS <schema> CASCADE`。
 
 **为什么用独立 schema 而不是独立数据库**：远程账号 `diting` 没有 CREATEDB 权限，无法建独立数据库，只能在同一个库里用独立 schema 隔离。扩展装在 `public`（一个库只能装一份），因此 `search_path` 必须含 `public` 才能解析 `vector`/`pg_trgm` 的类型与函数——代价是拼错的表名会静默落到 `public` 的真实表上。**因此测试代码一律使用不带 schema 前缀的表名，禁止硬编码 `public.` 前缀，禁止使用 `public` 中已存在的表。**
 
