@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 )
 
 // MaxBodyBytes 是请求体大小上限（1 MiB）。
@@ -25,6 +27,11 @@ const (
 // Handler 是 MCP 的 HTTP 传输层。
 type Handler struct {
 	Deps Deps
+
+	// mu 与 sessions 服务于 2025-11-25 兼容层的协议级会话
+	// （2026-07-28 是无状态协议，严格路径不使用它们）。
+	mu       sync.Mutex
+	sessions map[string]time.Time
 }
 
 // NewHandler 构造 MCP HTTP 处理器。
@@ -87,6 +94,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var req Request
 	if err := json.Unmarshal(body, &req); err != nil {
 		writeJSONRPCError(w, http.StatusBadRequest, CodeParse, "请求体不是合法 JSON", nil)
+		return
+	}
+
+	// 2025-11-25 及更早的客户端走兼容层（见 legacy.go 的分流口径）。
+	if h.isLegacyRequest(r, req) {
+		h.serveLegacy(w, r, req, tokenInfo)
 		return
 	}
 

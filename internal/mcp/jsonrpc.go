@@ -198,78 +198,99 @@ func toolsListResponse(id json.RawMessage, deps Deps) *Response {
 	}
 }
 
-// toolsCallResponse 处理 tools/call。
+// toolResult 是一次工具调用的结果，与协议版本无关。
+//
+// 两个版本的工具信封不同（2026-07-28 带 resultType、旧版不带），所以只共享
+// 执行逻辑，信封由各自的响应构造函数拼装。
+type toolResult struct {
+	// Payload 是结构化结果（2026-07-28 写进 structuredContent，旧版同样写进
+	// structuredContent；为 nil 时省略该字段）。
+	Payload any
+	// IsError 表示工具级失败（MCP 的 isError 语义），不是协议错误。
+	IsError bool
+	// Text 覆盖默认的文本内容（默认取 Payload 的 JSON）；仅 IsError 时用。
+	Text string
+}
+
+// executeTool 执行一次工具调用。返回的 RPCError 非 nil 表示协议级错误
+// （未知工具、参数不合法、服务内部错误）。
+func executeTool(ctx context.Context, name string, args map[string]any, deps Deps) (toolResult, *RPCError) {
+	switch name {
+	case ToolSearchVulnerabilities:
+		q, err := searchQueryFromArgs(args)
+		if err != nil {
+			return toolResult{}, &RPCError{Code: CodeInvalidParams, Message: err.Error()}
+		}
+		if deps.Search == nil {
+			return toolResult{}, &RPCError{Code: CodeInternal, Message: "检索服务不可用"}
+		}
+		res, err := deps.Search.Search(ctx, q)
+		if err != nil {
+			return toolResult{}, &RPCError{Code: CodeInternal, Message: fmt.Sprintf("检索失败：%v", err)}
+		}
+		return toolResult{Payload: res}, nil
+
+	case ToolGetVulnerability:
+		id, err := stringArg(args, "id")
+		if err != nil {
+			return toolResult{}, &RPCError{Code: CodeInvalidParams, Message: err.Error()}
+		}
+		if deps.Search == nil {
+			return toolResult{}, &RPCError{Code: CodeInternal, Message: "检索服务不可用"}
+		}
+		item, ok, err := deps.Search.Get(ctx, id)
+		if err != nil {
+			return toolResult{}, &RPCError{Code: CodeInternal, Message: fmt.Sprintf("查询失败：%v", err)}
+		}
+		if !ok {
+			// 查不到不是协议错误，用 isError 让客户端把提示展示给模型。
+			return toolResult{IsError: true, Text: fmt.Sprintf("未找到漏洞 %s", id)}, nil
+		}
+		return toolResult{Payload: item}, nil
+
+	default:
+		return toolResult{}, &RPCError{
+			Code:    CodeInvalidParams,
+			Message: fmt.Sprintf("未知工具 %q", name),
+		}
+	}
+}
+
+// toolsCallResponse 处理 tools/call（2026-07-28 信封）。
 func toolsCallResponse(ctx context.Context, req Request, deps Deps) (*Response, error) {
 	name, args, err := toolCallParams(req.Params)
 	if err != nil {
 		return errorResponse(req.ID, CodeInvalidParams, err.Error(), nil), nil
 	}
 
-	var payload any
-	switch name {
-	case "search_vulnerabilities":
-		q, err := searchQueryFromArgs(args)
-		if err != nil {
-			return errorResponse(req.ID, CodeInvalidParams, err.Error(), nil), nil
-		}
-		if deps.Search == nil {
-			return errorResponse(req.ID, CodeInternal, "检索服务不可用", nil), nil
-		}
-		res, err := deps.Search.Search(ctx, q)
-		if err != nil {
-			return errorResponse(req.ID, CodeInternal, fmt.Sprintf("检索失败：%v", err), nil), nil
-		}
-		payload = res
-	case "get_vulnerability":
-		id, err := stringArg(args, "id")
-		if err != nil {
-			return errorResponse(req.ID, CodeInvalidParams, err.Error(), nil), nil
-		}
-		if deps.Search == nil {
-			return errorResponse(req.ID, CodeInternal, "检索服务不可用", nil), nil
-		}
-		item, ok, err := deps.Search.Get(ctx, id)
-		if err != nil {
-			return errorResponse(req.ID, CodeInternal, fmt.Sprintf("查询失败：%v", err), nil), nil
-		}
-		if !ok {
-			return &Response{
-				JSONRPC: "2.0",
-				ID:      req.ID,
-				Result: map[string]any{
-					"resultType": "complete",
-					"content": []any{map[string]any{
-						"type": "text",
-						"text": fmt.Sprintf("未找到漏洞 %s", id),
-					}},
-					"isError": true,
-					"_meta":   mergeMeta(map[string]any{}, deps),
-				},
-			}, nil
-		}
-		payload = item
-	default:
-		return errorResponse(req.ID, CodeInvalidParams,
-			fmt.Sprintf("未知工具 %q", name), nil), nil
+	res, rpcErr := executeTool(ctx, name, args, deps)
+	if rpcErr != nil {
+		return &Response{JSONRPC: "2.0", ID: req.ID, Error: rpcErr}, nil
 	}
 
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return errorResponse(req.ID, CodeInternal, fmt.Sprintf("序列化结果失败：%v", err), nil), nil
+	result := map[string]any{
+		"resultType": "complete",
+		"_meta":      mergeMeta(map[string]any{}, deps),
 	}
-	return &Response{
-		JSONRPC: "2.0",
-		ID:      req.ID,
-		Result: map[string]any{
-			"resultType": "complete",
-			"content": []any{map[string]any{
-				"type": "text",
-				"text": string(raw),
-			}},
-			"structuredContent": payload,
-			"_meta":             mergeMeta(map[string]any{}, deps),
-		},
-	}, nil
+	text := res.Text
+	if res.Payload != nil {
+		raw, err := json.Marshal(res.Payload)
+		if err != nil {
+			return errorResponse(req.ID, CodeInternal, fmt.Sprintf("序列化结果失败：%v", err), nil), nil
+		}
+		result["structuredContent"] = res.Payload
+		if text == "" {
+			text = string(raw)
+		}
+	}
+	if text == "" {
+		text = "（无内容）"
+	}
+	result["content"] = []any{map[string]any{"type": "text", "text": text}}
+	if res.IsError {
+		result["isError"] = true
+	}
+	return &Response{JSONRPC: "2.0", ID: req.ID, Result: result}, nil
 }
 
 // mergeMeta 合并服务端元数据与增强状态元数据。

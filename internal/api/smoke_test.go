@@ -348,3 +348,154 @@ func TestEndToEnd_MCPToolCallRejectsBadToken(t *testing.T) {
 		t.Error("401 响应缺少 WWW-Authenticate 头")
 	}
 }
+
+// TestEndToEnd_MCPLegacyHandshake 验证 2025-11-25 兼容层的端到端链路。
+//
+// 官方 SDK（MCP Inspector、Claude Desktop 等）仍停留在 2025-11-25：先 initialize
+// 拿会话 ID，再带 Mcp-Session-Id 发 tools/list、tools/call，全程不带任何 Mcp-* 头。
+// 这条用例保证这条路在真实路由下可用（mcp 包的用例只覆盖 handler，不覆盖挂载）。
+func TestEndToEnd_MCPLegacyHandshake(t *testing.T) {
+	e := newSmokeEnv(t)
+	ingestSmokeRecord(t, e.pool)
+	_ = e.setupAdmin(t)
+	createSmokeMCPToken(t, e.pool, userIDByName(t, e.pool, "admin"))
+
+	// 1) initialize：不带 Mcp-Method / MCP-Protocol-Version 头。
+	initBody := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  mcp.MethodInitialize,
+		"params": map[string]any{
+			"protocolVersion": "2025-11-25",
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "smoke", "version": "1.0.0"},
+		},
+	}
+	rr := e.doRawMCP(t, initBody, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("initialize 失败：HTTP %d，响应体 %s", rr.Code, rr.Body.String())
+	}
+	sessionID := rr.Header().Get(mcp.HeaderSessionID)
+	if sessionID == "" {
+		t.Fatalf("initialize 响应缺少 %s 头", mcp.HeaderSessionID)
+	}
+	var initResp struct {
+		Result struct {
+			ProtocolVersion string         `json:"protocolVersion"`
+			Capabilities    map[string]any `json:"capabilities"`
+			ServerInfo      map[string]any `json:"serverInfo"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &initResp); err != nil {
+		t.Fatalf("解析 initialize 响应失败：%v", err)
+	}
+	if initResp.Result.ProtocolVersion != "2025-11-25" {
+		t.Errorf("协商版本 = %q，期望 2025-11-25", initResp.Result.ProtocolVersion)
+	}
+	if _, ok := initResp.Result.Capabilities["tools"]; !ok {
+		t.Errorf("capabilities 缺少 tools：%v", initResp.Result.Capabilities)
+	}
+	if initResp.Result.ServerInfo["name"] != "diting" {
+		t.Errorf("serverInfo.name = %v，期望 diting", initResp.Result.ServerInfo["name"])
+	}
+
+	sessionHeader := map[string]string{mcp.HeaderSessionID: sessionID}
+
+	// 2) initialized 通知 → 202。
+	rr = e.doRawMCP(t, map[string]any{"jsonrpc": "2.0", "method": mcp.MethodNotificationsInitialized}, sessionHeader)
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("initialized 通知期望 202，实际 %d", rr.Code)
+	}
+
+	// 3) tools/list。
+	rr = e.doRawMCP(t, map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, sessionHeader)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("tools/list 失败：HTTP %d，响应体 %s", rr.Code, rr.Body.String())
+	}
+	var listResp struct {
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("解析 tools/list 响应失败：%v", err)
+	}
+	if len(listResp.Result.Tools) != 2 {
+		t.Fatalf("工具数 = %d，期望 2", len(listResp.Result.Tools))
+	}
+
+	// 4) tools/call：命中同一条漏洞。
+	rr = e.doRawMCP(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      mcp.ToolSearchVulnerabilities,
+			"arguments": map[string]any{"software_name": smokeProduct, "version": smokeVersion},
+		},
+	}, sessionHeader)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("tools/call 失败：HTTP %d，响应体 %s", rr.Code, rr.Body.String())
+	}
+	var callResp struct {
+		Result struct {
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+			StructuredContent json.RawMessage `json:"structuredContent"`
+			IsError           bool            `json:"isError"`
+		} `json:"result"`
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &callResp); err != nil {
+		t.Fatalf("解析 tools/call 响应失败：%v", err)
+	}
+	if callResp.Error != nil {
+		t.Fatalf("tools/call 返回错误：%d %s", callResp.Error.Code, callResp.Error.Message)
+	}
+	if callResp.Result.IsError {
+		t.Errorf("isError 应为 false")
+	}
+	if len(callResp.Result.Content) == 0 || callResp.Result.Content[0].Type != "text" {
+		t.Fatalf("content 不合法：%+v", callResp.Result.Content)
+	}
+	var legacySearch searchResponseShape
+	if err := json.Unmarshal(callResp.Result.StructuredContent, &legacySearch); err != nil {
+		t.Fatalf("解析结构化结果失败：%v", err)
+	}
+	if legacySearch.Total != 1 || len(legacySearch.Items) != 1 {
+		t.Fatalf("旧版 tools/call 命中数 = %d（条数 %d），期望 1",
+			legacySearch.Total, len(legacySearch.Items))
+	}
+	if legacySearch.Items[0].PrimaryID != smokePrimaryID {
+		t.Errorf("命中 primary_id = %q，期望 %q", legacySearch.Items[0].PrimaryID, smokePrimaryID)
+	}
+}
+
+// doRawMCP 直接向 /mcp 发一次原始 JSON-RPC 请求。
+//
+// 与 TestEndToEnd_SearchThroughRESTAndMCP 里手写请求的区别：这里默认只带
+// Authorization，不补任何 Mcp-* 头 —— 正是旧版客户端（≤2025-11-25）的行为。
+func (e *env) doRawMCP(t *testing.T, body map[string]any, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatalf("序列化 MCP 请求失败：%v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+smokeToken)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rr := httptest.NewRecorder()
+	e.router.ServeHTTP(rr, req)
+	return rr
+}
