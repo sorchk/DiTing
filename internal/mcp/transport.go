@@ -42,7 +42,9 @@ func NewHandler(deps Deps) *Handler {
 //  5. 请求体不是合法 JSON → 400；
 //  6. Mcp-Method 头缺失或与 body 不一致 → 400 + -32020；
 //  7. tools/call 的 Mcp-Name 头缺失或不一致 → 400 + -32020；
-//  8. 协议版本头与 body 不一致或不受支持 → 400 + -32022；
+//  8. MCP-Protocol-Version 头缺失、与 body 不一致 → 400 + -32020；
+//     _meta 缺 protocolVersion / clientCapabilities → 400 + -32602；
+//     版本本身不受支持 → 400 + -32022；
 //  9. 通知（无 id）→ 202 且无响应体；
 //
 // 10. 交给 JSON-RPC 分发。
@@ -125,36 +127,66 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 协议版本：body 必须声明，头（若存在）必须与 body 一致。
+	// 协议版本与 _meta 必填字段。
+	//
+	// 2026-07-28 的口径要分清两件事：
+	//   - 头与 body 对不上（含头缺失）→ HeaderMismatch（-32020）；
+	//   - 版本本身不受支持 → UnsupportedProtocolVersion（-32022）。
+	// 若把「头缺失」当成「版本不支持」，客户端会误以为换版本就能重试。
 	meta, err := requestMeta(req.Params)
 	if err != nil {
 		writeJSONRPCError(w, http.StatusBadRequest, CodeInvalidParams, err.Error(), nil)
 		return
 	}
+
+	headerVersion := decodeSentinel(r.Header.Get(HeaderProtocolVersion))
+	if headerVersion == "" {
+		writeJSONRPCError(w, http.StatusBadRequest, CodeHeaderMismatch,
+			"缺少 "+HeaderProtocolVersion+" 头",
+			map[string]any{"header": HeaderProtocolVersion})
+		return
+	}
+
+	// protocolVersion 与 clientCapabilities 都是 _meta 必填字段，
+	// 缺失或类型不对属 malformed request，按 Invalid params（-32602）拒绝。
 	bodyVersion, _ := meta[MetaProtocolVersion].(string)
 	if bodyVersion == "" {
 		writeJSONRPCError(w, http.StatusBadRequest, CodeInvalidParams,
 			"请求 _meta 缺少 "+MetaProtocolVersion,
-			map[string]any{"header": HeaderProtocolVersion})
+			map[string]any{"field": MetaProtocolVersion})
 		return
 	}
+	caps, ok := meta[MetaClientCapabilities]
+	if !ok {
+		writeJSONRPCError(w, http.StatusBadRequest, CodeInvalidParams,
+			"请求 _meta 缺少 "+MetaClientCapabilities,
+			map[string]any{"field": MetaClientCapabilities})
+		return
+	}
+	if _, isObject := caps.(map[string]any); !isObject {
+		writeJSONRPCError(w, http.StatusBadRequest, CodeInvalidParams,
+			"请求 _meta 的 "+MetaClientCapabilities+" 必须是对象",
+			map[string]any{"field": MetaClientCapabilities})
+		return
+	}
+
 	if bodyVersion != ProtocolVersion {
 		writeJSONRPCError(w, http.StatusBadRequest, CodeUnsupportedProtocol,
 			"不支持的协议版本 "+bodyVersion,
 			map[string]any{"supported": []string{ProtocolVersion}, "requested": bodyVersion})
 		return
 	}
-	if headerVersion := r.Header.Get(HeaderProtocolVersion); headerVersion != "" {
-		if decodeSentinel(headerVersion) != bodyVersion {
-			writeJSONRPCError(w, http.StatusBadRequest, CodeUnsupportedProtocol,
-				HeaderProtocolVersion+" 头与请求体协议版本不一致",
-				map[string]any{
-					"supported": []string{ProtocolVersion},
-					"requested": bodyVersion,
-					"header":    headerVersion,
-				})
-			return
-		}
+	if headerVersion != bodyVersion {
+		writeJSONRPCError(w, http.StatusBadRequest, CodeHeaderMismatch,
+			HeaderProtocolVersion+" 头与请求体协议版本不一致",
+			map[string]any{
+				"supported":   []string{ProtocolVersion},
+				"requested":   bodyVersion,
+				"header":      headerVersion,
+				"headerValue": headerVersion,
+				"bodyValue":   bodyVersion,
+			})
+		return
 	}
 
 	// 通知（无 id）不返回响应体。

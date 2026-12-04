@@ -60,6 +60,8 @@ func do(t *testing.T, h http.Handler, method, mcpMethod, mcpName string, body []
 		req.Header.Set(HeaderMcpName, mcpName)
 	}
 	req.Header.Set("Authorization", "Bearer "+goodToken)
+	// 规范要求每个 POST 都带协议版本头；用例可用 headers 覆盖它。
+	req.Header.Set(HeaderProtocolVersion, ProtocolVersion)
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -150,16 +152,71 @@ func TestServeHTTP_NameMismatchOnToolsCall(t *testing.T) {
 
 func TestServeHTTP_ProtocolVersionMismatch(t *testing.T) {
 	h := NewHandler(testDeps())
+	// 头与 body 的版本对不上属 HeaderMismatch（-32020），不是「版本不支持」。
 	rec := do(t, h, http.MethodPost, MethodToolsList, "", buildBody(t, MethodToolsList, nil),
 		map[string]string{HeaderProtocolVersion: "2025-06-18"})
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("期望 400，实际 %d", rec.Code)
 	}
-	if code := errorCode(t, rec); code != CodeUnsupportedProtocol {
-		t.Errorf("错误码 = %d，期望 %d", code, CodeUnsupportedProtocol)
+	if code := errorCode(t, rec); code != CodeHeaderMismatch {
+		t.Errorf("错误码 = %d，期望 %d", code, CodeHeaderMismatch)
 	}
-	if !strings.Contains(rec.Body.String(), ProtocolVersion) {
-		t.Errorf("响应应列出支持的版本 %s：%s", ProtocolVersion, rec.Body.String())
+}
+
+func TestServeHTTP_MissingProtocolVersionHeader(t *testing.T) {
+	h := NewHandler(testDeps())
+	// 空字符串会覆盖掉 do 里设置的默认值，等价于客户端没带这个头。
+	rec := do(t, h, http.MethodPost, MethodToolsList, "", buildBody(t, MethodToolsList, nil),
+		map[string]string{HeaderProtocolVersion: ""})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("缺协议版本头期望 400，实际 %d", rec.Code)
+	}
+	if code := errorCode(t, rec); code != CodeHeaderMismatch {
+		t.Errorf("错误码 = %d，期望 %d", code, CodeHeaderMismatch)
+	}
+	if !strings.Contains(rec.Body.String(), HeaderProtocolVersion) {
+		t.Errorf("错误消息应点名缺失的头 %s：%s", HeaderProtocolVersion, rec.Body.String())
+	}
+}
+
+func TestServeHTTP_MissingClientCapabilities(t *testing.T) {
+	h := NewHandler(testDeps())
+	body := buildBody(t, MethodToolsList, map[string]any{})
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("解析请求体失败：%v", err)
+	}
+	delete(payload["params"].(map[string]any)["_meta"].(map[string]any), MetaClientCapabilities)
+	body, _ = json.Marshal(payload)
+
+	rec := do(t, h, http.MethodPost, MethodToolsList, "", body, nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("缺客户端能力期望 400，实际 %d", rec.Code)
+	}
+	if code := errorCode(t, rec); code != CodeInvalidParams {
+		t.Errorf("错误码 = %d，期望 %d", code, CodeInvalidParams)
+	}
+	if !strings.Contains(rec.Body.String(), MetaClientCapabilities) {
+		t.Errorf("错误消息应点名缺失字段 %s：%s", MetaClientCapabilities, rec.Body.String())
+	}
+}
+
+func TestServeHTTP_ClientCapabilitiesMustBeObject(t *testing.T) {
+	h := NewHandler(testDeps())
+	body := buildBody(t, MethodToolsList, map[string]any{})
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		t.Fatalf("解析请求体失败：%v", err)
+	}
+	payload["params"].(map[string]any)["_meta"].(map[string]any)[MetaClientCapabilities] = "not-an-object"
+	body, _ = json.Marshal(payload)
+
+	rec := do(t, h, http.MethodPost, MethodToolsList, "", body, nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("能力非对象期望 400，实际 %d", rec.Code)
+	}
+	if code := errorCode(t, rec); code != CodeInvalidParams {
+		t.Errorf("错误码 = %d，期望 %d", code, CodeInvalidParams)
 	}
 }
 

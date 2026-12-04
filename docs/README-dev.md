@@ -91,7 +91,10 @@ cd .worktrees/taskN
 
 ### 协议注意事项
 
+- 每个 POST **必须**带 `MCP-Protocol-Version` 头，且与 body `_meta` 里的 `io.modelcontextprotocol/protocolVersion` 一致；头缺失或两者不一致都是 HTTP 400 + `-32020`（`HeaderMismatch`）。
+- 版本本身不受支持才是 HTTP 400 + `-32022`（`UnsupportedProtocolVersion`）——两者要分清：头缺失不是"版本不支持"，报错码给错会让客户端误以为换版本就能重试。
 - 请求头 `Mcp-Method` 必须与 body 的 `method` 一致，否则 HTTP 400 + `-32020`。
 - `tools/call` 还必须带 `Mcp-Name` 头，且与 `params.name` 一致。
-- `MCP-Protocol-Version` 头（若存在）必须与 body `_meta` 里的 `io.modelcontextprotocol/protocolVersion` 一致，否则 HTTP 400 + `-32022`。
+- `_meta` 的 `io.modelcontextprotocol/protocolVersion` 与 `io.modelcontextprotocol/clientCapabilities` 都是**必填**字段，缺失（或 `clientCapabilities` 不是对象）按 malformed request 拒绝：HTTP 400 + `-32602`（`InvalidParams`）。
+- 每个成功结果的 `_meta` 都带 `io.modelcontextprotocol/serverInfo`，每个 result 都带 `resultType: "complete"`。
 - 令牌无效、已吊销、已过期统一返回 HTTP 401，响应头 `WWW-Authenticate: Bearer realm="diting", error="invalid_token"`（**不带** `resource_metadata`——本服务用静态令牌，不提供 OAuth 资源服务器元数据）。

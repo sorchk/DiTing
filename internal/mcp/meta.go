@@ -2,9 +2,12 @@
 //
 // 规范要点（对齐 2026-07-28）：
 //   - 单一 HTTP 端点，只接受 POST；GET/DELETE 返回 405。
+//   - 每个 POST 必须带 MCP-Protocol-Version 头，且与 body _meta 的
+//     io.modelcontextprotocol/protocolVersion 一致，否则 400 + -32020。
 //   - 请求必须带 Mcp-Method 头，且与 body 的 method 一致，否则 400 + -32020。
 //   - tools/call、resources/read、prompts/get 必须带 Mcp-Name 头。
-//   - MCP-Protocol-Version 头必须与 body _meta 中的协议版本一致。
+//   - _meta 的 protocolVersion 与 clientCapabilities 为必填，缺失 → 400 + -32602。
+//   - 版本本身不受支持 → 400 + -32022（与头不一致区分开）。
 //   - Origin 头存在且不在白名单时返回 403。
 //   - 通知（无 id）返回 202 且无响应体。
 //   - 无状态：不依赖同一连接上的先前请求。
