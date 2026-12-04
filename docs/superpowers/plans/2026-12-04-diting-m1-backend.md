@@ -463,10 +463,20 @@ Expected: 提交成功。
 
 **Files:**
 - Create: `internal/etl/adapter.go`, `internal/etl/pipeline.go`, `internal/etl/store.go`, `internal/etl/pipeline_test.go`
+- Create: `internal/store/migrations/0004_vuln_sources_normalized.sql`（新增列，见下方"Task 4 评审衍生的强制约束"）
+- Create: `docs/db/2026-12-04-v0.1.0-vuln-sources-normalized.sql`（与 0004 同构的幂等升级脚本）
 - Create: `internal/testsupport/postgres.go`（Task 2 已建，本任务复用）
 
 **Interfaces:**
 - Consumes: `domain.SourceRecord`（Task 4）、`search` 无关
+
+**Task 4 评审衍生的强制约束（控制器裁决，必须实现）**
+1. **跳过空 `primary_id`**：`MergeVulnerability` 在无任何候选时返回 `PrimaryID == ""`，而 `vulnerabilities.primary_id` 是 `NOT NULL UNIQUE`。入库层必须显式跳过 `PrimaryID == ""` 的记录，计入 `sync_runs.failed` 并写 `last_error`，**不得插入空串**。
+2. **`version_range_raw` 非空不变量**：由 `domain.MergeAffected` 保证——`VersionRangeRaw` 为空时回填兜底键（`version_start|version_end|version_exact`）。入库层据此直接用 `(vulnerability_id, source, vendor, product, version_range_raw)` 做 `ON CONFLICT DO UPDATE`，与 DB 唯一键同口径，不另造键。
+3. **`primary_id` 大小写归一**：`domain.ChoosePrimaryID` 已把 `CVE-`/`CNNVD-`/`CNVD-` 前缀统一大写；入库层必须用归一化后的值做唯一键查询与写入，**禁止**再按原始大小写另建索引或用 `LOWER()` 查询（会与唯一键口径不符）。
+4. **每源归一化快照必须落库**（新增迁移 `0004`）：`vulnerability_sources` 目前只有 `raw JSONB`，而重键/合并需要**每个来源的归一化字段**（不是原始 JSON）。`0004` 给 `vulnerability_sources` 增加 `normalized JSONB NOT NULL DEFAULT '{}'` 列，存 `domain.SourceRecord` 的归一化快照（`source`/`source_id`/`vulnerability`/`affected`/`status`）。合并与重键时从该列反序列化回 `domain.SourceRecord`，**不重新解析 raw**。同构幂等脚本同步进 `docs/db/`（首行 `SET search_path = public;`，`ALTER TABLE ... ADD COLUMN IF NOT EXISTS`）。
+5. **status 终态双字段**：`domain.SourceRecord.Status` 与 `domain.Vulnerability.Status` 冲突时取终态更强者；入库层再叠加一层——库中已是 `withdrawn`/`rejected` 时，不得被新来的 `active` 改回。
+6. **CVSS 同源**：`MergeVulnerability` 输出的 score/vector 来自同一来源（同源内逐字段回退），入库层直接落 `cvss_v3_score`/`cvss_v3_vector`/`cvss_v4_score`/`cvss_v4_vector` 四列。
 - Produces:
   ```go
   package etl
@@ -544,13 +554,14 @@ Expected: FAIL —— `undefined: NewPipeline`
 - [ ] **Step 4: 实现 `internal/etl/store.go`（幂等入库）**
 
 核心流程（单条记录）：
-1. 用 `vulnerability_sources` 的 `UNIQUE (source, source_id)` 找现有明细行；存在则取其 `vulnerability_id`。
-2. 计算候选 `primary_id`：本次记录的 `SourceRecord.Vulnerability.PrimaryID` 与该漏洞已有的其它来源的 `primary_id` 候选合并，用 `domain.ChoosePrimaryID` 选。
+0. **前置校验**：`rec.Vulnerability.PrimaryID == ""` → 直接跳过该条，计入 `failed`，记 `last_error="empty primary_id"`，不写库（见上文强制约束 1）。
+1. 用 `vulnerability_sources` 的 `UNIQUE (source, source_id)` 找现有明细行；存在则取其 `vulnerability_id`，并从该行的 `normalized` 列反序列化出历史 `domain.SourceRecord`（不重解析 `raw`）。
+2. 计算候选 `primary_id`：本次记录的 `SourceRecord.Vulnerability.PrimaryID` 与该漏洞已有的其它来源的 `primary_id` 候选合并，用 `domain.ChoosePrimaryID` 选（已做大写归一）。
 3. 若选出的 `primary_id` 与现有行的 `primary_id` 不同 → **重键**：更新 `vulnerabilities.primary_id`。
 4. 若重键后与**另一行**已有同 `primary_id` → **合并**：单事务内把两行的 `vulnerability_sources`、`affected_products`、`embedding_jobs` 改挂到保留行，删除被合并行。
-5. 合并字段用 `etl.MergeVulnerability([]domain.SourceRecord{...})`。
-6. upsert `vulnerability_sources`（`raw` 存 JSONB，`fetched_at` 更新）。
-7. upsert `affected_products`（`ON CONFLICT (vulnerability_id, source, vendor, product, version_range_raw) DO UPDATE`）。
+5. 合并字段用 `etl.MergeVulnerability([]domain.SourceRecord{...})`（候选集合 = 历史各源的 `normalized` 快照 + 本次记录）。
+6. upsert `vulnerability_sources`（`raw` 存原始 JSONB、`normalized` 存归一化快照、`fetched_at` 更新）。
+7. upsert `affected_products`（`ON CONFLICT (vulnerability_id, source, vendor, product, version_range_raw) DO UPDATE`；`version_range_raw` 由 domain 保证非空）。
 8. `status` 终态优先：若新记录是 `active` 而库中已是 `withdrawn`/`rejected`，不改回 active。
 9. 若漏洞内容发生变化（比较 `modified_at` 或 raw 哈希）→ 向 `embedding_jobs` 插入/更新待办（`ON CONFLICT (vulnerability_id) DO UPDATE SET status='pending', updated_at=NOW()`）。
 
