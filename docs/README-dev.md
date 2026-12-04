@@ -29,6 +29,8 @@ $EDITOR .env
 - `.env` **不入库**（已在 `.gitignore` 中）。
 - 所有配置项与设计文档 §13 一一对应；`internal/config.LoadFromEnv` 会做校验，失败时返回错误且不返回半成品配置。
 - 关键项：`DATABASE_URL`、`OTP_ENCRYPTION_KEY`（32 字节 hex）、`BIND_ADDR`（默认 `127.0.0.1:9191`）、`PUBLIC_ORIGIN`、`SETUP_TOKEN`。
+- `SETUP_TOKEN` 可选：留空时 `serve` 首启（库里还没有用户）会生成初始化令牌、存进 `system_settings`
+  并打印到日志，`diting setup-token` 可再次打印；环境变量配置时以环境变量为准。
 
 ## 数据库
 

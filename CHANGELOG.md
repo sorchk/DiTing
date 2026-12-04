@@ -35,6 +35,8 @@
    - 修复 CNNVD 导入在整包解析失败时不在 `sync_runs` 留痕的问题（运行记录此前根本不会创建，或创建后永远停在 `running`）。
    - 修复 `diting serve` 只有桩实现、服务实际上无法启动的问题（HTTP 服务、路由与 MCP 端点、ETL 调度器与数据库迁移现在全部接在 `serve` 里）。
    - 修复 `diting seed aliases` 只存在于 README、命令行里没有该分支的问题（别名种子此前无法写入）。
+   - 修复 `diting setup-token` 与 `diting admin reset-password` 两条命令未接入命令行分发的问题（实现与测试都在，但二进制里调用只会报"未知子命令"，README 承诺的破窗手段实际不可用）。
+   - 修复初始化令牌闭环断裂的问题：`diting setup-token` 把令牌写进 `system_settings`，而 `/api/v1/setup` 只认环境变量 `SETUP_TOKEN`；README 承诺的"留空则首启随机生成并打印到日志"也从未实现。现在 `serve` 首启（库里没有用户）且未配置环境变量时自动生成令牌、加密入库存并打印一次，`/api/v1/setup` 同时接受库内令牌（环境变量仍优先）。
 
 3. 修改或优化了那些东西
    - 统一了 severity / status / primary_id 的归一规则（大小写不敏感 + 编号前缀归一）。

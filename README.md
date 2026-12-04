@@ -63,7 +63,9 @@ make build
 
 ### 首次使用
 
-1. 设置 `SETUP_TOKEN`（留空则启动时随机生成并存入 `system_settings`，同时打印到日志；之后可用 `diting setup-token` 重新打印）。
+1. 准备初始化令牌：配置了 `SETUP_TOKEN` 就以环境变量为准；留空时**首次启动**（库里还没有用户）
+   会自动生成一个存进 `system_settings` 并打印到日志（只打印这一次，之后可用 `diting setup-token` 再次打印）。
+   `/api/v1/setup` 认的就是这一个令牌。
 2. 打开前端，用 `POST /api/v1/setup` 提交该令牌创建第一个管理员账号。
 3. 创建 MCP 令牌供外部 AI Agent 使用：`diting mcp-token create --name <名称>`（明文只显示一次；
    管理界面创建令牌随前端一起提供，M1 阶段用该命令）。

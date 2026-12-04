@@ -59,8 +59,13 @@ func (s *server) handleSetup(c *gin.Context) {
 		return
 	}
 
-	// 服务端未配置初始化令牌时直接拒绝，不生成临时令牌。
-	if strings.TrimSpace(s.deps.Cfg.SetupToken) == "" {
+	// 环境变量 SETUP_TOKEN 优先；没配置时用系统设置里保存的令牌
+	// （serve 首启生成、`diting setup-token` 可再次打印）。
+	expected := strings.TrimSpace(s.deps.Cfg.SetupToken)
+	if expected == "" && s.deps.BootstrapToken != nil {
+		expected = strings.TrimSpace(s.deps.BootstrapToken(c.Request.Context()))
+	}
+	if expected == "" {
 		respondError(c, http.StatusForbidden, codeSetupNotConfigured, "服务端未配置初始化令牌")
 		return
 	}
@@ -69,7 +74,7 @@ func (s *server) handleSetup(c *gin.Context) {
 	if strings.TrimSpace(provided) == "" {
 		provided = req.BootstrapToken
 	}
-	if subtle.ConstantTimeCompare([]byte(provided), []byte(s.deps.Cfg.SetupToken)) != 1 {
+	if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
 		respondError(c, http.StatusForbidden, codeInvalidSetupToken, "初始化令牌无效")
 		return
 	}

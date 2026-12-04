@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -345,6 +346,87 @@ func TestSetupTokenNotConfigured(t *testing.T) {
 	}
 	if code := errorCode(t, rr); code != "setup_token_not_configured" {
 		t.Errorf("错误码 = %q，期望 setup_token_not_configured", code)
+	}
+}
+
+// TestSetupAcceptsBootstrapTokenFromSettings 断言 SETUP_TOKEN 未配置时，
+// /setup 接受系统设置里保存的初始化令牌（serv 首启生成、diting setup-token 打印的那个）。
+func TestSetupAcceptsBootstrapTokenFromSettings(t *testing.T) {
+	pool := testsupportPool(t)
+	cfg := testCfg()
+	cfg.SetupToken = ""
+	stored := "stored-bootstrap-token"
+
+	gin.SetMode(gin.TestMode)
+	e := &env{
+		pool: pool,
+		cfg:  cfg,
+		router: api.NewRouter(api.Deps{
+			Pool:           pool,
+			Cfg:            cfg,
+			Sessions:       auth.NewSessionManager(pool, cfg.SessionTTL),
+			Audit:          audit.New(pool),
+			BootstrapToken: func(ctx context.Context) string { return stored },
+		}),
+	}
+
+	// 令牌不匹配：拒绝，且错误码是「无效令牌」而不是「未配置令牌」。
+	wrong := e.do(t, http.MethodPost, "/api/v1/setup", map[string]any{
+		"username":        "admin",
+		"password":        testAdminPass,
+		"bootstrap_token": "wrong-token",
+	})
+	if wrong.Code != http.StatusForbidden {
+		t.Fatalf("错误令牌应返回 403，实际 HTTP %d（%s）", wrong.Code, wrong.Body.String())
+	}
+	if code := errorCode(t, wrong); code != "invalid_setup_token" {
+		t.Errorf("错误码 = %q，期望 invalid_setup_token", code)
+	}
+
+	// 令牌正确：初始化成功。
+	ok := e.do(t, http.MethodPost, "/api/v1/setup", map[string]any{
+		"username":        "admin",
+		"password":        testAdminPass,
+		"bootstrap_token": stored,
+	})
+	if ok.Code != http.StatusCreated {
+		t.Fatalf("库内令牌应通过初始化，实际 HTTP %d（%s）", ok.Code, ok.Body.String())
+	}
+}
+
+// TestSetupEnvTokenWinsOverStored 断言 SETUP_TOKEN 配置时以环境变量为准。
+func TestSetupEnvTokenWinsOverStored(t *testing.T) {
+	pool := testsupportPool(t)
+	cfg := testCfg()
+	cfg.SetupToken = testSetupToken
+
+	gin.SetMode(gin.TestMode)
+	e := &env{
+		pool: pool,
+		cfg:  cfg,
+		router: api.NewRouter(api.Deps{
+			Pool:           pool,
+			Cfg:            cfg,
+			Sessions:       auth.NewSessionManager(pool, cfg.SessionTTL),
+			Audit:          audit.New(pool),
+			BootstrapToken: func(ctx context.Context) string { return "stored-but-not-authoritative" },
+		}),
+	}
+
+	if rr := e.do(t, http.MethodPost, "/api/v1/setup", map[string]any{
+		"username":        "admin",
+		"password":        testAdminPass,
+		"bootstrap_token": "stored-but-not-authoritative",
+	}); rr.Code != http.StatusForbidden {
+		t.Fatalf("SETUP_TOKEN 配置时库内令牌不应生效，实际 HTTP %d（%s）", rr.Code, rr.Body.String())
+	}
+
+	if rr := e.do(t, http.MethodPost, "/api/v1/setup", map[string]any{
+		"username":        "admin",
+		"password":        testAdminPass,
+		"bootstrap_token": testSetupToken,
+	}); rr.Code != http.StatusCreated {
+		t.Fatalf("环境变量令牌应通过初始化，实际 HTTP %d（%s）", rr.Code, rr.Body.String())
 	}
 }
 

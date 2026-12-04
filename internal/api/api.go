@@ -5,6 +5,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"strings"
@@ -63,6 +64,12 @@ type Deps struct {
 	Sessions *auth.SessionManager
 	// Audit 是审计记录器。
 	Audit *audit.Recorder
+	// BootstrapToken 返回系统设置里保存的初始化令牌。
+	//
+	// 环境变量 SETUP_TOKEN 未配置时用它在 /setup 校验：serve 首次启动会在还没有
+	// 用户的情况下生成一个令牌存进 system_settings 并打印到日志，
+	// 之后可用 diting setup-token 再次打印。为 nil 时只认环境变量。
+	BootstrapToken func(ctx context.Context) string
 	// MCPHandler 是 MCP 端点处理器（可为 nil）。
 	//
 	// MCP 走独立端点 POST /mcp，不在 REST 前缀内；

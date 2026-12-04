@@ -43,6 +43,11 @@ const usageText = `谛听 diting —— 本地漏洞情报站
                     创建 MCP 访问令牌（明文只显示这一次）
   diting mcp-token list
                     列出 MCP 令牌（只显示前缀）
+  diting setup-token [--generate]
+                    打印初始化令牌（首次初始化用；留空时 serve 首启会自动生成）
+                    目标为远程数据库时必须显式加 --allow-remote
+  diting admin reset-password <用户名>
+                    本机破窗：重置指定用户密码并撤销其全部会话
 
 配置全部来自环境变量，参见 .env.example 与设计文档 §13。
 `
@@ -134,6 +139,12 @@ func run(args []string) error {
 			return err
 		}
 		return runMCPToken(fs.Args())
+	// setup-token 与 admin 都自带 flag 解析，直接把剩余参数交给它们；
+	// 外层再建一个不定义任何 flag 的 FlagSet 会把 --allow-remote 当成未定义参数报错。
+	case "setup-token":
+		return runSetupToken(args[1:])
+	case "admin":
+		return runAdmin(args[1:])
 	case "help", "-h", "--help":
 		fmt.Print(usageText)
 		return nil

@@ -10,6 +10,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/diting/diting/internal/api"
 	"github.com/diting/diting/internal/audit"
 	"github.com/diting/diting/internal/auth"
@@ -70,6 +72,13 @@ func runServe(allowRemote bool) error {
 	}
 	settingsSvc := settings.New(pool, encKey)
 
+	// 首次启动（库里还没有用户）且未用环境变量配置令牌时，生成一个存进
+	// system_settings 并打印到日志：README 承诺的行为，也让 `diting setup-token`
+	// 与 /api/v1/setup 用的是同一个令牌来源。
+	if err := bootstrapSetupToken(ctx, pool, cfg); err != nil {
+		return err
+	}
+
 	recorder := audit.New(pool)
 	sessions := auth.NewSessionManager(pool, cfg.SessionTTL)
 	searchSvc := search.New(pool)
@@ -84,10 +93,15 @@ func runServe(allowRemote bool) error {
 	})
 
 	router := api.NewRouter(api.Deps{
-		Pool:       pool,
-		Cfg:        cfg,
-		Sessions:   sessions,
-		Audit:      recorder,
+		Pool:     pool,
+		Cfg:      cfg,
+		Sessions: sessions,
+		Audit:    recorder,
+		// /setup 在 SETUP_TOKEN 未配置时要能读到系统设置里的令牌。
+		BootstrapToken: func(ctx context.Context) string {
+			token, _ := loadSetupToken(ctx, pool)
+			return token
+		},
 		MCPHandler: mcpHandler,
 	})
 
@@ -132,6 +146,36 @@ func runServe(allowRemote bool) error {
 		return fmt.Errorf("关闭 HTTP 服务失败：%w", err)
 	}
 	fmt.Println("已安全退出")
+	return nil
+}
+
+// bootstrapSetupToken 在首次启动时准备好初始化令牌。
+//
+// 三种情况：
+//   - 已经有用户：什么都不做（初始化是一次性的）；
+//   - SETUP_TOKEN 已配置：以环境变量为准，库里不再生成（避免两个令牌都能用）；
+//   - 都没有：生成一个存进 system_settings（AES-GCM 加密）并打印到日志。
+func bootstrapSetupToken(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config) error {
+	var users int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM users`).Scan(&users); err != nil {
+		return fmt.Errorf("检查初始化状态失败：%w", err)
+	}
+	if users > 0 {
+		return nil
+	}
+	if strings.TrimSpace(cfg.SetupToken) != "" {
+		logf("初始化令牌：来自环境变量 SETUP_TOKEN")
+		return nil
+	}
+	if token, err := loadSetupToken(ctx, pool); err == nil && token != "" {
+		logf("初始化令牌已存在（用 diting setup-token 打印）")
+		return nil
+	}
+	token, err := generateSetupToken(ctx, pool)
+	if err != nil {
+		return fmt.Errorf("生成初始化令牌失败：%w", err)
+	}
+	logf("初始化令牌（只打印这一次，之后用 diting setup-token 打印）：%s", token)
 	return nil
 }
 
