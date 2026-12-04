@@ -29,6 +29,7 @@
 - 代码注释与文档用中文；标识符用英文。
 - 产品名统一为 **谛听 / DiTing**：中文用"谛听"，英文与标识符用 `DiTing` / `diting`（模块路径 `github.com/diting/diting`、二进制 `bin/diting`、MCP `_meta` 前缀 `com.diting/`、Bearer realm `diting`）。
 - 仓库约定（AGENTS.md）：文档与注释用中文；`CHANGELOG.md` 与 `README.md` 必须随功能同步更新（Task 16 首次创建，版本号 v0.1.0）；涉及数据库结构/数据的变更只允许作用在本项目自己的开发库与临时测试库上，且不得擅自改动其它数据库。
+- 运行测试前必须加载仓库本地 `.env`：`set -a; . ./.env; set +a`（`DATABASE_URL` 等变量否则不在环境里，集成测试会 `t.Skip` —— **SKIP 不等于通过**，报告里必须区分 PASS 与 SKIP）；`.env` 不在 worktree 里时，从主工作区复制（`cp /home/sorc/workspaces/DiTing/.env .`）。
 - 每个任务只做它自己 `Files` 里列出的事，不顺手重构邻居。
 
 ---
