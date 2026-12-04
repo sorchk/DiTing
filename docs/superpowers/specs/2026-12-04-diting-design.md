@@ -97,6 +97,14 @@ Go + Gin；自研 Streamable HTTP MCP 对齐 2026-07-28；PostgreSQL + pgvector�
 - B 前后端分离双端口（3000 + 9191）：生产要两个进程加反代，还要处理跨域 Cookie 与多 origin 的 WebAuthn。与 D1 冲突。
 - C 前端 SSR：需要 Node 常驻进程，违背依赖极简。
 
+**数据库形态（2026-12-04 确定）**：使用项目自有的**远程 PostgreSQL 实例** `127.0.0.1:5436/diting`（账号 `diting`，口令写在仓库本地 `.env` 中，不提交）。因此：
+
+- **不再提供 docker compose / 容器编排**，仓库中的 `deploy/docker-compose.yml` 已删除；部署文档与运维流程都按「已有远程库」来写，不要出现 `docker compose up` 之类的步骤。
+- **本地开发用 `.env`**：复制 `.env.example` 为 `.env`，填入 `DATABASE_URL` 与 `OTP_ENCRYPTION_KEY` 等实际值；`.env` 不提交到仓库。`make test` 与 `make migrate` 会在 `.env` 存在时自动加载它。
+- **集成测试用独立 schema 隔离**：远程账号没有 CREATEDB 权限，无法建独立测试库，因此测试在应用库内建独立 schema `diting_test_<pid>_<unixnano>`，连接池 `search_path` 设为 `<schema>, public`，测试结束 `DROP SCHEMA ... CASCADE`。已知风险：`public` 必须留在 `search_path` 里才能解析 `pg_trgm` / `vector` 的扩展对象，因此测试代码**禁止硬编码 `public.` 前缀**，一律使用不带前缀的表名，让它落在测试 schema 中。
+- **扩展**：`pg_trgm` 是 trusted 扩展，账号可自行安装，统一装在 `public`；`vector` 需超级用户安装，由用户在 M2 之前手动安装，需要它的测试在扩展缺失时跳过。
+- **应用表暂不建到 `public`**：DDL 变更需用户审核后执行，等迁移全部写完再一次性创建；每次结构变更都要在 `docs/db/` 目录留一份与 Go 迁移同步的升级脚本。
+
 ### 4.2 MCP 兼容范围
 
 - **A（采用）只实现 2026-07-28（modern）**：无状态、每请求自带 `_meta`，与 PRD 目标一致。
@@ -149,7 +157,7 @@ AI Agent ──POST /mcp─────► │  ├─ /mcp       → mcp.Transp
                            │ service 层：search / etl / auth / audit      │
                            └──────┬──────────────────────────┬────────────┘
                                   │ pgxpool                  │ HTTP
-                     PostgreSQL 16 + pgvector        Embedding / Rerank
+                     PostgreSQL 18.3 + pgvector        Embedding / Rerank
                      （漏洞、认证、审计、队列）        （可选，本地 REST）
 ```
 
@@ -175,9 +183,11 @@ internal/mcp/                  jsonrpc 核心、transport、tools、meta
 internal/web/                  embed 前端产物
 migrations/                    顺序 SQL 迁移
 web/                           Next.js（output: 'export'）
-deploy/                        docker-compose.yml、示例 .env
+docs/db/                       数据库升级脚本（与 Go 迁移同步，按版本号命名）
 docs/                          PRD、本设计、部署文档
 ```
+
+> 注：原先的 `deploy/`（docker-compose.yml）已随「改用自有远程数据库」删除，不再提供容器编排。
 
 ## 6. 数据模型
 
@@ -758,7 +768,7 @@ WEBAUTHN_RP_ORIGIN=http://localhost:9191
 WEBAUTHN_RP_NAME=谛听
 
 # 数据库
-DATABASE_URL=postgres://diting:***@localhost:5432/diting
+DATABASE_URL=postgres://diting:***@127.0.0.1:5436/diting   # 项目自有远程实例；口令写在仓库本地 .env 中
 
 # 认证
 OTP_ENCRYPTION_KEY=<32字节 hex>            # AES-GCM
@@ -800,7 +810,7 @@ ETL_AVD_CRAWL_INTERVAL=24h
 ### M0 工程底座（PRD 未列，建议补入）
 
 - M0-01 `git init`、`.gitignore`、目录骨架、`Makefile`（build/test/lint/migrate）
-- M0-02 `deploy/docker-compose.yml`：PostgreSQL 16 + pgvector；示例 `.env`
+- M0-02 示例 `.env`（连接项目自有远程库 `127.0.0.1:5436/diting`）；**不再有 docker compose**
 - M0-03 配置加载与启动校验（必填项、密钥长度、`PUBLIC_ORIGIN` 与 WebAuthn 一致性）
 - M0-04 迁移执行器（顺序 SQL、事务、`schema_migrations`）
 - M0-05 CI：Go lint + test、前端 lint + build、Radix 依赖检查

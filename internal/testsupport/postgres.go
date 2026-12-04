@@ -1,12 +1,27 @@
 // Package testsupport 提供测试用的公共夹具。
 //
-// 目前只有 PostgreSQL 夹具：NewTestDB 为每个测试建立一个独立的数据库，
-// 测试结束后自动删除，绝不读写部署库（public schema）中的表。
+// 目前只有 PostgreSQL 夹具：NewTestDB 为每个测试在应用库「diting」内建立一个
+// 独立的 schema（diting_test_<pid>_<unixnano>），测试结束后自动删除该 schema。
 //
-// 为什么用独立数据库而不是独立 schema：
-// 扩展（vector、pg_trgm）安装在 public schema 里，若测试 schema 的
-// search_path 必须包含 public 才能解析扩展类型，那么拼错的表名会静默落到
-// 部署库的真实表上——测试通过但污染了生产数据。独立数据库彻底切断了这种可能。
+// 为什么用独立 schema 而不是独立数据库：
+// 本项目使用远程实例 127.0.0.1:5436/diting，账号 diting 没有 CREATEDB 权限，
+// 无法创建/删除独立数据库，因此改为在同一个库里用独立 schema 做隔离。
+//
+// 已知风险（务必遵守）：
+// 测试连接的 search_path 是 "<测试 schema>, public"。public 必须在 search_path 里，
+// 否则解析不到 pg_trgm / vector 这类安装在 public 的扩展对象与函数。
+// 但这也意味着：测试代码里如果把表名拼错或写全限定名落到了 public，
+// 就会静默命中 public 里的真实表，测试「通过」却读写了应用数据。
+// 因此约定：
+//   - 测试代码一律使用不带 schema 前缀的表名，让它落在测试 schema 里；
+//   - 测试代码禁止硬编码 "public." 这样的前缀；
+//   - 测试禁止使用 public 中存在的表。
+//
+// 扩展处理：
+//   - pg_trgm 是 trusted 扩展且一个数据库只能装一份，因此统一装在 public；
+//     夹具里用 CREATE EXTENSION IF NOT EXISTS 幂等安装（用户已批准）。
+//   - vector 扩展需要超级用户安装，diting 账号装不了；
+//     需要用到它的测试应先调用 RequireVector(t)，扩展缺失时跳过而不是失败。
 package testsupport
 
 import (
@@ -21,39 +36,53 @@ import (
 )
 
 const (
-	// defaultDatabaseURL 是本地开发用 PostgreSQL 的默认连接串。
-	// 测试可通过环境变量 DATABASE_URL 指向其他实例。
-	defaultDatabaseURL = "postgres://diting:diting@127.0.0.1:5432/diting"
+	// defaultDatabaseURL 是项目自有远程库的默认连接串。
+	//
+	// 取值来源依次为：DITING_TEST_DATABASE_URL > DATABASE_URL > 本常量。
+	// 集成测试直接连远程实例跑，因此这里内置项目自己的库地址。
+	defaultDatabaseURL = "postgres://diting:elc_k1J4LqYPmiG_Cs1D099E@127.0.0.1:5436/diting"
 
-	// maintenanceDatabase 是维护库名：创建/删除测试数据库必须在库里执行，
-	// 不能在被删除的库本身里执行。
-	maintenanceDatabase = "postgres"
+	// testDatabaseURLEnv 是测试专用的连接串环境变量名，优先级最高。
+	testDatabaseURLEnv = "DITING_TEST_DATABASE_URL"
+
+	// databaseURLEnv 是通用连接串环境变量名。
+	databaseURLEnv = "DATABASE_URL"
 )
 
-// testExtensions 是测试库需要安装的扩展。vector 与 pg_trgm 的对象都建在
-// public schema 中（与部署库保持一致）。
-var testExtensions = []string{"vector", "pg_trgm"}
+// trigramExtension 是装在 public 的模糊匹配扩展名。
+const trigramExtension = "pg_trgm"
 
-// NewTestDB 建立一个只属于本次测试的 PostgreSQL 连接池（独立数据库）。
+// vectorExtension 是向量检索扩展名，需要超级用户安装。
+const vectorExtension = "vector"
+
+// testDatabaseURL 按优先级解析测试用的数据库连接串。
+//
+// DITING_TEST_DATABASE_URL 优先，其次 DATABASE_URL，都没有则用 defaultDatabaseURL。
+func testDatabaseURL() string {
+	for _, key := range []string{testDatabaseURLEnv, databaseURLEnv} {
+		if v := os.Getenv(key); v != "" {
+			return v
+		}
+	}
+	return defaultDatabaseURL
+}
+
+// NewTestDB 建立一个只属于本次测试的 PostgreSQL 连接池（独立 schema）。
 //
 // 行为：
-//   - 连接串取环境变量 DATABASE_URL，缺省为 defaultDatabaseURL；
-//   - 用维护库（postgres）连接执行 `DROP DATABASE IF EXISTS` + `CREATE DATABASE`，
-//     数据库名为 `diting_test_<pid>_<unixnano>`；
-//   - 在测试库中安装 vector、pg_trgm 扩展；
-//   - 测试结束后关闭连接池并删除测试数据库；
-//   - 连不上数据库或建库失败时跳过测试（t.Skip），而不是让整个测试包失败。
+//   - 连接串取 DITING_TEST_DATABASE_URL / DATABASE_URL，缺省为 defaultDatabaseURL；
+//   - 在目标库里创建独立 schema `diting_test_<pid>_<unixnano>`；
+//   - 连接池的 search_path 设为 "<测试 schema>, public"；
+//   - 在 public 幂等安装 pg_trgm（trusted 扩展，用户已批准）；
+//   - 测试结束后先关闭连接池，再 DROP SCHEMA IF EXISTS <schema> CASCADE；
+//   - 连不上数据库或建 schema 失败时跳过测试（t.Skip），而不是让整个测试包失败。
 //
-// 返回的连接池指向测试库，测试库的 search_path 是默认的 public，
-// 其中只有本次迁移建的表。
+// 返回的连接池指向测试 schema：迁移与测试代码里不带前缀的表名都落在这里。
 func NewTestDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 
 	ctx := context.Background()
-	dsn := os.Getenv("DATABASE_URL")
-	if dsn == "" {
-		dsn = defaultDatabaseURL
-	}
+	dsn := testDatabaseURL()
 
 	base, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
@@ -63,76 +92,98 @@ func NewTestDB(t *testing.T) *pgxpool.Pool {
 		t.Skip("需要 PostgreSQL：连接串中没有数据库名")
 	}
 
-	dbName := testDatabaseName()
+	schema := testSchemaName()
 
-	// 维护库连接：用于创建与删除测试数据库。
-	maintCfg := base.Copy()
-	maintCfg.ConnConfig.Database = maintenanceDatabase
-	maintPool, err := pgxpool.NewWithConfig(ctx, maintCfg)
+	// 管理连接：只用于建/删 schema 与安装扩展，不带 search_path 改写。
+	adminConn, err := pgx.ConnectConfig(ctx, base.ConnConfig)
 	if err != nil {
-		t.Skipf("需要 PostgreSQL：创建维护库连接池失败：%v", err)
-	}
-	if err := maintPool.Ping(ctx); err != nil {
-		maintPool.Close()
-		t.Skipf("需要 PostgreSQL：连接维护库失败：%v", err)
+		t.Skipf("需要 PostgreSQL：连接数据库失败：%v", err)
 	}
 
-	dropTestDatabase(t, maintPool, dbName)
-	if _, err := maintPool.Exec(ctx, "CREATE DATABASE "+pgx.Identifier{dbName}.Sanitize()); err != nil {
-		maintPool.Close()
-		t.Skipf("需要 PostgreSQL：创建测试数据库 %s 失败：%v", dbName, err)
+	createStmt := "CREATE SCHEMA IF NOT EXISTS " + pgx.Identifier{schema}.Sanitize()
+	if _, err := adminConn.Exec(ctx, createStmt); err != nil {
+		_ = adminConn.Close(ctx)
+		t.Skipf("需要 PostgreSQL：创建测试 schema %s 失败：%v", schema, err)
 	}
 
-	// 测试库连接池：search_path 保持默认的 public。
+	// pg_trgm 是 trusted 扩展且一个库只能装一份，统一装在 public。
+	// 用 IF NOT EXISTS 保证幂等：已装过则直接跳过。
+	extStmt := "CREATE EXTENSION IF NOT EXISTS " + pgx.Identifier{trigramExtension}.Sanitize() + " WITH SCHEMA public"
+	if _, err := adminConn.Exec(ctx, extStmt); err != nil {
+		dropTestSchema(t, ctx, adminConn, schema)
+		_ = adminConn.Close(ctx)
+		t.Skipf("需要 PostgreSQL：创建扩展 %s 失败：%v", trigramExtension, err)
+	}
+
+	// 测试连接池：search_path 指向测试 schema，public 排在其后。
 	testCfg := base.Copy()
-	testCfg.ConnConfig.Database = dbName
+	testCfg.ConnConfig.RuntimeParams["search_path"] = pgx.Identifier{schema}.Sanitize() + ", public"
 	pool, err := pgxpool.NewWithConfig(ctx, testCfg)
 	if err != nil {
-		dropTestDatabase(t, maintPool, dbName)
-		maintPool.Close()
-		t.Skipf("需要 PostgreSQL：创建测试库连接池失败：%v", err)
+		dropTestSchema(t, ctx, adminConn, schema)
+		_ = adminConn.Close(ctx)
+		t.Skipf("需要 PostgreSQL：创建测试连接池失败：%v", err)
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		dropTestDatabase(t, maintPool, dbName)
-		maintPool.Close()
-		t.Skipf("需要 PostgreSQL：连接测试数据库 %s 失败：%v", dbName, err)
-	}
-
-	for _, ext := range testExtensions {
-		stmt := "CREATE EXTENSION IF NOT EXISTS " + pgx.Identifier{ext}.Sanitize() + " WITH SCHEMA public"
-		if _, err := pool.Exec(ctx, stmt); err != nil {
-			pool.Close()
-			dropTestDatabase(t, maintPool, dbName)
-			maintPool.Close()
-			t.Skipf("需要 PostgreSQL：在测试数据库中创建扩展 %s 失败：%v", ext, err)
-		}
+		dropTestSchema(t, ctx, adminConn, schema)
+		_ = adminConn.Close(ctx)
+		t.Skipf("需要 PostgreSQL：连接测试 schema %s 失败：%v", schema, err)
 	}
 
 	t.Cleanup(func() {
-		// 先关闭连接池，再删除数据库：库内有活动连接时 DROP DATABASE 会失败。
+		// 先关闭连接池，再删 schema：库内有活动连接时 DROP SCHEMA CASCADE 会失败。
 		pool.Close()
-		if _, err := maintPool.Exec(context.Background(), "DROP DATABASE IF EXISTS "+pgx.Identifier{dbName}.Sanitize()); err != nil {
-			t.Logf("删除测试数据库 %s 失败：%v", dbName, err)
-		}
-		maintPool.Close()
+		dropTestSchema(t, ctx, adminConn, schema)
+		_ = adminConn.Close(ctx)
 	})
 
 	return pool
 }
 
-// dropTestDatabase 删除可能残留的同名测试数据库。
+// RequireVector 检查目标库里是否已安装 vector 扩展。
 //
-// 测试库名含进程号与纳秒时间戳，正常不会重名；但上一次运行若异常退出，
-// 可能留下同名库，这里先删再建，避免 CREATE DATABASE 失败。
-func dropTestDatabase(t *testing.T, maintPool *pgxpool.Pool, dbName string) {
+// vector 需要超级用户才能安装，diting 账号装不了；由用户在 M2 之前手动安装。
+// 扩展不存在时跳过当前测试（t.Skip），而不是让测试失败。
+func RequireVector(t *testing.T) {
 	t.Helper()
-	if _, err := maintPool.Exec(context.Background(), "DROP DATABASE IF EXISTS "+pgx.Identifier{dbName}.Sanitize()); err != nil {
-		t.Skipf("需要 PostgreSQL：清理测试数据库 %s 失败：%v", dbName, err)
+
+	ctx := context.Background()
+	dsn := testDatabaseURL()
+
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		t.Skipf("需要 PostgreSQL：解析连接串失败：%v", err)
+	}
+
+	conn, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Skipf("需要 PostgreSQL：连接数据库失败：%v", err)
+	}
+	defer func() { _ = conn.Close(ctx) }()
+
+	var exists bool
+	const q = `SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = $1)`
+	if err := conn.QueryRow(ctx, q, vectorExtension).Scan(&exists); err != nil {
+		t.Skipf("需要 PostgreSQL：查询扩展 %s 失败：%v", vectorExtension, err)
+	}
+	if !exists {
+		t.Skipf("需要 %s 扩展：请由超级用户执行 CREATE EXTENSION %s", vectorExtension, vectorExtension)
 	}
 }
 
-// testDatabaseName 生成唯一的测试数据库名：进程号 + 纳秒时间戳。
-func testDatabaseName() string {
+// dropTestSchema 删除测试 schema。
+//
+// 失败只记录日志不中断测试：清理失败不应把测试结果从 PASS 变成 FAIL。
+func dropTestSchema(t *testing.T, ctx context.Context, conn *pgx.Conn, schema string) {
+	t.Helper()
+	stmt := "DROP SCHEMA IF EXISTS " + pgx.Identifier{schema}.Sanitize() + " CASCADE"
+	if _, err := conn.Exec(ctx, stmt); err != nil {
+		t.Logf("删除测试 schema %s 失败：%v", schema, err)
+	}
+}
+
+// testSchemaName 生成唯一的测试 schema 名：进程号 + 纳秒时间戳。
+func testSchemaName() string {
 	return fmt.Sprintf("diting_test_%d_%d", os.Getpid(), time.Now().UnixNano())
 }

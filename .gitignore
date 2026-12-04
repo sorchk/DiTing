@@ -9,3 +9,4 @@ web/out/
 .env
 dist/
 bin/
+docs/db.txt

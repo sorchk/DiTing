@@ -4,9 +4,9 @@
 
 **Goal:** 交付谛听 M1 后端：可运行的 Go 服务（单端口 9191），含 PostgreSQL 迁移、四个漏洞源的 ETL、归一化与合并、纯工程检索、密码认证与会话、系统设置、以及自研 MCP（2026-07-28）服务端。
 
-**Architecture:** 单进程单端口。`cmd/diting` 启动 Gin，`/api/v1/*` 走 REST handlers，`/mcp` 挂 `mcp.Handler`（实现 `http.Handler`，经 `gin.WrapH`），两者共用同一个 `search.Service` 与同一批 `internal/*` 领域服务。数据落 PostgreSQL 16 + pgvector，迁移为顺序 SQL 文件由进程启动时执行。
+**Architecture:** 单进程单端口。`cmd/diting` 启动 Gin，`/api/v1/*` 走 REST handlers，`/mcp` 挂 `mcp.Handler`（实现 `http.Handler`，经 `gin.WrapH`），两者共用同一个 `search.Service` 与同一批 `internal/*` 领域服务。数据落 PostgreSQL 18.3（远程实例）+ pgvector，迁移为顺序 SQL 文件由进程启动时执行。
 
-**Tech Stack:** Go 1.27（arm64）、Gin v1.10、pgx v5、golang.org/x/crypto（Argon2id）、golang.org/x/mod（semver）、PostgreSQL 16 + pgvector + pg_trgm。MCP 2026-07-28 **自研**，不使用官方 SDK。
+**Tech Stack:** Go 1.27（arm64）、Gin v1.10、pgx v5、golang.org/x/crypto（Argon2id）、golang.org/x/mod（semver）、PostgreSQL 18.3 + pgvector + pg_trgm。MCP 2026-07-28 **自研**，不使用官方 SDK。
 
 **Spec:** `docs/superpowers/specs/2026-12-04-diting-design.md`（PRD：`docs/DiTing-PRD.md`）
 
@@ -16,8 +16,11 @@
 
 - 模块路径固定为 `github.com/diting/diting`。
 - Go 工具链在仓库内：`.toolchain/go`，每个 shell 先 `source .toolchain/env.sh`（提供 `PATH`、`GOPATH`、`GOMODCACHE`、`GOCACHE`）。Go 版本 1.27.4 linux/arm64。
-- 数据库：docker 容器 `diting-postgres`（`pgvector/pgvector:pg16`），`DATABASE_URL=postgres://diting:diting@127.0.0.1:5432/diting`。容器已启动并已建 `vector` + `pg_trgm` 扩展。
-- 集成测试一律用 `internal/testsupport` 在**独立数据库**（同一 PostgreSQL 实例内的 `diting_test_<随机>`）中跑，测试结束 drop database；不得污染应用库 `diting` 的 `public` schema。
+- 数据库：使用项目自有**远程实例** `127.0.0.1:5436/diting`（账号 `diting`，口令见仓库本地 `.env`，不提交）。PostgreSQL 18.3。**不使用任何容器**：仓库不再提供 `deploy/docker-compose.yml`，也不得自行启动容器或本地数据库服务。
+- 远程账号权限：`diting` **无 CREATEDB、无 superuser**；`pg_trgm` 是 trusted 扩展、已批准装到 `public`；`vector` 扩展该账号装不了，由用户在 M2 之前手动安装。
+- 集成测试一律用 `internal/testsupport` 在应用库 `diting` 内用**独立 schema** 隔离（`diting_test_<pid>_<unixnano>`），连接池 `search_path` 设为 `<schema>, public`；测试结束 `DROP SCHEMA ... CASCADE`。不得在 `public` schema 建表，也不得执行 `diting migrate`（应用表等迁移全部写完后再一次性建）。
+- **已知风险**：`search_path` 含 `public`，测试代码里拼错的表名会静默落到 `public` 的真实表上。测试代码一律使用不带 schema 前缀的表名，禁止硬编码 `public.` 前缀，禁止使用 `public` 中已存在的表。
+- 数据库 DDL 需经用户审核后执行；数据库结构变更必须在 `docs/db/` 目录生成同版本号的升级脚本（格式 `年-月-日-v当前版本号-功能名.sql`），并与 Go 迁移 `internal/store/migrations/*.sql` 保持同步。
 - 依赖上限：本计划只允许 `github.com/gin-gonic/gin`、`github.com/jackc/pgx/v5`、`golang.org/x/crypto`、`golang.org/x/mod` 及其传递依赖。**禁止**引入 JWT 库（`golang-jwt/jwt/v5` 已从 PRD 移除）。
 - MCP 实现 2026-07-28 规范，**不实现** legacy `initialize` 兼容层（见 spec D3）。
 - MCP 认证用独立静态 Bearer Token（DB 管理、SHA-256 哈希），**不签发 JWT**；401 响应必须带 `WWW-Authenticate: Bearer realm="diting", error="invalid_token"`，且**不得**带 `resource_metadata`。
@@ -48,12 +51,12 @@
 go.mod / go.sum                       模块与依赖
 Makefile                              build / test / lint / migrate / bench 目标
 .env.example                          全部配置项示例（与 spec §13 一致）
-deploy/docker-compose.yml             PostgreSQL 16 + pgvector
+.env                                  本地实际配置（不提交，已在 .gitignore 中）
 cmd/diting/main.go                   入口：serve / migrate 子命令
 internal/config/config.go             配置加载与校验
 internal/store/store.go               pgxpool 连接
 internal/store/migrate.go             迁移执行器（embed FS + schema_migrations）
-internal/testsupport/postgres.go      集成测试的独立数据库夹具
+internal/testsupport/postgres.go      集成测试的独立 schema 夹具
 internal/domain/domain.go             领域模型
 internal/domain/ids.go                primary_id 回退链
 internal/etl/adapter.go               SourceAdapter / Cursor / Batch
@@ -91,12 +94,14 @@ docs/superpowers/plans/               本计划
 
 ---
 
-### Task 1: 工程底座——模块、配置、Makefile、compose
+### Task 1: 工程底座——模块、配置、Makefile
 
 **Files:**
-- Create: `go.mod`, `Makefile`, `.env.example`, `deploy/docker-compose.yml`, `.gitignore` 追加
+- Create: `go.mod`, `Makefile`, `.env.example`, `.gitignore` 追加
 - Create: `internal/config/config.go`, `internal/config/config_test.go`
 - Create: `cmd/diting/main.go`
+
+> 说明：原计划的 `deploy/docker-compose.yml` 已在 Task 2b 删除——项目改用自有远程数据库，不再提供容器编排。
 
 **Interfaces:**
 - Consumes: spec §13 配置清单
@@ -170,15 +175,15 @@ Expected: FAIL —— `undefined: LoadFromEnv`
 
 `main()` 目前只支持两个子命令：`serve`（打印将要使用的配置摘要后退出，标注 "not implemented yet"）与 `migrate`（调用 `store.Migrate`，Task 2 补）。参数解析用标准库 `flag`。`serve` 打印时**不得**打印 `OTP_ENCRYPTION_KEY` / `EMBEDDING_API_KEY` / `RERANK_API_KEY` 的值（只打印是否已配置）。
 
-- [ ] **Step 5: 写 `Makefile` / `.env.example` / `deploy/docker-compose.yml` / `.gitignore`**
+- [ ] **Step 5: 写 `Makefile` / `.env.example` / `.gitignore`**
 
-`Makefile` 目标：`build`（`go build -o bin/diting ./cmd/diting`）、`test`（`go test ./...`）、`lint`（`gofmt -l .` + `go vet ./...`）、`migrate`（`go run ./cmd/diting migrate`）、`bench`（`go test ./internal/search -run TestSearchP95 -bench=. -benchtime=1x`）。
+`Makefile` 目标：`build`（`go build -o bin/diting ./cmd/diting`）、`test`（`go test ./...`）、`lint`（`gofmt -l .` + `go vet ./...`）、`migrate`（`go run ./cmd/diting migrate`）、`bench`（`go test ./internal/search -run TestSearchP95 -bench=. -benchtime=1x`）。`test` 与 `migrate` 在存在 `.env` 时加载它（`set -a; [ ! -f .env ] || . ./.env; set +a; ...`）。
 
-`.env.example` 与 spec §13 的配置清单逐项对应（键名完全一致），每项带注释。
+`.env.example` 与 spec §13 的配置清单逐项对应（键名完全一致），每项带注释。`DATABASE_URL` 默认写远程实例地址并把口令留成占位符。
 
-`deploy/docker-compose.yml`：`services.pg` = `pgvector/pgvector:pg16`，端口 `5432:5432`，环境变量 `POSTGRES_USER/PASSWORD/DB=diting`，`volumes: [pgdata:/var/lib/postgresql/data]`，`healthcheck` 用 `pg_isready`。
+`.gitignore` 追加：`.env`、`bin/`、`dist/`、`web/out/`、`web/.next/`、`web/node_modules/`、`*.log`、`docs/db.txt`。
 
-`.gitignore` 追加：`.env`、`bin/`、`dist/`、`web/out/`、`web/.next/`、`web/node_modules/`、`*.log`。
+> 原计划的 `deploy/docker-compose.yml` 已在 Task 2b 删除（改用自有远程数据库，不再提供容器编排）。
 
 - [ ] **Step 6: 运行测试确认通过**
 
@@ -187,7 +192,7 @@ Expected: 测试 PASS；`gofmt -l` 无输出。
 
 - [ ] **Step 7: 初始化 Go 模块并提交**
 
-Run: `source .toolchain/env.sh && go mod init github.com/diting/diting && go mod tidy && git add -A && git commit -m "feat: 工程底座——模块、配置加载与校验、Makefile 与 compose"`
+Run: `source .toolchain/env.sh && go mod init github.com/diting/diting && go mod tidy && git add -A && git commit -m "feat: 工程底座——模块、配置加载与校验与 Makefile"`
 Expected: 提交成功。
 
 ---
@@ -210,7 +215,8 @@ Expected: 提交成功。
   ```
   ```go
   package testsupport
-  func NewTestDB(t *testing.T) *pgxpool.Pool  // 建独立数据库并在其中跑迁移，测试结束自动 drop database
+  func NewTestDB(t *testing.T) *pgxpool.Pool  // 建独立 schema 并在其中跑迁移，测试结束自动 drop schema
+  func RequireVector(t *testing.T)            // vector 扩展缺失时 t.Skip
   ```
   迁移记录表：`schema_migrations(version TEXT PRIMARY KEY, checksum TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`。
 
@@ -240,9 +246,9 @@ Expected: FAIL —— `undefined: testsupport.NewTestDB` / `undefined: Migrate`
 
 - [ ] **Step 3: 实现 `internal/testsupport/postgres.go`**
 
-`NewTestDB` 行为：从环境变量 `DATABASE_URL` 读取（缺省 `postgres://diting:diting@127.0.0.1:5432/diting`）；若不可连接则 `t.Skip("需要 PostgreSQL")`；**在同一个 PostgreSQL 实例内新建独立数据库** `diting_test_<pid>_<unixnano>`（用维护库 `postgres` 连上去执行 `DROP DATABASE IF EXISTS` + `CREATE DATABASE`），再连到该测试库，在其中 `CREATE EXTENSION IF NOT EXISTS vector` 与 `CREATE EXTENSION IF NOT EXISTS pg_trgm`（扩展只装在这个测试库里），随后在测试库上跑迁移；`t.Cleanup` 里先关 pool 再 `DROP DATABASE`。
+`NewTestDB` 行为：连接串取环境变量 `DITING_TEST_DATABASE_URL`（其次 `DATABASE_URL`），缺省 `postgres://diting:elc_k1J4LqYPmiG_Cs1D099E@127.0.0.1:5436/diting`；若不可连接则 `t.Skip("需要 PostgreSQL")`；**在应用库 diting 内新建独立 schema** `diting_test_<pid>_<unixnano>`（`CREATE SCHEMA`），连接池的 `search_path` 设为 `"<schema>, public"`；在 `public` 幂等安装 `pg_trgm`（trusted 扩展、用户已批准）；`vector` 该账号装不了，需要它的测试先调 `RequireVector(t)`，扩展缺失时 `t.Skip`；`t.Cleanup` 里先关 pool 再 `DROP SCHEMA IF EXISTS <schema> CASCADE`。
 
-**为什么用独立数据库而不是独立 schema**（评审裁定）：schema 隔离下 `search_path` 必须含 `public` 才能解析 `vector`/`pg_trgm` 类型，于是表名拼错会静默落到应用库的 `public` 表上（评审 Task 2 发现的真实风险）。独立数据库让测试与 `public` 完全隔离，扩展也只需装一次且不会在 `DROP SCHEMA CASCADE` 时被连带删除。
+**为什么用独立 schema 而不是独立数据库**：远程账号 `diting` 没有 CREATEDB 权限，无法建独立数据库，只能在同一个库里用独立 schema 隔离。扩展装在 `public`（一个库只能装一份），因此 `search_path` 必须含 `public` 才能解析 `vector`/`pg_trgm` 的类型与函数——代价是拼错的表名会静默落到 `public` 的真实表上。**因此测试代码一律使用不带 schema 前缀的表名，禁止硬编码 `public.` 前缀，禁止使用 `public` 中已存在的表。**
 
 **注意**：迁移文件里创建扩展时必须写 `CREATE EXTENSION IF NOT EXISTS <ext> WITH SCHEMA public;`（显式指定 schema），避免扩展被装进 `search_path` 的第一个 schema。
 
@@ -326,12 +332,16 @@ Expected: FAIL —— 表不存在
 
 **不要**建 `embedding` / `embedding_model` / `embedded_at` 三列（M2 才建）。
 
-- [ ] **Step 4: 运行测试确认通过**
+- [ ] **Step 4: 把 0002/0003 的 DDL 同步进 `docs/db/` 升级脚本**
+
+按 AGENTS.md §4 的约定，把 `0002_vulnerabilities.sql` 与 `0003_etl_settings.sql` 的 DDL 追加到 `docs/db/26-12-04-v0.1.0-init-schema.sql`（或新建 `docs/db/26-12-04-v0.1.0-*-*.sql`），保持两边一致。建表/建索引写成 `IF NOT EXISTS` 以便重复执行；`schema_migrations` 的记录仍由迁移器维护。
+
+- [ ] **Step 5: 运行测试确认通过**
 
 Run: `source .toolchain/env.sh && go test ./internal/store/`
 Expected: 全部 PASS
 
-- [ ] **Step 5: 提交**
+- [ ] **Step 6: 提交**
 
 Run: `git add -A && git commit -m "feat: 漏洞侧与 ETL/设置表迁移"`
 Expected: 提交成功。
@@ -985,7 +995,7 @@ Expected: 提交成功。
 
 - [ ] **Step 1: 写失败的测试**
 
-`service_test.go`（集成测试，用 testsupport 独立数据库）：
+`service_test.go`（集成测试，用 testsupport 独立 schema）：
 
 ```go
 func TestSearch_BySoftwareNameAndVersion(t *testing.T) {
@@ -1509,7 +1519,7 @@ Expected: FAIL（若前面任务未完成会 panic/失败，按报错定位修�
 
 - [ ] **Step 4: 写 `README.md`、`CHANGELOG.md` 与 `docs/README-dev.md`**
 
-README.md：项目简介、架构图（抄 spec §5）、依赖（Go 1.27、PostgreSQL 16+pgvector）、快速开始（`docker compose -f deploy/docker-compose.yml up -d` → `make migrate` → `make build` → `./bin/diting serve`）、默认端口 9191、bootstrap token 用法。
+README.md：项目简介、架构图（抄 spec §5）、依赖（Go 1.27、PostgreSQL 18.3 + pgvector）、快速开始（复制 `.env.example` 为 `.env` 并填入远程库连接串 → `make migrate` → `make build` → `./bin/diting serve`）、默认端口 9191、bootstrap token 用法。**不再写 `docker compose` 步骤**：项目使用自有远程数据库，不提供容器编排。
 
 CHANGELOG.md：按仓库约定（AGENTS.md §6）用 markdown 维护，格式为：
 

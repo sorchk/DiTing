@@ -8,8 +8,10 @@ build:
 	go build -o $(BIN) $(PKG)
 
 ## test: 运行全部单元测试
+# 存在 .env 时加载它（set -a 把变量导出给子进程；[ ! -f .env ] || . ./.env 在
+# .env 不存在时返回 0，不会在 set -e 场景下中断）。
 test:
-	go test ./...
+	@set -a; [ ! -f .env ] || . ./.env; set +a; go test ./...
 
 ## lint: 格式检查（gofmt）与静态检查（go vet）
 # .toolchain 内是内置的 Go 工具链源码，不属于本项目，不参与格式检查。
@@ -24,7 +26,7 @@ lint:
 
 ## migrate: 执行数据库迁移
 migrate:
-	go run $(PKG) migrate
+	@set -a; [ ! -f .env ] || . ./.env; set +a; go run $(PKG) migrate
 
 ## bench: 运行检索性能基准（需要 internal/search 落地后才有意义）
 bench:
