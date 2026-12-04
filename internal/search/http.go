@@ -1,0 +1,71 @@
+package search
+
+import (
+	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+// 查询参数名（REST 与 MCP 共用同一套语义）。
+const (
+	ParamSoftwareName     = "software_name"
+	ParamVersion          = "version"
+	ParamKeyword          = "keyword"
+	ParamSort             = "sort"
+	ParamPage             = "page"
+	ParamPageSize         = "page_size"
+	ParamIncludeWithdrawn = "include_withdrawn"
+)
+
+// ParseQuery 从 URL 查询参数解析出检索条件。
+//
+// 参数名与 MCP 工具的入参同名，便于 REST 与 MCP 行为一致。
+// 未识别的排序值一律回落到默认排序，不报错。
+func ParseQuery(values url.Values) (Query, error) {
+	q := Query{
+		SoftwareName:     strings.TrimSpace(values.Get(ParamSoftwareName)),
+		Version:          strings.TrimSpace(values.Get(ParamVersion)),
+		Keyword:          strings.TrimSpace(values.Get(ParamKeyword)),
+		Sort:             strings.TrimSpace(values.Get(ParamSort)),
+		IncludeWithdrawn: parseBool(values.Get(ParamIncludeWithdrawn)),
+	}
+	if raw := strings.TrimSpace(values.Get(ParamPage)); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			return Query{}, fmt.Errorf("page 不是合法的整数：%q", raw)
+		}
+		q.Page = n
+	}
+	if raw := strings.TrimSpace(values.Get(ParamPageSize)); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			return Query{}, fmt.Errorf("page_size 不是合法的整数：%q", raw)
+		}
+		q.PageSize = n
+	}
+	if err := q.Validate(); err != nil {
+		return Query{}, err
+	}
+	return q, nil
+}
+
+// Validate 校验查询条件。软件名与关键词至少有一个。
+func (q Query) Validate() error {
+	if strings.TrimSpace(q.SoftwareName) == "" && strings.TrimSpace(q.Keyword) == "" {
+		return ErrEmptyQuery
+	}
+	return nil
+}
+
+// parseBool 解析查询参数里的布尔值。
+//
+// 只认 "1"、"true"、"yes"、"on"（不区分大小写）为真；其余一律为假，
+// 避免把 "0" 之类的值误判成真。
+func parseBool(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
