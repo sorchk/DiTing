@@ -924,6 +924,18 @@ Expected: 提交成功。
   ```
   `BucketURL` 默认 `https://storage.googleapis.com/osv-vulnerabilities`；每个生态取 `<BucketURL>/<ecosystem>/all.zip`；`Ecosystems` 来自 `ETL_OSV_ECOSYSTEMS`（默认六生态）。
 
+**强制约束（2026-12-04 实测 + 附录 A.3 订正）**
+1. **生态包 URL 实测可用**：`https://storage.googleapis.com/osv-vulnerabilities/<生态>/all.zip` 与 `https://osv-vulnerabilities.storage.googleapis.com/<生态>/all.zip` 两种写法都返回 200 `application/zip`；实测大小 npm 223.3 MB / PyPI 38.5 MB / Go 13.2 MB / Maven 10.6 MB / Debian 90.3 MB / Alpine 10.2 MB（六生态合计约 386 MB）。**不要**依赖桶根目录列表（实测返回 XML 且前缀解析为空）。
+2. **批量包是全量快照，没有增量接口** → 用 `ETag` + `If-None-Match`（无 ETag 则 `Last-Modified` + `If-Modified-Since`）做 304 短路：命中 304 时返回空批次并保留 `Cursor.Token`（ETag）；`Next.Extra` 只合并不清空。
+3. **身份口径**：`id`（如 `GHSA-jfh8-c2jp-5v3q`）→ `SourceID`；`primary_id` 取 **首个 CVE 别名**（`aliases` 里形如 `CVE-…` 的项，规范化后写 `domain.NormalizePrimaryID`），**没有 CVE 别名时才回落用自身 id**（GHSA-/OSV-/生态编号本身也是全局唯一公开编号，符合"适配器契约"）。其余别名转成参考链接（如 `https://nvd.nist.gov/vuln/detail/<CVE>`）写进 `RefURLs`，供 ETL 的 referenced 通道做跨源合并。
+4. **severity**：优先 `database_specific.severity`（**大写**，经 `domain.NormalizeSeverity`）；`severity[]` 只有**向量串没有数值分数** → 用 `internal/cvss` 的向量计算器补出 base score 与向量串（`severity[].type` 为 `CVSS_V3`/`CVSS_V4`）。
+5. **评级映射（按 CVSS v3 分数区间，原计划映射有误，2026-12-04 订正）**：0.0 → `unknown`（domain 无 none 档）、0.1–3.9 → `low`、4.0–6.9 → `medium`、7.0–8.9 → `high`、9.0–10.0 → `critical`。**不得**把 0.0 映射成 `low`。
+6. **ranges 语义**：实测 `ranges[].type` 为 **`ECOSYSTEM`**（另有 `SEMVER` / `GIT`）→ `ECOSYSTEM` 与 `SEMVER` 映射为 `range_kind="semver"`（events 的 `introduced`/`fixed`/`last_affected` → `version_start`/`version_end`/`last_affected`）；**`GIT` 区间不做版本过滤**（`range_kind="unknown"`）。`ranges` 缺失时才用 `versions[]` 逐条生成 `version_exact`。
+7. **状态**：`withdrawn` 非空 → `status="withdrawn"`；否则 `active`（交 `domain.NormalizeStatus`）。
+8. **CWE**：只取 `database_specific.cwe_ids[]`（形如 `CWE-20`），不解析 `details` 正文。
+9. **HTTP 纪律**：客户端必须设 `Timeout`（默认 60s）与 UA；单生态下载/解析失败 → **跳过该生态**并计入 `Next.Extra["failed_ids"]`/`["skipped_count"]`，不得中断其它生态；zip 内单条 JSON 解析失败 → 跳过该条。
+10. **产品归一**：`package.name` → product（经 `domain.NormalizeProduct`）、`package.ecosystem` → `Ecosystem`；vendor 无来源 → 留空字符串（**不得**写 NULL，唯一键含 vendor）。
+
 - [ ] **Step 1: 写失败的测试**
 
 ```go
@@ -941,6 +953,18 @@ func TestFetch_MultipleEcosystems(t *testing.T) {
 func TestFetch_SkipsEmptyEcosystem(t *testing.T) {
     // 某生态 404 → 跳过该生态，不影响其它生态
 }
+func TestFetch_PrimaryIDPrefersCVEAlias(t *testing.T) {
+    // aliases 含 CVE-2024-0001 → primary_id 归一为 CVE-2024-0001；无别名时回落自身 id
+}
+func TestFetch_ETagNotModifiedReturnsEmpty(t *testing.T) {
+    // 304 → 空批次且 Cursor.Token 保留
+}
+func TestParseOSV_RangesTypeEcosystem(t *testing.T) {
+    // ranges[].type=="ECOSYSTEM" → range_kind="semver"；type=="GIT" → range_kind="unknown"
+}
+func TestParseV3Vector_SeverityBands(t *testing.T) {
+    // 0.0→unknown、0.1→low、4.0→medium、7.0→high、9.8→critical
+}
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
@@ -956,7 +980,7 @@ Expected: FAIL
 
 - [ ] **Step 4: 实现 `internal/cvss/parse.go` + 测试**
 
-`func ParseV3Vector(vector string) (score float64, severity string, err error)`：解析 `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H`，按标准公式计算 base score，映射 severity 字符串（`NONE`→`low`，`LOW`→`medium`，`HIGH`→`high`，`CRITICAL`→`critical`）。测试至少覆盖：全 HIGH 的经典向量 → 9.8；`AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N` → 0.0 且 severity `none`。
+`func ParseV3Vector(vector string) (score float64, severity string, err error)`：解析 `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H`，按标准公式计算 base score，并按**分数区间**映射 severity（0.0 → `unknown`、0.1–3.9 → `low`、4.0–6.9 → `medium`、7.0–8.9 → `high`、9.0–10.0 → `critical`；**0.0 不是 low** —— 2026-12-04 订正原计划的错误映射）。测试至少覆盖：全 HIGH 的经典向量 → 9.8 且 severity `critical`；`AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N` → 0.0 且 severity `unknown`；4.0 → `medium`；0.1 → `low`。
 
 - [ ] **Step 5: 运行测试确认通过**
 
