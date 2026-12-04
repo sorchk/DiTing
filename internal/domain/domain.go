@@ -36,6 +36,19 @@ const (
 	StatusRejected Status = "rejected"
 )
 
+// RangeKind 表示受影响产品的版本区间语义，取值与数据库 CHECK 约束
+// ('semver','cpe','unknown') 保持一致。
+type RangeKind string
+
+const (
+	// RangeKindSemver 语义化版本区间（>= start 且 < end）。
+	RangeKindSemver RangeKind = "semver"
+	// RangeKindCPE CPE 区间（点分段比较）。
+	RangeKindCPE RangeKind = "cpe"
+	// RangeKindUnknown 版本信息不足，不做版本过滤。
+	RangeKindUnknown RangeKind = "unknown"
+)
+
 // Rank 返回严重等级的比较权重，数值越大越严重：
 // critical(5) > high(4) > medium(3) > low(2) > unknown(1)，空串为 0。
 //

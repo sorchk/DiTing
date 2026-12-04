@@ -192,3 +192,24 @@ func EnsureVersionRangeRaw(p AffectedProduct) AffectedProduct {
 	}
 	return p
 }
+
+// NormalizeRangeKind 归一化版本区间语义：
+// 去除首尾空白并转小写；合法值为 semver / cpe / unknown，
+// 其它取值（含空串与 "weird" 之类脏值）一律回落为 unknown。
+//
+// 数据库列 affected_products.range_kind 的 CHECK 约束只允许
+// ('semver','cpe','unknown')，因此适配器落库前必须调用本函数。
+//
+// 归一为小写还有一处语义原因：internal/version 只把精确的
+// "semver" / "cpe" 当作已知区间语义，"SemVer" 这类大小写混写
+// 会被判为版本信息不足（不过滤）。宁可不过滤，也不要误过滤。
+func NormalizeRangeKind(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case string(RangeKindSemver):
+		return string(RangeKindSemver)
+	case string(RangeKindCPE):
+		return string(RangeKindCPE)
+	default:
+		return string(RangeKindUnknown)
+	}
+}
