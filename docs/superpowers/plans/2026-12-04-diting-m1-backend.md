@@ -947,6 +947,9 @@ Expected: 提交成功。
 2. **批量包是全量快照，没有增量接口** → 用 `ETag` + `If-None-Match`（无 ETag 则 `Last-Modified` + `If-Modified-Since`）做 304 短路：命中 304 时返回空批次并保留 `Cursor.Token`（ETag）；`Next.Extra` 只合并不清空。
 3. **身份口径**：`id`（如 `GHSA-jfh8-c2jp-5v3q`）→ `SourceID`；`primary_id` 取 **首个 CVE 别名**（`aliases` 里形如 `CVE-…` 的项，规范化后写 `domain.NormalizePrimaryID`），**没有 CVE 别名时才回落用自身 id**（GHSA-/OSV-/生态编号本身也是全局唯一公开编号，符合"适配器契约"）。其余别名转成参考链接（如 `https://nvd.nist.gov/vuln/detail/<CVE>`）写进 `RefURLs`，供 ETL 的 referenced 通道做跨源合并。
 4. **severity**：优先 `database_specific.severity`（**大写**，经 `domain.NormalizeSeverity`）；`severity[]` 只有**向量串没有数值分数** → 用 `internal/cvss` 的向量计算器补出 base score 与向量串（`severity[].type` 为 `CVSS_V3`/`CVSS_V4`）。
+   - **`internal/cvss` 只实现 CVSS v3.x 的 base score 计算**（AV/AC/PR/UI/S/C/I/A 的标准公式 + roundup1）。
+   - **`CVSS_V4` 向量串只保留原串，不计算分数**（v4 的 base score 由机器学习模型给出，无标准闭式公式）→ v4 记录的分数留空、severity 由 `database_specific.severity` 决定；两者都没有时 severity 为 `unknown`。
+   - 向量串里的 `Temporal`/`Environmental` 指标组不参与 base score（只取 Base 组的 8 个指标）；缺 Base 组必需指标 → 解析失败，该向量不产出分数（不得臆造 0 分）。
 5. **评级映射（按 CVSS v3 分数区间，原计划映射有误，2026-12-04 订正）**：0.0 → `unknown`（domain 无 none 档）、0.1–3.9 → `low`、4.0–6.9 → `medium`、7.0–8.9 → `high`、9.0–10.0 → `critical`。**不得**把 0.0 映射成 `low`。
 6. **ranges 语义**：实测 `ranges[].type` 为 **`ECOSYSTEM`**（另有 `SEMVER` / `GIT`）→ `ECOSYSTEM` 与 `SEMVER` 映射为 `range_kind="semver"`（events 的 `introduced`/`fixed`/`last_affected` → `version_start`/`version_end`/`last_affected`）；**`GIT` 区间不做版本过滤**（`range_kind="unknown"`）。`ranges` 缺失时才用 `versions[]` 逐条生成 `version_exact`。
 7. **状态**：`withdrawn` 非空 → `status="withdrawn"`；否则 `active`（交 `domain.NormalizeStatus`）。
