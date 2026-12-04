@@ -434,8 +434,10 @@ CREATE INDEX idx_embedding_jobs_pending ON embedding_jobs(status, id) WHERE stat
 - 归一化：trim、去掉前导 `v`；按 `range_kind` 选择比较器。
 - `semver`：用 `golang.org/x/mod/semver`；区间语义为 `>= start` 且 `< end`（`version_end_inclusive` 为真时 `<=`）；`last_affected` 视为 `<= last`。
 - `cpe`：按 `versionStartIncluding/Excluding`、`versionEndIncluding/Excluding` 做点分段比较（数值段按数值、其余按字典序）。
-- `version_exact` 命中 → `version_match = exact`。
-- 查询版本无法解析，或记录 `range_kind = unknown` → 不做版本过滤，返回 `version_match = unknown`，前端提示"版本未能校验"。
+- `version_exact` 命中 → `version_match = exact`；**精确匹配优先于区间判定**（记录同时有 `version_exact` 与区间时先看精确值）。
+- 查询版本无法解析 → 不做版本过滤，返回 `version_match = unknown`，前端提示"版本未能校验"。
+- 记录 `range_kind = unknown` **且不存在 `version_exact`** → 不做版本过滤，返回 `version_match = unknown`。
+- **`version_exact` 的比较口径与区间路径一致**：两端都能规范化成 semver 时按 semver 比较（预发布排在正式版之前），否则按点分段比较（数值段按数值、其余按字典序）——因此 `1.2` 与 `1.2.0` 视为同一版本，不会因写法差异误过滤掉真正受影响的产品。
 - **版本匹配结果的消费方式（2026-12-04 裁定）**：检索层必须**按 `version_match` 取值分派**，不能只看布尔命中：`exact`/`range` 命中并保留；`none` 明确不命中 → **过滤掉**；`unknown` 版本信息不足 → **不得过滤**。
 - **"不可解析"的判定从严**：空串、纯空白、首段非纯数字（如 `abc123`）、含通配符（`*`/`x`）的版本串都算不可解析 → `unknown`（不过滤）。规范 semver 预发布（如 `1.2.3-rc1`）**不算不可解析**，按 semver 语义精确比较。
 - **`last_affected`**：视为 `<= last` 的**含端点**上界（对应 `affected_products.last_affected` 列）；与 `version_end` 同时存在时取更严格的一个。
