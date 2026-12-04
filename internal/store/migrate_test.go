@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -175,11 +177,16 @@ func TestMigrate_CreatesEtlAndSettingsTables(t *testing.T) {
 	}
 }
 
-// TestMigrate_CheckConstraints 断言枚举型字段的 CHECK 约束都已建立。
+// TestMigrate_CheckConstraints 断言枚举型字段的 CHECK 约束都已建立，
+// 且**允许值集合完全一致**（不是只看约束里是否出现列名）。
 //
-// 覆盖的 6 条 CHECK：users.role、vulnerabilities.severity、vulnerabilities.status、
-// affected_products.range_kind、embedding_jobs.status、export_templates.format。
-// 约束定义里会带上被约束的列名与允许值，因此按列名关键字匹配即可定位到对应约束。
+// 允许值取自设计文档与迁移 DDL：
+//   - users.role（迁移 0001）：admin / user
+//   - vulnerabilities.severity（§6.2）：critical / high / medium / low / unknown
+//   - vulnerabilities.status（§6.2）：active / withdrawn / rejected
+//   - affected_products.range_kind（§6.2）：semver / cpe / unknown
+//   - embedding_jobs.status（§6.3）：pending / processing / done / failed
+//   - export_templates.format（§6.7）：csv / xlsx
 func TestMigrate_CheckConstraints(t *testing.T) {
 	pool := testsupport.NewTestDB(t)
 	ctx := context.Background()
@@ -192,17 +199,19 @@ func TestMigrate_CheckConstraints(t *testing.T) {
 	cases := []struct {
 		table  string
 		column string
+		want   []string
 	}{
-		{"users", "role"},
-		{"vulnerabilities", "severity"},
-		{"vulnerabilities", "status"},
-		{"affected_products", "range_kind"},
-		{"embedding_jobs", "status"},
-		{"export_templates", "format"},
+		{"users", "role", []string{"admin", "user"}},
+		{"vulnerabilities", "severity", []string{"critical", "high", "medium", "low", "unknown"}},
+		{"vulnerabilities", "status", []string{"active", "withdrawn", "rejected"}},
+		{"affected_products", "range_kind", []string{"semver", "cpe", "unknown"}},
+		{"embedding_jobs", "status", []string{"pending", "processing", "done", "failed"}},
+		{"export_templates", "format", []string{"csv", "xlsx"}},
 	}
 	for _, c := range cases {
-		if !hasCheckConstraint(t, pool, schema, c.table, c.column) {
-			t.Errorf("表 %s 缺少针对列 %s 的 CHECK 约束", c.table, c.column)
+		if !hasCheckValues(t, pool, schema, c.table, c.column, c.want) {
+			t.Errorf("表 %s 的列 %s 缺少允许值集合为 %v 的 CHECK 约束（实际：%v）",
+				c.table, c.column, c.want, checkValueSets(t, pool, schema, c.table, c.column))
 		}
 	}
 }
@@ -476,30 +485,6 @@ func hasIndex(t *testing.T, pool *pgxpool.Pool, name string) bool {
 	return exists
 }
 
-// indexNames 返回当前 schema 下的全部索引名（含唯一约束与主键自动生成的索引）。
-func indexNames(t *testing.T, pool *pgxpool.Pool) map[string]bool {
-	t.Helper()
-	rows, err := pool.Query(context.Background(),
-		`SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()`)
-	if err != nil {
-		t.Fatalf("查询索引名失败：%v", err)
-	}
-	defer rows.Close()
-
-	names := map[string]bool{}
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			t.Fatalf("扫描索引名失败：%v", err)
-		}
-		names[name] = true
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatalf("遍历索引名失败：%v", err)
-	}
-	return names
-}
-
 // currentSchema 返回测试连接池当前使用的 schema 名。
 func currentSchema(t *testing.T, pool *pgxpool.Pool) string {
 	t.Helper()
@@ -510,11 +495,28 @@ func currentSchema(t *testing.T, pool *pgxpool.Pool) string {
 	return schema
 }
 
-// hasCheckConstraint 判断指定 schema 的指定表上，是否存在定义中包含关键字的 CHECK 约束。
+// hasCheckValues 判断指定 schema 的指定表上，是否存在一条针对 column 的 CHECK 约束，
+// 且它的允许值集合**恰好**等于 want（集合相等，顺序无关）。
 //
-// 约束定义取自 pg_get_constraintdef，形如
-// CHECK ((status = ANY (ARRAY['pending'::text, ...])))，因此按被约束的列名匹配即可定位。
-func hasCheckConstraint(t *testing.T, pool *pgxpool.Pool, schema, table, contains string) bool {
+// 之所以比对完整允许值集合而不是「约束定义里是否出现列名」：
+// 后者会把 `role IS NOT NULL` 这类完全不同的约束误判为通过。
+// 允许值从 pg_get_constraintdef 里解析（支持 ANY (ARRAY[…]) 与 IN (…) 两种写法）。
+func hasCheckValues(t *testing.T, pool *pgxpool.Pool, schema, table, column string, want []string) bool {
+	t.Helper()
+
+	for _, values := range checkValueSets(t, pool, schema, table, column) {
+		if sameStringSet(values, want) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkValueSets 返回指定表上所有引用了 column 的 CHECK 约束的允许值集合。
+//
+// 约束定义里没有可解析的值（例如 `role IS NOT NULL`）时，返回空集合——
+// 空集合不会等于任何非空的期望集合，因此这种约束会被判为不满足要求。
+func checkValueSets(t *testing.T, pool *pgxpool.Pool, schema, table, column string) [][]string {
 	t.Helper()
 	ctx := context.Background()
 
@@ -529,28 +531,218 @@ func hasCheckConstraint(t *testing.T, pool *pgxpool.Pool, schema, table, contain
 	}
 	defer rows.Close()
 
+	colRef := regexp.MustCompile(`\b` + regexp.QuoteMeta(column) + `\b`)
+	var sets [][]string
 	for rows.Next() {
 		var def string
 		if err := rows.Scan(&def); err != nil {
 			t.Fatalf("扫描 CHECK 约束定义失败：%v", err)
 		}
-		if strings.Contains(def, contains) {
-			return true
+		if !colRef.MatchString(def) {
+			continue
 		}
+		sets = append(sets, extractCheckValues(def))
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatalf("遍历 CHECK 约束失败：%v", err)
 	}
-	return false
+	return sets
+}
+
+// extractCheckValues 从 CHECK 约束定义里提取允许值集合。
+//
+// 支持两种写法：ANY (ARRAY['a', 'b']) 与 IN ('a', 'b')；
+// 识别不出时返回空集合。
+func extractCheckValues(def string) []string {
+	normalized := castNoisePattern.ReplaceAllString(def, "")
+	if i := strings.Index(normalized, "ARRAY["); i >= 0 {
+		if j := strings.Index(normalized[i:], "]"); j > 0 {
+			return quotedStrings(normalized[i+len("ARRAY[") : i+j])
+		}
+	}
+	if i := strings.Index(normalized, "IN ("); i >= 0 {
+		if j := strings.Index(normalized[i:], ")"); j > 0 {
+			return quotedStrings(normalized[i+len("IN (") : i+j])
+		}
+	}
+	return nil
+}
+
+// quotedStrings 取出字符串里所有单引号包裹的内容。
+func quotedStrings(s string) []string {
+	matches := regexp.MustCompile(`'([^']*)'`).FindAllStringSubmatch(s, -1)
+	values := make([]string, 0, len(matches))
+	for _, m := range matches {
+		values = append(values, m[1])
+	}
+	return values
+}
+
+// sameStringSet 判断两个字符串集合是否相等（忽略顺序，忽略重复）。
+func sameStringSet(a, b []string) bool {
+	set := func(items []string) map[string]bool {
+		out := map[string]bool{}
+		for _, item := range items {
+			out[item] = true
+		}
+		return out
+	}
+	left, right := set(a), set(b)
+	if len(left) != len(right) {
+		return false
+	}
+	for item := range left {
+		if !right[item] {
+			return false
+		}
+	}
+	return true
+}
+
+// 结构比对时的噪音：强制转换类型（::text、::regclass、::jsonb 等）。
+var castNoisePattern = regexp.MustCompile(`::[a-zA-Z_][a-zA-Z0-9_ ]*(\[\])?`)
+
+// 测试 schema 名归一化：diting_test_<pid>_<nano> → <schema>。
+var testSchemaPattern = regexp.MustCompile(`diting_test_[0-9]+_[0-9]+`)
+
+// normalizeSchemaSQL 把 schema 限定名与强制转换类型去掉，使两个不同 schema
+// 采集到的结构可以直接逐字比较。
+func normalizeSchemaSQL(s, schema string) string {
+	out := strings.ReplaceAll(s, schema, "<schema>")
+	out = testSchemaPattern.ReplaceAllString(out, "<schema>")
+	out = castNoisePattern.ReplaceAllString(out, "")
+	return out
+}
+
+// schemaStructure 是一个 schema 的结构快照。
+type schemaStructure struct {
+	// columns：键为 表名.列名，值为归一化后的列定义。
+	columns map[string]string
+	// constraints：键为 表名|contype|归一化约束定义，值为归一化约束定义。
+	constraints map[string]string
+	// indexes：键为索引名，值为归一化后的索引定义。
+	indexes map[string]string
+}
+
+// collectStructure 采集指定 schema 的列定义、约束定义与索引定义，并做归一化。
+func collectStructure(t *testing.T, pool *pgxpool.Pool, schema string) schemaStructure {
+	t.Helper()
+	ctx := context.Background()
+
+	st := schemaStructure{
+		columns:     map[string]string{},
+		constraints: map[string]string{},
+		indexes:     map[string]string{},
+	}
+
+	rows, err := pool.Query(ctx, `
+		SELECT table_name, column_name, ordinal_position, data_type, is_nullable, column_default
+		FROM information_schema.columns
+		WHERE table_schema = $1
+		ORDER BY table_name, ordinal_position`, schema)
+	if err != nil {
+		t.Fatalf("查询列定义失败：%v", err)
+	}
+	for rows.Next() {
+		var table, column, dataType, nullable string
+		var position int
+		var def *string
+		if err := rows.Scan(&table, &column, &position, &dataType, &nullable, &def); err != nil {
+			rows.Close()
+			t.Fatalf("扫描列定义失败：%v", err)
+		}
+		defaultText := ""
+		if def != nil {
+			defaultText = *def
+		}
+		key := table + "." + column
+		st.columns[key] = fmt.Sprintf("pos=%d type=%s nullable=%s default=%s",
+			position, dataType, nullable, normalizeSchemaSQL(defaultText, schema))
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历列定义失败：%v", err)
+	}
+
+	rows, err = pool.Query(ctx, `
+		SELECT r.relname, c.contype::text, pg_get_constraintdef(c.oid)
+		FROM pg_constraint c
+		JOIN pg_class r ON r.oid = c.conrelid
+		JOIN pg_namespace n ON n.oid = r.relnamespace
+		WHERE n.nspname = $1
+		ORDER BY r.relname, c.contype`, schema)
+	if err != nil {
+		t.Fatalf("查询约束定义失败：%v", err)
+	}
+	for rows.Next() {
+		var table, contype, def string
+		if err := rows.Scan(&table, &contype, &def); err != nil {
+			rows.Close()
+			t.Fatalf("扫描约束定义失败：%v", err)
+		}
+		normalized := normalizeSchemaSQL(def, schema)
+		key := table + "|" + contype + "|" + normalized
+		st.constraints[key] = normalized
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历约束定义失败：%v", err)
+	}
+
+	rows, err = pool.Query(ctx, `
+		SELECT indexname, indexdef FROM pg_indexes
+		WHERE schemaname = $1 ORDER BY indexname`, schema)
+	if err != nil {
+		t.Fatalf("查询索引定义失败：%v", err)
+	}
+	for rows.Next() {
+		var name, def string
+		if err := rows.Scan(&name, &def); err != nil {
+			rows.Close()
+			t.Fatalf("扫描索引定义失败：%v", err)
+		}
+		st.indexes[name] = normalizeSchemaSQL(def, schema)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历索引定义失败：%v", err)
+	}
+
+	return st
+}
+
+// compareStructures 双向比对两组结构定义：任一侧多出或缺失都报错。
+func compareStructures(t *testing.T, label string, mig, docs map[string]string) {
+	t.Helper()
+	for key, want := range mig {
+		got, ok := docs[key]
+		if !ok {
+			t.Errorf("%s不一致：升级脚本缺少 %s", label, key)
+			continue
+		}
+		if got != want {
+			t.Errorf("%s不一致：%s\n  迁移：%s\n  脚本：%s", label, key, want, got)
+		}
+	}
+	for key := range docs {
+		if _, ok := mig[key]; !ok {
+			t.Errorf("%s不一致：升级脚本多出 %s", label, key)
+		}
+	}
 }
 
 // TestDocsDbScripts_MatchMigrations 断言 docs/db 下的升级脚本与 Go 迁移
-// 建出的对象集合完全一致（AGENTS.md §4 要求两处 DDL 保持一致）。
+// 建出的**结构完全一致**（AGENTS.md §4 要求两处 DDL 保持一致）。
 //
-// 比对方式是「对象集合」：分别用两套独立测试 schema，一套跑 Go 迁移，
-// 一套跑 docs/db 脚本，然后比对两边的表名集合与索引名集合。
-// 覆盖面：全部 17 张表 + 全部显式/隐式索引，而不是抽样几列。
-// 抽样断言（4 列 + 2 个唯一约束）见本文件其它用例。
+// 比对方式：在两个独立测试 schema 里分别建结构（一套跑 Go 迁移，一套跑
+// docs/db 脚本），然后双向比对三类结构定义：
+//  1. 列定义：column_name / ordinal_position / data_type / is_nullable / column_default；
+//  2. 约束定义：contype + pg_get_constraintdef；
+//  3. 索引定义：pg_indexes.indexdef。
+//
+// 比对前会去掉 schema 限定名与 ::text 之类的强制转换噪音，
+// 因为两侧本就位于不同 schema（默认值里的序列名带 schema 前缀）。
+// 断言是双向的：任一侧多出或缺失都报错。
 //
 // 脚本在测试 schema 内执行（测试连接池的 search_path 指向测试 schema），
 // 不会触碰应用库的 public schema：脚本首行的 SET search_path 语句会被剥离。
@@ -581,31 +773,26 @@ func TestDocsDbScripts_MatchMigrations(t *testing.T) {
 		}
 	}
 
-	migTables := tableNames(t, migPool)
-	docsTables := tableNames(t, docsPool)
-	for name := range migTables {
-		if !docsTables[name] {
-			t.Errorf("升级脚本缺少 Go 迁移中的表 %s", name)
-		}
+	mig := collectStructure(t, migPool, currentSchema(t, migPool))
+	docs := collectStructure(t, docsPool, currentSchema(t, docsPool))
+
+	// 非空基准：两侧都必须真的建出了结构，避免「两边都空」造成假通过。
+	if len(mig.columns) == 0 {
+		t.Fatal("迁移侧未采集到任何列定义，比对无效")
 	}
-	for name := range docsTables {
-		if !migTables[name] {
-			t.Errorf("升级脚本多出 Go 迁移中没有的表 %s", name)
-		}
+	if len(docs.columns) == 0 {
+		t.Fatal("升级脚本侧未采集到任何列定义，比对无效")
+	}
+	if len(mig.constraints) == 0 || len(docs.constraints) == 0 {
+		t.Fatal("两侧都应采集到约束定义，比对无效")
+	}
+	if len(mig.indexes) == 0 || len(docs.indexes) == 0 {
+		t.Fatal("两侧都应采集到索引定义，比对无效")
 	}
 
-	migIndexes := indexNames(t, migPool)
-	docsIndexes := indexNames(t, docsPool)
-	for name := range migIndexes {
-		if !docsIndexes[name] {
-			t.Errorf("升级脚本缺少 Go 迁移中的索引 %s", name)
-		}
-	}
-	for name := range docsIndexes {
-		if !migIndexes[name] {
-			t.Errorf("升级脚本多出 Go 迁移中没有的索引 %s", name)
-		}
-	}
+	compareStructures(t, "列定义", mig.columns, docs.columns)
+	compareStructures(t, "约束定义", mig.constraints, docs.constraints)
+	compareStructures(t, "索引定义", mig.indexes, docs.indexes)
 }
 
 // TestMigrate_CoexistsWithDocsScripts 断言「先手工执行 docs/db 升级脚本，

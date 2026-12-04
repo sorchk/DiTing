@@ -55,7 +55,7 @@ CREATE INDEX IF NOT EXISTS idx_vuln_status ON vulnerabilities (status);
 -- idx_vuln_text_trgm 是表达式 GIN 索引：检索查询必须使用与索引定义完全一致的
 -- 表达式（coalesce(title,'') || ' ' || coalesce(description,'')）才能命中该索引；
 -- 自然写法 title LIKE ... OR description LIKE ... 会退化成 Seq Scan。
--- Task 12 实现检索时须复用同一表达式。
+-- 检索实现须复用同一表达式。
 CREATE INDEX IF NOT EXISTS idx_vuln_text_trgm ON vulnerabilities USING GIN ((coalesce(title,'') || ' ' || coalesce(description,'')) gin_trgm_ops);
 
 CREATE TABLE IF NOT EXISTS vulnerability_sources (
