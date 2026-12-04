@@ -646,7 +646,8 @@ Expected: 提交成功。
   func Normalize(v string) string                 // trim、去前导 "v"/"V"
   func Compare(a, b string) int                    // 点分段比较：数值段按数值、其余按字典序
   func Match(query string, p domain.AffectedProduct) (Kind, bool)
-  // 返回 (kind, matched)。matched=false 表示"因版本信息不足而无法判定"，调用方应不过滤。
+  // 返回 (kind, matched)。**调用方必须按 kind 分派**：exact/range 保留、none 过滤、unknown 不过滤。
+  // matched=false 同时对应 none（明确不命中，应当过滤）与 unknown（无法判定，不得过滤）。
   ```
 
 - [ ] **Step 1: 写失败的测试**
