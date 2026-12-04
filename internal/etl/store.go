@@ -1095,45 +1095,22 @@ func upsertAffectedProducts(ctx context.Context, tx pgx.Tx, vulnID string,
 
 // upsertDerivedAliases 从已入库数据派生产品别名（spec §6.7 / C3）。
 //
-// 派生来源：
-//   - 带 CPE 的记录：来源标记为 derived_cpe；
-//   - 国内源（cnnvd/cnvd）记录：来源标记为 derived_domestic。
-//
-// 别名归一化统一调用 domain.NormalizeAlias，唯一键口径与数据库一致。
+// 派生口径**只有一处**：etl.DeriveAliases（Task 11）。本函数只负责把派生结果
+// 落库，不再另写一套归一/跳过规则 —— 两套口径会让 product_aliases 的
+// (alias_norm, vendor, product) 唯一键与实际落库值不一致。
 func upsertDerivedAliases(ctx context.Context, tx pgx.Tx, affected []domain.AffectedProduct) error {
 	const q = `
 		INSERT INTO product_aliases (alias_norm, vendor, product, alias_display, source)
 		VALUES ($1,$2,$3,$4,$5)
 		ON CONFLICT (alias_norm, vendor, product) DO UPDATE SET
 			alias_display = COALESCE(NULLIF(EXCLUDED.alias_display, ''), product_aliases.alias_display)`
-	for _, p := range affected {
-		product := domain.NormalizeProduct(p.Product)
-		if product == "" {
-			continue
-		}
-		display := strings.TrimSpace(p.ProductDisplay)
-		if display == "" {
-			continue
-		}
-		aliasNorm := domain.NormalizeAlias(display)
-		if aliasNorm == "" || aliasNorm == domain.NormalizeAlias(product) {
-			continue
-		}
-		source := ""
-		switch {
-		case strings.TrimSpace(p.CPE) != "":
-			source = "derived_cpe"
-		case domain.IsDomesticSource(p.Source):
-			source = "derived_domestic"
-		default:
-			continue
-		}
+	for _, a := range DeriveAliases(affected) {
 		if _, err := tx.Exec(ctx, q,
-			aliasNorm,
-			domain.NormalizeVendor(p.Vendor),
-			product,
-			display,
-			source,
+			a.AliasNorm,
+			a.Vendor,
+			a.Product,
+			nullIfEmpty(a.AliasDisplay),
+			a.Source,
 		); err != nil {
 			return fmt.Errorf("写入派生别名失败：%w", err)
 		}

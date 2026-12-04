@@ -29,9 +29,82 @@ const usageText = `谛听 diting —— 本地漏洞情报站
                    目标为远程数据库时必须显式加 --allow-remote
   diting import cvelistv5 [--archive <路径> | --url <资产地址>]
                     从 cvelistV5 全量归档导入 CVE 记录
+  diting seed aliases   写入内置的人工产品别名种子
 
 配置全部来自环境变量，参见 .env.example 与设计文档 §13。
 `
+
+// seedUsageText 是 seed 子命令的用法说明。
+const seedUsageText = `用法：
+  diting seed aliases [--allow-remote]
+
+把内置的人工产品别名种子写入 product_aliases 表。
+
+参数：
+  --allow-remote   允许写入非本机数据库（必须显式确认目标库）
+
+幂等：重复执行不会产生重复行（按 (alias_norm, vendor, product) 唯一键）。
+`
+
+// runSeed 分发 seed 子命令。
+func runSeed(args []string) error {
+	if len(args) == 0 {
+		fmt.Print(seedUsageText)
+		return errors.New("seed 缺少目标参数（当前支持 aliases）")
+	}
+	switch args[0] {
+	case "aliases":
+		return runSeedAliases(args[1:])
+	case "help", "-h", "--help":
+		fmt.Print(seedUsageText)
+		return nil
+	default:
+		fmt.Print(seedUsageText)
+		return fmt.Errorf("未知的 seed 目标 %q", args[0])
+	}
+}
+
+// runSeedAliases 写入内置的产品别名种子。
+func runSeedAliases(args []string) error {
+	fs := flag.NewFlagSet("seed aliases", flag.ContinueOnError)
+	fs.Usage = func() { fmt.Fprint(fs.Output(), seedUsageText) }
+	allowRemote := fs.Bool("allow-remote", false, "允许写入非本机数据库（必须显式确认目标库）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	dsn, err := config.DatabaseURL(os.Getenv)
+	if err != nil {
+		return fmt.Errorf("读取数据库连接串失败：%w", err)
+	}
+	target, err := describeDatabaseTarget(dsn)
+	if err != nil {
+		return err
+	}
+	if !target.local && !*allowRemote {
+		return fmt.Errorf("拒绝写入远程数据库 %s：如确认目标库无误，请显式加 --allow-remote", target.display())
+	}
+	fmt.Printf("目标数据库：%s\n", target.display())
+
+	aliases, err := etl.SeedAliases()
+	if err != nil {
+		return fmt.Errorf("读取内置别名种子失败：%w", err)
+	}
+
+	ctx := context.Background()
+	pool, err := store.Open(ctx, dsn)
+	if err != nil {
+		return fmt.Errorf("连接数据库失败：%w", err)
+	}
+	defer pool.Close()
+
+	written, err := etl.UpsertAliases(ctx, pool, aliases)
+	if err != nil {
+		return fmt.Errorf("写入别名种子失败：%w", err)
+	}
+	fmt.Printf("已写入 %d 条别名（共 %d 条）\n", written, len(aliases))
+	return nil
+}
 
 // importUsageText 是 import 子命令的用法说明。
 //
@@ -88,6 +161,13 @@ func run(args []string) error {
 			return err
 		}
 		return runMigrate(*allowRemote)
+	case "seed":
+		fs := flag.NewFlagSet("seed", flag.ContinueOnError)
+		fs.Usage = func() { fmt.Fprint(fs.Output(), seedUsageText) }
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		return runSeed(fs.Args())
 	case "import":
 		fs := flag.NewFlagSet("import", flag.ContinueOnError)
 		fs.Usage = func() { fmt.Fprint(fs.Output(), usageText) }
