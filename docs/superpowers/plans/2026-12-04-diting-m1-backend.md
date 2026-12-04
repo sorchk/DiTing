@@ -1018,6 +1018,13 @@ Expected: 提交成功。
   func ImportXML(ctx context.Context, pool *pgxpool.Pool, source string, r io.Reader) (ImportStats, error)
   ```
 
+**强制约束（2026-12-04 补：官方 XML 真实样本尚未取得，解析器必须对键名健壮）**
+1. **键名归一匹配**：解析时把元素/属性名归一为「小写 + 去掉所有非字母数字字符」后匹配（`cve-id` / `cveId` / `CVE_ID` / `cveid` 等价），**不得**硬编码单一官方写法。
+2. **每字段给候选名集合**：编号（`cveid`/`cve-id`/`id`/`vulnid`/`vulnerabilityid`）、标题（`title`/`vulnname`/`name`）、危害等级（`haseval`/`level`/`severity`/`cvsslevel`）、CVSS 分（`cvssscore`/`score`/`base_score`）、CVE 关联（`cveid`/`cve`/`cveids`）、受影响产品（`productname`/`product`/`software`/`affectedproduct`）、版本（`version`/`versions`）等；**多候选取第一个非空**。
+3. **未知元素/属性一律忽略**，不得报错；**缺少关键字段（编号）的条目跳过并计入失败数**（不得产生空 `primary_id` 的记录）。
+4. **危害等级映射**：中文等级（`严重`/`高危`/`中危`/`低危`）与英文（`CRITICAL`/`HIGH`/`MEDIUM`/`LOW`）都要能映射到 domain 的 `critical/high/medium/low/unknown`。
+5. **XML 样本标注**：当前测试用**自造最小样本**；用户后续提供真实官方 XML 后，必须把真实样本（脱敏后）替换为 fixture 并重跑测试，**不得**让自造样本成为唯一事实来源；`docs/etl/cnnvd.md` 要写明"字段映射基于自造样本推断，真实样本到位后需复核"。
+
 - [ ] **Step 1: 写失败的测试**
 
 ```go
