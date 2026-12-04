@@ -519,6 +519,12 @@ Expected: 提交成功。
 7. **归一化快照用显式 DTO，不给 `domain.SourceRecord` 加 json tag**：`domain` 结构体演进会破坏历史快照兼容性。在 `internal/etl` 定义显式快照结构（字段固定、带 `version` 字段标识快照格式版本），`vulnerability_sources.normalized` 存该快照的 JSON。
 8. **`last_affected` 必须落库**：`affected_products.last_affected` 列已由迁移 `0002_vulnerabilities.sql` 提供（与 `docs/db/2026-12-04-v0.1.0-vulnerabilities.sql` 同构），入库层必须把 `domain.AffectedProduct.LastAffected` 写入该列（spec §6.5：`last_affected` 视为 `<= last` 的含端点上界）。
 9. **别名归一化走 `domain.NormalizeAlias`**：`product_aliases.alias_norm` 的唯一键口径要求"lower + 去空白"，落库前必须调用 `domain.NormalizeAlias`，不要另写一套。
+10. **规范 ID 归一只有一处**：`domain.NormalizePrimaryID`（去首尾空白 + 只大写 `CVE-`/`CNNVD-`/`CNVD-` 前缀；GHSA/OSV/AVD 视为大小写敏感的不透明 ID）。**查、写、快照三处必须共用它**；只写不查会让小写候选命中不了库里的大写主键 → INSERT 撞唯一约束 → 整条事务回滚、记录丢失。
+11. **写入侧规范 ID 只取记录自身的 primary_id**：`newPrimary = domain.NormalizePrimaryID(rec.Vulnerability.PrimaryID)`，**为空时**才回落 `domain.NormalizePrimaryID(rec.SourceID)`。不得把 source_id 与 primary_id 一起喂给 `ChoosePrimaryID`（会让 source_id 抢走规范 ID 位置）。写入侧与查询侧的 primary 通道口径必须完全相同。
+12. **INSERT 前按规范 ID 复查**：算出 `newPrimary` 后先按 `primary_id` 精确匹配查一次（**不得**用带 `id<>''` 的查询，uuid 列与空串比较会报 `invalid input syntax for type uuid`），命中则并入该行而非 INSERT —— 这是防止任何口径差异再次撞唯一约束的最后一道闸。
+13. **`source_id` 保持来源原样、大小写敏感**：明细表 `vulnerability_sources.source_id` 不做大小写归一，因此同源同漏洞用 `CVE-2024-9001` / `cve-2024-9001` 两种写法入库会产生 **2 行明细**（漏洞行仍是 1 行）—— 属预期行为，评论需写明。
+14. **同源判定用 `lower(s.source) = $3`**：写入侧 source 已由 `domain.NormalizeSource` 归一为小写，此处再兜一层，防止历史数据大小写不一致导致同源判定失效。
+15. **跨源合并只走 referenced 通道**：direct 的 source_id 通道只匹配**同源**行（避免短 ID 跨源误合并）；跨源合并依赖 RefURLs 解析出的 referenced 候选。source_id 形态与 primary_id 形态矛盾且目标行已存在时，会落成两条独立漏洞行 —— 宁可分开，不得丢数据。
 - Produces:
   ```go
   package etl
