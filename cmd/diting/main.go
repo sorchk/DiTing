@@ -16,6 +16,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/diting/diting/internal/api"
+	"github.com/diting/diting/internal/audit"
+	"github.com/diting/diting/internal/auth"
 	"github.com/diting/diting/internal/config"
 	"github.com/diting/diting/internal/etl"
 	"github.com/diting/diting/internal/store"
@@ -24,7 +27,9 @@ import (
 const usageText = `谛听 diting —— 本地漏洞情报站
 
 用法：
-  diting serve     启动 HTTP 服务（尚未实现）
+  diting serve [--allow-remote]
+                    启动 HTTP 服务
+                    目标为远程数据库时必须显式加 --allow-remote
   diting migrate   执行数据库迁移
                    目标为远程数据库时必须显式加 --allow-remote
   diting import cvelistv5 [--archive <路径> | --url <资产地址>]
@@ -149,10 +154,11 @@ func run(args []string) error {
 	case "serve":
 		fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 		fs.Usage = func() { fmt.Fprint(fs.Output(), usageText) }
+		allowRemote := fs.Bool("allow-remote", false, "允许对非本机数据库执行迁移并启动服务（必须显式确认目标库）")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		return runServe()
+		return runServe(*allowRemote)
 	case "migrate":
 		fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
 		fs.Usage = func() { fmt.Fprint(fs.Output(), usageText) }
@@ -184,8 +190,12 @@ func run(args []string) error {
 	}
 }
 
-// runServe 打印将要使用的配置摘要。HTTP 服务在后续任务实现。
-func runServe() error {
+// runServe 启动 HTTP 服务。
+//
+// 启动顺序：加载配置 → 连接数据库 → 执行迁移 → 装配路由 → 监听。
+// 迁移会改动目标库表结构，因此目标不是本机数据库时必须显式加 --allow-remote，
+// 与 `diting migrate` 的防护保持一致。
+func runServe(allowRemote bool) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("配置校验失败：%w", err)
@@ -194,7 +204,70 @@ func runServe() error {
 	fmt.Println("将使用以下配置启动谛听：")
 	printSummary(cfg)
 	fmt.Println()
-	fmt.Println("serve: not implemented yet")
+
+	target, err := describeDatabaseTarget(cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	if !target.local && !allowRemote {
+		return fmt.Errorf("拒绝在远程数据库 %s 上启动服务：如确认目标库无误，请显式加 --allow-remote", target.display())
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := store.Open(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return fmt.Errorf("连接数据库失败：%w", err)
+	}
+	defer pool.Close()
+
+	applied, err := store.MigrateWithCount(ctx, pool)
+	if err != nil {
+		return fmt.Errorf("执行迁移失败：%w", err)
+	}
+	fmt.Printf("已应用 %d 个迁移\n", applied)
+
+	sessions := auth.NewSessionManager(pool, cfg.SessionTTL)
+	recorder := audit.New(pool)
+	router := api.NewRouter(api.Deps{
+		Pool:     pool,
+		Cfg:      cfg,
+		Sessions: sessions,
+		Audit:    recorder,
+	})
+
+	srv := &http.Server{
+		Addr:              cfg.BindAddr,
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		fmt.Printf("谛听已启动：http://%s\n", cfg.BindAddr)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			return fmt.Errorf("HTTP 服务异常退出：%w", err)
+		}
+		return nil
+	case <-ctx.Done():
+		fmt.Println("收到退出信号，正在优雅关闭……")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("关闭 HTTP 服务失败：%w", err)
+	}
+	fmt.Println("已安全退出")
 	return nil
 }
 
