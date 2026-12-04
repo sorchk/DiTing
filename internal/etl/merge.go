@@ -46,6 +46,23 @@ const (
 // 调用方（Task 5 入库层）必须显式跳过 PrimaryID == "" 的记录，
 // 计入 sync_runs.failed 并写 last_error，
 // 绝不能插入空串——vulnerabilities.primary_id 是 NOT NULL UNIQUE。
+//
+// 【口径提示（Minor-1）】输出里的 PrimaryID **不是库内规范 ID**。
+// 它只是"字段合并阶段挑出的 ID 候选"：候选池同时包含各记录自报的
+// primary_id 与源内 ID（source_id），再由 domain.ChoosePrimaryID 按回退链挑选。
+// 该口径是 Task 4 已验收的合并契约，本函数不做改动。
+//
+// 入库层**不得**拿这个字段做身份决策（不用于查重、不用于匹配既有漏洞行、
+// 不用于决定写入 vulnerabilities.primary_id 的值）：
+// 库内规范 ID 由入库层的 canonicalPrimaryID 单独计算
+// （优先记录自报 primary_id；为空时按 ID 家族回落 source_id：
+// 全局唯一家族直接回落，源内局部编号加源命名空间）。
+// 两个口径不同是**有意为之**：合并阶段要回答"这些记录在讲哪个漏洞"，
+// 入库阶段要回答"这一行在库里叫什么、唯一键是什么"，
+// 用前者做后者会把源内局部编号（"12345" 这类跨源会重复的短编号）
+// 直接写进全局唯一键，造成跨源误合并（Important-F2）。
+// 见 internal/etl/store_internal_test.go 的
+// TestMergeVulnerability_PrimaryIDIsNotDBCanonicalID。
 func MergeVulnerability(sources []domain.SourceRecord) domain.Vulnerability {
 	out := domain.Vulnerability{
 		Severity: domain.SeverityUnknown,
@@ -352,6 +369,12 @@ func mergeRefURLs(ordered []domain.SourceRecord) []string {
 }
 
 // primaryIDCandidates 汇总 primary_id 候选：每条记录先取归一化 primary_id，再取源内 ID。
+//
+// 【口径提示（Minor-1）】这里的候选池包含源内 ID（source_id），
+// 是 Task 4 已验收的合并契约（merge 阶段用同一份候选回答"这些记录讲的是哪个漏洞"）。
+// 该结果**不是库内规范 ID**：入库层的规范 ID 由 canonicalPrimaryID 计算，
+// 且按 ID 家族区分回落口径（全局唯一家族直接回落，源内局部编号加源命名空间）。
+// 本函数的候选**不得**被直接写入 vulnerabilities.primary_id。
 func primaryIDCandidates(ordered []domain.SourceRecord) []string {
 	var out []string
 	for _, r := range ordered {

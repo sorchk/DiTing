@@ -279,9 +279,19 @@ var idInTextPattern = regexp.MustCompile(`(?i)(CVE|CNNVD|CNVD|GHSA|OSV|AVD)-[A-Z
 // 大小写口径（M-5）：只有 CVE- / CNNVD- / CNVD- 前缀统一大写；
 // GHSA- / OSV- / AVD- 等是大小写敏感的不透明标识，保持来源原样，
 // 因此"同一个 GHSA 的两种大小写落库两行"属于预期行为。
+//
+// 源内局部编号的命名空间形态（Important-F2）：
+// 源内局部编号回落成库内规范 ID 时会加源命名空间（"<source>:<source_id>"），
+// 因此 sourceID 通道里也带上这个形态 —— 否则加命名空间之后，
+// "只匹配同源"的通道再也命中不了本来源自己那一行（库里存的是命名空间形态），
+// 同源匹配就得全靠明细行兜底。带上之后同源匹配依旧由本通道承担，
+// 且命名空间里含来源名，跨源不可能互相命中。
 func identityCandidates(rec domain.SourceRecord) (primary, sourceID, referenced []string) {
 	primary = appendNonEmpty(primary, domain.NormalizePrimaryID(rec.Vulnerability.PrimaryID))
 	sourceID = appendNonEmpty(sourceID, domain.NormalizePrimaryID(rec.SourceID))
+	if s := domain.NormalizePrimaryID(rec.SourceID); s != "" && domain.GlobalIDFamily(s) == "" {
+		sourceID = appendNonEmpty(sourceID, localNamespacedID(rec.Source, s))
+	}
 	for _, u := range rec.Vulnerability.RefURLs {
 		for _, m := range idInTextPattern.FindAllString(u, -1) {
 			referenced = appendNonEmpty(referenced, domain.NormalizePrimaryID(m))
@@ -290,11 +300,55 @@ func identityCandidates(rec domain.SourceRecord) (primary, sourceID, referenced 
 	return primary, sourceID, referenced
 }
 
-// canonicalPrimaryID 返回记录应写入的规范 ID。
+// localNamespacedID 把源内局部编号包装成带源命名空间的规范 ID。
+//
+// 形式："<归一化来源>:<归一化源内编号>"，例如 "osv:12345"。
+//
+// 为什么这样设计：
+//   - **跨源不撞唯一键**：vulnerabilities.primary_id 是全局唯一键，
+//     源内局部编号（"12345"）在不同来源之间会重复，直接回落会让两个
+//     互不相干的漏洞被并成同一行（标题、严重性、引用被混合，
+//     后续向量化与检索会输出错误内容）。加上来源命名空间后，
+//     两个来源的同号记录落到不同的规范 ID 上，数据一条不丢。
+//   - **确定性**：形态只由"归一化来源名 + 归一化源内编号"决定，
+//     不含时间戳、随机数、批次序号等易变成分；
+//     同一条记录重复同步必然得到同一个规范 ID，
+//     这是幂等入库的前提（规范 ID 是唯一键的载体，不能每次同步都变）。
+//   - **可读**：来源名与编号用 ':' 分隔，肉眼即可看出这条记录来自哪个源，
+//     便于排查"这个编号为什么带了前缀"。
+//
+// 来源名为空时返回空串：拼不出命名空间的局部编号没有可用主键，
+// 由调用方按"无可用主键"跳过（计入失败），绝不允许拼出 ":12345" 这种残缺形态。
+func localNamespacedID(source, sourceID string) string {
+	ns := domain.NormalizeSource(source)
+	if ns == "" {
+		return ""
+	}
+	s := domain.NormalizePrimaryID(sourceID)
+	if s == "" {
+		return ""
+	}
+	return ns + ":" + s
+}
+
+// canonicalPrimaryID 返回记录应写入的规范 ID（vulnerabilities.primary_id）。
 //
 // 口径（控制器裁定）：
 //   - 优先取记录自身的 primary_id（经 domain.NormalizePrimaryID 归一）；
-//   - primary_id 为空时回落 source_id（同样经 domain.NormalizePrimaryID 归一）。
+//   - primary_id 为空时回落 source_id，但**必须按 ID 家族区分**：
+//     全局唯一家族（CVE/CNNVD/CNVD/GHSA/OSV/AVD）的编号直接回落为 source_id；
+//     源内局部编号（纯数字、短编号等）回落为 "<source>:<source_id>"，
+//     即加源命名空间（见 localNamespacedID）。
+//   - 两者都为空 → 返回空串，表示没有可用主键，调用方按既有路径跳过。
+//
+// 为什么必须区分家族（Important-F2）：
+// source_id 并不总是全局唯一的公开编号。
+//   - 家族编号（CVE-2024-9001 这类）在任何来源下都指同一个漏洞，
+//     回落成它、与其他来源的同名行合并是**正确**的跨源合并；
+//   - 源内局部编号（"12345" 这类）只在来源内部有意义，
+//     跨源同名多半是两条不相干的漏洞。修复前直接回落，
+//     两个来源的同号记录会被并进同一行 —— 静默的跨源误合并，
+//     比"可见失败"更危险（数据看似入库成功，内容却是错的）。
 //
 // 关键约束：**不得**把 source_id 与 primary_id 一起喂给 domain.ChoosePrimaryID。
 // source_id 是源内 ID（可能是短编号，也可能是跨来源的 CVE 形态），
@@ -305,7 +359,17 @@ func canonicalPrimaryID(rec domain.SourceRecord) string {
 	if id := domain.NormalizePrimaryID(rec.Vulnerability.PrimaryID); id != "" {
 		return id
 	}
-	return domain.NormalizePrimaryID(rec.SourceID)
+	s := domain.NormalizePrimaryID(rec.SourceID)
+	if s == "" {
+		// 既没有自报 primary_id，也没有源内 ID：没有可用主键。
+		return ""
+	}
+	if domain.GlobalIDFamily(s) != "" {
+		// 全局唯一家族：直接回落，与其它来源的同名行合并是正确行为。
+		return s
+	}
+	// 源内局部编号：加源命名空间，避免跨源同号被静默合并成一条漏洞。
+	return localNamespacedID(rec.Source, s)
 }
 
 // lookupKeys 返回候选的查询键集合：去掉重复与空值。
@@ -428,6 +492,11 @@ func upsertRecordTx(ctx context.Context, tx pgx.Tx, rec domain.SourceRecord) err
 		// 会让 source_id 抢走规范 ID 的位置 —— 两侧口径一旦不同，
 		// "查得到的行"就不是"写入的行"，INSERT 会撞
 		// vulnerabilities_primary_id_key 唯一约束，整条事务回滚、记录被丢弃。
+		//
+		// 回落 source_id 时按 ID 家族区分（见 canonicalPrimaryID）：
+		// 全局唯一家族的编号直接回落（跨源同名行本就是同一个漏洞），
+		// 源内局部编号回落为带源命名空间的形态（跨源同号不撞唯一键、
+		// 不静默合并成一条不相干的漏洞）。
 		newPrimary := canonicalPrimaryID(rec)
 		if newPrimary == "" {
 			return ErrEmptyPrimaryID
@@ -437,6 +506,26 @@ func upsertRecordTx(ctx context.Context, tx pgx.Tx, rec domain.SourceRecord) err
 		// 复查只用 primary_id 精确匹配（不带 id<> 排除）：
 		// id 列是 uuid 类型，与空串比较会报
 		// "invalid input syntax for type uuid"，导致整批入库失败。
+		//
+		// 复查命中的归属语义：
+		//   - newPrimary 来自记录自报的 primary_id → 命中行只能是同一个漏洞，
+		//     并入正确；
+		//   - newPrimary 是全局唯一家族的 source_id → 命中行是其它来源的同名行，
+		//     而家族编号全局唯一，并入正是想要的跨源合并；
+		//   - newPrimary 是带源命名空间的形态 → 命名空间里含来源名，
+		//     按构造只可能命中本来源自己那一行，并入正确。
+		//
+		// TOCTOU 取舍（Minor-2，控制器裁定为可接受）：
+		// 复查与 INSERT 之间存在理论上的检查-使用竞态。这里**故意不改**成
+		// `ON CONFLICT DO NOTHING`：
+		//   - 同一进程内入库是串行的（逐记录、逐事务提交），
+		//     复查到 INSERT 之间不会有其它写入者插入同一规范 ID；
+		//   - 跨进程并发时，竞态只会表现为可见的 UNIQUE 约束失败，
+		//     该条记录计入 failed 并回滚，绝不会静默污染数据；
+		//     而 `ON CONFLICT DO NOTHING` 会把竞态变成"静默跳过"——
+		//     记录被吞掉、漏洞行建出来却是空的，明细不落库，
+		//     表面成功、实际丢数据，比可见失败更危险。
+		// 因此保留"可见失败优于静默丢数据"这一取舍。
 		existing, found, err := findVulnByPrimaryExact(ctx, tx, newPrimary)
 		if err != nil {
 			return err
