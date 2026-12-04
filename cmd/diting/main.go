@@ -3,14 +3,21 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/diting/diting/internal/config"
+	"github.com/diting/diting/internal/etl"
 	"github.com/diting/diting/internal/store"
 )
 
@@ -19,8 +26,35 @@ const usageText = `谛听 diting —— 本地漏洞情报站
 用法：
   diting serve     启动 HTTP 服务（尚未实现）
   diting migrate   执行数据库迁移
+  diting import cvelistv5 [--archive <路径> | --url <资产地址>]
+                    从 cvelistV5 全量归档导入 CVE 记录
 
 配置全部来自环境变量，参见 .env.example 与设计文档 §13。
+`
+
+// importUsageText 是 import 子命令的用法说明。
+//
+// 代价提示必须写在这里：全量资产约 685 MB（双层 zip），解开后约 1.4 GB、
+// 约 35 万条 CVE 记录；导入耗时取决于机器与数据库写入速度。
+const importUsageText = `用法：
+  diting import cvelistv5 [--archive <路径> | --url <资产地址>]
+
+从 cvelistV5（CVEProject/cvelistV5）全量归档导入 CVE 记录。
+
+参数：
+  --archive <路径>   本地归档文件路径（上游资产是双层 zip：*.zip.zip）
+  --url <资产地址>   直接指定全量资产地址（GitHub Releases 的 browser_download_url）
+  --timeout <时长>   元数据请求超时，默认 60s
+
+两个参数都不给时，程序会调用 GitHub Releases API
+(GET /repos/CVEProject/cvelistV5/releases?per_page=1) 找到最新的
+「全量」资产（名字形如 YYYY-MM-DD_all_CVEs_at_midnight.zip.zip）并下载。
+
+代价提示：全量资产约 685 MB（下载解压后约 1.4 GB，约 35 万条 CVE 记录），
+导入是**可重入**的（重复导入不会产生重复行），可以随时 Ctrl-C 中断，
+中断后重新执行会跳过已入库的记录。
+
+注意：本命令不会执行数据库迁移，请先运行 diting migrate。
 `
 
 func main() {
@@ -52,6 +86,13 @@ func run(args []string) error {
 			return err
 		}
 		return runMigrate()
+	case "import":
+		fs := flag.NewFlagSet("import", flag.ContinueOnError)
+		fs.Usage = func() { fmt.Fprint(fs.Output(), usageText) }
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		return runImport(fs.Args())
 	case "help", "-h", "--help":
 		fmt.Print(usageText)
 		return nil
@@ -98,6 +139,187 @@ func runMigrate() error {
 	}
 	fmt.Printf("已应用 %d 个迁移\n", applied)
 	return nil
+}
+
+// runImport 分发 import 子命令。
+func runImport(args []string) error {
+	if len(args) == 0 {
+		fmt.Print(importUsageText)
+		return errors.New("import 缺少来源参数（当前支持 cvelistv5）")
+	}
+	switch args[0] {
+	case "cvelistv5":
+		return runImportCVElistV5(args[1:])
+	case "help", "-h", "--help":
+		fmt.Print(importUsageText)
+		return nil
+	default:
+		fmt.Print(importUsageText)
+		return fmt.Errorf("未知的 import 来源 %q", args[0])
+	}
+}
+
+// assetDownloadTimeout 是全量资产下载的超时（资产约 685 MB，按需给足时间）。
+const assetDownloadTimeout = 2 * time.Hour
+
+// runImportCVElistV5 从 cvelistV5 全量归档导入 CVE 记录。
+//
+// 走的是与增量管线**同一条入库通道**（etl.ImportCVEArchive → upsertRecord），
+// 因此可重入：重复导入不会产生重复行。
+func runImportCVElistV5(args []string) error {
+	fs := flag.NewFlagSet("import cvelistv5", flag.ContinueOnError)
+	fs.Usage = func() { fmt.Fprint(fs.Output(), importUsageText) }
+	archive := fs.String("archive", "", "本地归档文件路径（双层 zip：*.zip.zip）")
+	assetURL := fs.String("url", "", "全量资产地址")
+	timeout := fs.Duration("timeout", 60*time.Second, "元数据请求超时")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *archive != "" && *assetURL != "" {
+		return errors.New("--archive 与 --url 只能选一个")
+	}
+
+	dsn, err := config.DatabaseURL(os.Getenv)
+	if err != nil {
+		return fmt.Errorf("读取数据库连接串失败：%w", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := store.Open(ctx, dsn)
+	if err != nil {
+		return fmt.Errorf("连接数据库失败：%w", err)
+	}
+	defer pool.Close()
+
+	var (
+		source io.ReadCloser
+		desc   string
+	)
+	switch {
+	case *archive != "":
+		f, err := os.Open(*archive)
+		if err != nil {
+			return fmt.Errorf("打开归档失败：%w", err)
+		}
+		defer f.Close()
+		source = f
+		desc = *archive
+	case *assetURL != "":
+		body, size, err := downloadAsset(ctx, *assetURL)
+		if err != nil {
+			return err
+		}
+		defer body.Close()
+		source = body
+		desc = fmt.Sprintf("%s（约 %.1f MB）", *assetURL, float64(size)/(1<<20))
+	default:
+		url, size, err := latestFullArchiveURL(ctx, *timeout)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("使用最新全量资产：%s（约 %.1f MB）\n", url, float64(size)/(1<<20))
+		body, _, err := downloadAsset(ctx, url)
+		if err != nil {
+			return err
+		}
+		defer body.Close()
+		source = body
+		desc = url
+	}
+
+	fmt.Printf("开始导入 %s（解压后约 1.4 GB / 约 35 万条，可随时 Ctrl-C 中断）…\n", desc)
+	stats, err := etl.ImportCVEArchive(ctx, pool, source)
+	if err != nil {
+		fmt.Printf("导入中断：已处理 %d 条（新增 %d / 更新 %d / 失败 %d）\n",
+			stats.Total, stats.Inserted, stats.Updated, stats.Failed)
+		return fmt.Errorf("导入失败：%w", err)
+	}
+	fmt.Printf("导入完成：共 %d 条（新增 %d / 更新 %d / 失败 %d）\n",
+		stats.Total, stats.Inserted, stats.Updated, stats.Failed)
+	return nil
+}
+
+// downloadAsset 下载归档资产，返回响应体流（调用方负责关闭）。
+func downloadAsset(ctx context.Context, url string) (io.ReadCloser, int64, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, 0, fmt.Errorf("构造下载请求失败：%w", err)
+	}
+	req.Header.Set("User-Agent", "DiTing-ETL/1.0 (+https://github.com/diting/diting)")
+	client := &http.Client{Timeout: assetDownloadTimeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("下载归档失败：%w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, 0, fmt.Errorf("下载归档失败：HTTP %d", resp.StatusCode)
+	}
+	return resp.Body, resp.ContentLength, nil
+}
+
+// ghRelease 是 GitHub Releases API 的响应片段。
+type ghRelease struct {
+	// TagName 是发布标签。
+	TagName string `json:"tag_name"`
+	// Assets 是发布里的资产列表。
+	Assets []struct {
+		// Name 是资产文件名（如 2024-01-01_all_CVEs_at_midnight.zip.zip）。
+		Name string `json:"name"`
+		// Size 是资产字节数。
+		Size int64 `json:"size"`
+		// BrowserDownloadURL 是下载地址。
+		BrowserDownloadURL string `json:"browser_download_url"`
+	} `json:"assets"`
+}
+
+// latestFullArchiveURL 查询 GitHub Releases API，返回最新全量资产的地址与大小。
+//
+// 上游每天发布两个资产：
+//   - YYYY-MM-DD_all_CVEs_at_midnight.zip.zip —— 全量（约 685 MB，双层 zip）
+//   - YYYY-MM-DD_delta_CVEs_at_0800Z.zip    —— 增量（约 0.7 MB）
+//
+// 注意：不能用 git/trees?recursive=1 枚举全量（实测 truncated=true，77310 条不完整）。
+func latestFullArchiveURL(ctx context.Context, timeout time.Duration) (string, int64, error) {
+	const apiURL = "https://api.github.com/repos/CVEProject/cvelistV5/releases?per_page=1"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return "", 0, fmt.Errorf("构造 Releases 请求失败：%w", err)
+	}
+	req.Header.Set("User-Agent", "DiTing-ETL/1.0 (+https://github.com/diting/diting)")
+	req.Header.Set("Accept", "application/vnd.github+json")
+
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", 0, fmt.Errorf("查询 GitHub Releases 失败：%w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", 0, fmt.Errorf("查询 GitHub Releases 失败：HTTP %d", resp.StatusCode)
+	}
+
+	var releases []ghRelease
+	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
+		return "", 0, fmt.Errorf("解析 GitHub Releases 响应失败：%w", err)
+	}
+	for _, rel := range releases {
+		for _, a := range rel.Assets {
+			name := strings.ToLower(a.Name)
+			if strings.Contains(name, "all_cves_at_midnight") && strings.HasSuffix(name, ".zip") {
+				return a.BrowserDownloadURL, a.Size, nil
+			}
+		}
+	}
+	names := make([]string, 0)
+	for _, rel := range releases {
+		for _, a := range rel.Assets {
+			names = append(names, a.Name)
+		}
+	}
+	return "", 0, fmt.Errorf("未在最新发布里找到全量资产（可用资产：%s）", strings.Join(names, ", "))
 }
 
 // printSummary 打印配置摘要；密钥类项目只打印是否已配置，不打印取值。
