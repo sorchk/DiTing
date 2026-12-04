@@ -79,7 +79,8 @@ cd .worktrees/taskN
 
 服务启动后（`./bin/diting serve`），用 MCP Inspector 连 `http://localhost:9191/mcp`：
 
-1. 在管理界面创建一个 MCP 令牌（明文只显示一次）。
+1. 创建 MCP 令牌（明文只显示一次）：`./bin/diting mcp-token create --name inspector --allow-remote`；
+   M1 阶段还没有管理界面，管理界面的令牌创建随前端一起提供。
 2. Inspector 里把 Authorization 头设为 `Bearer <令牌>`。
 3. 调用 `server/discover`，应返回 `supportedVersions: ["2026-07-28"]` 与 `io.modelcontextprotocol/serverInfo`。
 4. 调用 `tools/list`，应看到 `search_vulnerabilities` 与 `get_vulnerability`，各带 `inputSchema` / `outputSchema`。

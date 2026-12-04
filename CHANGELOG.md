@@ -12,7 +12,9 @@
    - **认证基础**：Argon2id 密码哈希、服务端会话、登录限流与账号锁定、首个管理员引导创建、用户管理接口、审计日志写入。
    - **MCP 服务**：自研 Streamable HTTP MCP（2026-07-28 规范），提供 `server/discover`、`tools/list`、`tools/call`；工具 `search_vulnerabilities` 与 `get_vulnerability`；静态 Bearer Token 认证，令牌在数据库中管理。
    - **系统设置**：Embedding / Rerank 地址、令牌、维度与超时等运行时可调项；敏感项 AES-GCM 加密存储且只回显是否已配置；支持 HTTP / SOCKS5 代理的客户端工厂。
-   - **命令行**：服务启动、数据库迁移、全量归档导入、手工导入、别名种子、打印初始化令牌、本机破窗重置密码。
+   - **命令行**：服务启动（REST + MCP 同端口）、数据库迁移、全量归档导入、手工导入、别名种子、打印初始化令牌、本机破窗重置密码。
+   - **MCP 令牌管理命令**：`diting mcp-token create --name <名称> [--user <用户名>]`（明文只显示一次，库里只存 SHA-256 摘要与前缀）与 `diting mcp-token list`；M1 阶段没有管理界面，这是拿到可用令牌的唯一入口。
+   - **ETL 调度器**：进程内按运行时设置的间隔（`etl.sync_interval`）与随机抖动错峰执行同步，每轮按当前设置重建适配器（User-Agent、代理改动下个周期生效）；用 PostgreSQL advisory lock 保证同一来源同一时刻只有一个同步在跑，多实例或手工触发重叠时本轮直接跳过。
    - **自助改密**：`POST /api/v1/profile/password`（改密后清除「必须改密」标志并撤销其它会话）。
    - **管理员重置他人密码**：`POST /api/v1/users/{id}/reset-password` 返回一次性临时密码，仅此一次可见。
    - **REST 检索接口**：`POST /api/v1/vulnerabilities/search`，与 MCP 工具共用同一套检索服务。
@@ -31,6 +33,8 @@
    - 修复 MCP 传输层未按 2026-07-28 规范强制校验必填项的问题：每个 POST 都必须带 `MCP-Protocol-Version` 头并与 body 一致（缺失或不等一律 400 + `-32020`，`-32022` 只留给"版本本身不受支持"），`_meta.clientCapabilities` 缺失或不是对象时要按 400 + `-32602` 拒绝。
    - 修复 CNNVD XML 导入把关联 CVE 当作源内 ID 的问题（两条不同 CNNVD 编号、同一 CVE 的记录会撞唯一键相互覆盖；现在缺自身编号的条目直接跳过并计入失败数）。
    - 修复 CNNVD 导入在整包解析失败时不在 `sync_runs` 留痕的问题（运行记录此前根本不会创建，或创建后永远停在 `running`）。
+   - 修复 `diting serve` 只有桩实现、服务实际上无法启动的问题（HTTP 服务、路由与 MCP 端点、ETL 调度器与数据库迁移现在全部接在 `serve` 里）。
+   - 修复 `diting seed aliases` 只存在于 README、命令行里没有该分支的问题（别名种子此前无法写入）。
 
 3. 修改或优化了那些东西
    - 统一了 severity / status / primary_id 的归一规则（大小写不敏感 + 编号前缀归一）。

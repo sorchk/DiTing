@@ -141,6 +141,11 @@ Go + Gin；自研 Streamable HTTP MCP 对齐 2026-07-28；PostgreSQL + pgvector�
 - **A（采用）数据库 + 管理界面**（`mcp_tokens`，SHA-256 哈希，明文只显示一次）。
 - B 配置文件静态令牌：无法吊销、无法审计到人，改动要重启。
 
+**实现落点（2026-12-04）**：M1 阶段管理界面尚未提供（前端在计划 2），令牌铸造走命令行
+`diting mcp-token create --name <名称> [--user <用户名>]`（`cmd/diting/cmdtoken.go` +
+`internal/mcp/tokens.go`），`diting mcp-token list` 只显示前缀、创建时间、最后使用时间与吊销状态。
+前端就绪后同一能力以 §9 的 `GET/POST /mcp-tokens`、`DELETE /mcp-tokens/{id}` 暴露，命令行保留作为破窗手段。
+
 ### 4.8 ETL 调度
 
 - **A（采用）进程内 ticker + PostgreSQL advisory lock 互斥**，`sync_state` 记录游标。零额外依赖。
@@ -737,6 +742,8 @@ type RawRecord struct {
 - **开关独立**：手工导入受 `ETL_IMPORT_ENABLED` 控制，与定时抓取开关解耦（关掉自动同步不影响管理员的一次性导入）。
 
 **调度**：进程内 ticker（`ETL_SYNC_INTERVAL`，默认 24h），启动时错峰 + 抖动；用 PostgreSQL advisory lock 保证同一源同一时刻只有一个同步在跑；手动触发与定时共用同一入口。
+
+**调度实现（`internal/etl/sched.go`，2026-12-04）**：`Scheduler.Run` 每轮先等 `interval`+抖动再执行，**启动时不立即同步**（首次全量约 35 万条，避免实例刚起来就打满上游与数据库 IO）；间隔每轮从 `etl.sync_interval` 重新读取，因此改设置无需重启。适配器由 `AdapterFactory` **每轮重建**，`etl.user_agent` / `etl.proxy` 的改动在下一个周期生效。锁键是 `pg_try_advisory_lock(hashtext('diting:etl:'||source))`，前缀避免与迁移执行器的锁撞键；锁是会话级的，因此固定在同一条连接上取用，解锁失败时直接销毁该连接（绝不带锁回连接池）。单个来源失败或拿不到锁都不影响其余来源，`cnnvd` 出现在 `ETL_SOURCES` 里只表示"认可的来源"，不进调度队列。
 
 **出网与存储（D10 / D12）**：部署环境可直连上述源，v1.0 不提供离线导入通道。抓取需遵守各源速率限制，NVD 建议配置 API Key。所有来源的原始记录都保留在 `vulnerability_sources.raw`（JSONB，由 PostgreSQL 自动压缩），首次全量加索引的磁盘预算为 5–15 GB，部署文档需给出实测值与扩容提示。规模基线：4C8G、十几人并发。
 
