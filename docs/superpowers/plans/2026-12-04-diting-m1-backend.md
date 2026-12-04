@@ -527,6 +527,9 @@ Expected: 提交成功。
 13. **`source_id` 保持来源原样、大小写敏感**：明细表 `vulnerability_sources.source_id` 不做大小写归一，因此同源同漏洞用 `CVE-2024-9001` / `cve-2024-9001` 两种写法入库会产生 **2 行明细**（漏洞行仍是 1 行）—— 属预期行为，评论需写明。
 14. **同源判定用 `lower(s.source) = $3`**：写入侧 source 已由 `domain.NormalizeSource` 归一为小写，此处再兜一层，防止历史数据大小写不一致导致同源判定失效。
 15. **跨源合并只走 referenced 通道**：direct 的 source_id 通道只匹配**同源**行（避免短 ID 跨源误合并）；跨源合并依赖 RefURLs 解析出的 referenced 候选。source_id 形态与 primary_id 形态矛盾且目标行已存在时，会落成两条独立漏洞行 —— 宁可分开，不得丢数据。
+16. **适配器契约：`primary_id` 必须是全局唯一的公开编号**（CVE / CNNVD / CNVD / GHSA / OSV / AVD 及各生态 advisory 编号，如 `GO-` / `PYSEC-` / `RUSTSEC-` / `DSA-` / `ALSA-` / `USN-` / `ELSA-` / `RHSA-` / `SUSE-SU-` / `openSUSE-`）；源内局部编号只能写进 `source_id`，由入库层按家族判定决定是否加源命名空间。
+17. **身份键口径**：库内唯一身份键是 `vulnerabilities.primary_id`；`domain.MergeVulnerability` 返回的 `PrimaryID` 只用于合并期选主键，**不得**用于身份决策（向量化、导出、检索去重一律用 `vulnerabilities.primary_id`）。
+18. **命名空间形态不是公开编号**：`primary_id` 形如 `<已知来源名>:<编号>` 表示源内局部编号，M3 导出阶段用派生列/只读视图落地 `public_id`（命名空间形态取 NULL），本期不新增列。
 - Produces:
   ```go
   package etl

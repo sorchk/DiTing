@@ -421,6 +421,9 @@ CREATE INDEX idx_embedding_jobs_pending ON embedding_jobs(status, id) WHERE stat
 - **规范 ID 的归一只有一处（2026-12-04 裁定）**：大小写归一由 `domain.NormalizePrimaryID` 承担（去首尾空白 + 只大写 `CVE-` / `CNNVD-` / `CNVD-` 前缀；`GHSA-` / OSV / `AVD-` 等视为大小写敏感的不透明 ID）。**查、写、快照三处必须共用同一口径** —— 只写不查会让小写候选命中不了库里的大写主键，导致插入撞唯一约束、整条事务回滚、记录丢失。
 - **规范 ID 的取值来源（2026-12-04 裁定）**：写入侧的规范 ID **只取记录自身的 `primary_id`**；为空时才回落 `source_id`。回落时必须区分 ID 家族：属于**全局唯一家族**（`CVE-` / `CNNVD-` / `CNVD-` / `GHSA-` / `OSV-` / `AVD-`）的编号可直接作为规范 ID（跨源同名即同一漏洞，合并是正确行为）；**源内局部编号**（无已知家族前缀，如纯数字短编号）必须**加源命名空间** `"<source>:<source_id>"`（例如 `osv:12345`），否则两个来源的同号记录会被静默合并成一条不相干的漏洞。家族判定规则放在 domain 层，供 ETL 与适配器共用。
 - **`source_id` 大小写敏感**：明细表 `vulnerability_sources.source_id` 保留来源原样，因此同一漏洞用两种大小写写入会产生 2 行明细（漏洞行仍是 1 行）——属预期行为。
+- **命名空间形态的识别（2026-12-04 裁定）**：`primary_id` 形如 `<已知来源名>:<编号>`（来源名取自受控来源集合，如 `cvelistv5` / `nvd` / `osv` / `cnnvd` / `cnvd` / `avd`）时，表示**源内局部编号**——它**不是公开编号**，不得直接对外展示或写入合规导出。M3 导出阶段用派生列/只读视图落地 `public_id`（命名空间形态取 NULL，其余取 `primary_id`），本期不新增列。
+- **身份键口径（2026-12-04 裁定）**：`vulnerabilities.primary_id` 是库内**唯一身份键**；`domain.MergeVulnerability` 返回的 `PrimaryID` 只回答"合并期选哪个候选作主键"，**不得**用于身份决策。M2 向量化、M3 导出、检索去重一律以 `vulnerabilities.primary_id` 为准。
+- **适配器契约（2026-12-04 裁定）**：适配器填写的 `primary_id` 必须是**全局唯一的公开编号**（CVE / CNNVD / CNVD / GHSA / OSV / AVD 及各生态 advisory 编号）；源内局部编号只能写进 `source_id`。
 - **`is_domestic_only`（C1）** = 来源属于国内源（cnnvd / cnvd）**且**没有任何 CVE 关联。OSV/GHSA 无 CVE 属于正常情况，不标记为国内专属。AVD 条目若有关联 CVE 则合并进对应 CVE 记录；无 CVE 的 AVD 打 `source=avd`，同样不计入 `is_domestic_only`（PRD 2.1）。
 - 字段冲突：标题与描述按源优先级 `cvelistv5 > nvd > cnnvd > osv > avd` 取第一个非空值；CVSS 优先 NVD，缺失时用 cvelistV5；`published_at` 取最早，`modified_at` 取最晚。raw JSON 永远保留在明细表。
 - 幂等：`(source, source_id)` 唯一，重复拉取走 upsert；仅当来源记录内容变化（比较 `modified` 与 raw 哈希）时才更新主表并重新入向量队列。
