@@ -16,9 +16,8 @@ import (
 
 // 审计动作常量（设计文档 §7 的动作清单）。
 //
-// 注意：MCP 令牌动作按任务要求使用点号形式（mcp.token.create / mcp.token.delete），
-// 与设计文档 §7 表格里写的 mcp.token_create / mcp.token_revoke 拼写不同，
-// 文档同步由上层负责。
+// MCP 相关动作统一采用设计文档 §7 的下划线拼写（mcp.token_create /
+// mcp.token_revoke / mcp.tool_call），避免同一语义出现两套动作名。
 const (
 	// 认证类动作。
 	ActionLogin               = "auth.login"
@@ -44,14 +43,7 @@ const (
 	ActionSettingsTest   = "settings.test"
 
 	// MCP 动作。
-	//
-	// 任务要求使用点号形式；设计文档 §7 写的是下划线形式，两套常量都在，
-	// 文档同步后保留哪一套由上层决定。
-	ActionMCPTokenCreate = "mcp.token.create"
-	ActionMCPTokenDelete = "mcp.token.delete"
-	// ActionMCPTokenCreateLegacy 是设计文档 §7 的 mcp.token_create。
-	ActionMCPTokenCreateLegacy = "mcp.token_create"
-	// ActionMCPTokenRevoke 是设计文档 §7 的 mcp.token_revoke。
+	ActionMCPTokenCreate = "mcp.token_create"
 	ActionMCPTokenRevoke = "mcp.token_revoke"
 	ActionMCPToolCall    = "mcp.tool_call"
 

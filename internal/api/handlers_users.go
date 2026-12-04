@@ -201,9 +201,9 @@ func (s *server) handleUpdateUser(c *gin.Context) {
 		}
 	}
 
-	// 禁用用户时撤销其全部会话。
+	// 禁用用户时撤销其全部会话、未消费 challenge 与 MCP 令牌。
 	if req.IsActive != nil && !*req.IsActive {
-		if err := s.deps.Sessions.RevokeAllForUser(ctx, id); err != nil {
+		if err := s.revokeAllForUser(ctx, id); err != nil {
 			respondError(c, http.StatusInternalServerError, codeInternal, "撤销用户会话失败")
 			return
 		}

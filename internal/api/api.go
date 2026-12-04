@@ -27,6 +27,11 @@ const csrfHeaderName = "X-DiTing-Request"
 // 初始化令牌请求头。
 const setupTokenHeaderName = "X-Setup-Token"
 
+// mcpEndpointPath 是 MCP 端点的路径。
+//
+// 设计文档 §12：MCP 是独立端点，不在 REST 前缀 /api/v1 之内。
+const mcpEndpointPath = "/mcp"
+
 // 错误码。
 const (
 	codeInvalidRequest     = "invalid_request"
@@ -58,6 +63,11 @@ type Deps struct {
 	Sessions *auth.SessionManager
 	// Audit 是审计记录器。
 	Audit *audit.Recorder
+	// MCPHandler 是 MCP 端点处理器（可为 nil）。
+	//
+	// MCP 走独立端点 POST /mcp，不在 REST 前缀内；
+	// 它用 Bearer Token 认证，不依赖会话，因此不受 CSRF 守卫约束。
+	MCPHandler http.Handler
 }
 
 // server 持有全部依赖，并实现各接口的处理函数。
@@ -86,15 +96,30 @@ func NewRouter(deps Deps) *gin.Engine {
 	users.GET("", s.handleListUsers)
 	users.POST("", s.handleCreateUser)
 	users.PATCH("/:id", s.handleUpdateUser)
+	users.POST("/:id/reset-password", s.handleResetUserPassword)
 
-	// 漏洞检索接口由 Task 12/15 接线，先占位返回 501。
-	v1.POST("/vulnerabilities/search", s.handleSearchNotImplemented)
+	// 个人中心：自助改密。must_change_password 的会话只能调用这一个接口。
+	// 设计文档 §12 列的是 POST /profile/password，§7 的白名单也写 POST；
+	// PATCH 同样放行，避免两种写法都能用。
+	v1.POST("/profile/password", s.requireAuth(), s.mustChangePasswordGuard(), s.handleChangePassword)
+	v1.PATCH("/profile/password", s.requireAuth(), s.mustChangePasswordGuard(), s.handleChangePassword)
+
+	// MCP 端点：独立于 REST 前缀，用 Bearer Token 认证。
+	if deps.MCPHandler != nil {
+		r.Any(mcpEndpointPath, gin.WrapH(deps.MCPHandler))
+	}
+
+	// 漏洞检索接口复用 internal/search 服务（Task 12）。
+	v1.POST("/vulnerabilities/search", s.requireAuth(), s.mustChangePasswordGuard(), s.handleSearch)
 
 	return r
 }
 
 // contextKey 是 gin 上下文里存放当前用户的键。
 const contextKeyCurrentUser = "diting.current_user"
+
+// contextKeyCurrentSession 是 gin 上下文里存放当前会话 ID 的键。
+const contextKeyCurrentSession = "diting.current_session"
 
 // currentUser 是当前请求对应的用户信息。
 type currentUser struct {
@@ -117,8 +142,16 @@ func respondError(c *gin.Context, status int, code, message string) {
 // csrfGuard 校验状态变更请求的自定义头与来源。
 //
 // 要求同时满足：请求头 X-DiTing-Request: 1，且 Origin 或 Referer 指向配置的 PublicOrigin。
+//
+// MCP 端点（/mcp）不在此守卫范围内：它面向 AI Agent 客户端，
+// 用 Bearer Token 认证，且按 MCP 规范用 Origin 白名单防 DNS 重绑定。
 func (s *server) csrfGuard() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if c.Request.URL.Path == mcpEndpointPath {
+			c.Next()
+			return
+		}
+
 		switch c.Request.Method {
 		case http.MethodPost, http.MethodPatch, http.MethodPut, http.MethodDelete:
 		default:
@@ -195,6 +228,7 @@ func (s *server) requireAuth() gin.HandlerFunc {
 			Role:               user.Role,
 			MustChangePassword: user.MustChangePassword,
 		})
+		c.Set(contextKeyCurrentSession, sess.ID)
 		c.Next()
 	}
 }
@@ -250,9 +284,4 @@ func currentUserOf(c *gin.Context) *currentUser {
 		return nil
 	}
 	return user
-}
-
-// handleSearchNotImplemented 是漏洞检索接口的占位实现。
-func (s *server) handleSearchNotImplemented(c *gin.Context) {
-	respondError(c, http.StatusNotImplemented, codeNotImplemented, "漏洞检索接口尚未实现")
 }

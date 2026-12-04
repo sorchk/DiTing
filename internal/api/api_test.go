@@ -33,22 +33,34 @@ type env struct {
 	router *gin.Engine
 }
 
-// newEnv 建立测试环境：独立 schema、执行迁移、装配路由。
-func newEnv(t *testing.T) *env {
+// testsupportPool 建立隔离的测试库（独立 schema）并执行迁移。
+func testsupportPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 
 	pool := testsupport.NewTestDB(t)
 	if err := store.Migrate(t.Context(), pool); err != nil {
 		t.Fatalf("执行迁移失败：%v", err)
 	}
+	return pool
+}
 
-	cfg := &config.Config{
+// testCfg 返回测试用配置。
+func testCfg() *config.Config {
+	return &config.Config{
 		BindAddr:            "127.0.0.1:0",
 		PublicOrigin:        testOrigin,
 		SessionCookieSecure: false,
 		SessionTTL:          time.Hour,
 		SetupToken:          testSetupToken,
 	}
+}
+
+// newEnv 建立测试环境：独立 schema、执行迁移、装配路由。
+func newEnv(t *testing.T) *env {
+	t.Helper()
+
+	pool := testsupportPool(t)
+	cfg := testCfg()
 
 	gin.SetMode(gin.TestMode)
 	return &env{
@@ -707,13 +719,14 @@ func TestListUsers(t *testing.T) {
 	}
 }
 
-// TestSearchEndpointNotImplemented 断言尚未接线的检索接口返回 501。
-func TestSearchEndpointNotImplemented(t *testing.T) {
+// TestSearchEndpointRequiresSession 断言检索接口必须登录。
+//
+// 检索接口已接线（Task 12/15），未登录时返回 401。
+func TestSearchEndpointRequiresSession(t *testing.T) {
 	e := newEnv(t)
-	e.setupAdmin(t)
 
 	rr := e.do(t, http.MethodPost, "/api/v1/vulnerabilities/search", map[string]any{"software_name": "nginx"})
-	if rr.Code != http.StatusNotImplemented {
-		t.Fatalf("未实现的检索接口应返回 501，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("未登录检索应返回 401，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
 	}
 }

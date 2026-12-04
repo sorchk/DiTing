@@ -27,6 +27,7 @@ package testsupport
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -69,6 +70,15 @@ func skipWithoutDatabaseURL(t *testing.T) {
 	t.Skip("需要 PostgreSQL：请设置 DATABASE_URL 或 DITING_TEST_DATABASE_URL（仓库本地 .env 已提供，make test 会自动加载）")
 }
 
+// NewTestDBWithSchema 建立测试连接池，并返回测试 schema 名。
+//
+// 供需要「按连接串」打开连接的测试使用（例如 CLI 子命令从环境变量读连接串）：
+// 调用方可以把 schema 拼进连接串的 search_path 参数，得到指向同一测试 schema 的连接串。
+func NewTestDBWithSchema(t *testing.T) (*pgxpool.Pool, string) {
+	t.Helper()
+	return newTestDB(t, true)
+}
+
 // NewTestDB 建立一个只属于本次测试的 PostgreSQL 连接池（独立 schema）。
 //
 // 行为：
@@ -81,6 +91,13 @@ func skipWithoutDatabaseURL(t *testing.T) {
 //
 // 返回的连接池指向测试 schema：迁移与测试代码里不带前缀的表名都落在这里。
 func NewTestDB(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	pool, _ := newTestDB(t, false)
+	return pool
+}
+
+// newTestDB 是 NewTestDB 与 NewTestDBWithSchema 的共同实现。
+func newTestDB(t *testing.T, withSchema bool) (*pgxpool.Pool, string) {
 	t.Helper()
 
 	ctx := context.Background()
@@ -143,7 +160,32 @@ func NewTestDB(t *testing.T) *pgxpool.Pool {
 		_ = adminConn.Close(ctx)
 	})
 
-	return pool
+	if withSchema {
+		return pool, schema
+	}
+	return pool, schema
+}
+
+// DSNForSchema 返回指向指定测试 schema 的连接串。
+//
+// 用于「按连接串打开连接」的测试（例如 CLI 子命令从环境变量读 DATABASE_URL）：
+// 在原连接串上追加 search_path 参数，语义与 NewTestDB 的连接池一致。
+func DSNForSchema(t *testing.T, schema string) string {
+	t.Helper()
+
+	dsn := testDatabaseURL()
+	if dsn == "" {
+		skipWithoutDatabaseURL(t)
+	}
+
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Skipf("需要 PostgreSQL：解析连接串失败：%v", err)
+	}
+	q := u.Query()
+	q.Set("search_path", schema+",public")
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 // RequireVector 检查目标库里是否已安装 vector 扩展。

@@ -45,6 +45,12 @@ const (
 	KeyETLProxy            = "etl.proxy"
 	KeyETLAVDEnabled       = "etl.avd_enabled"
 	KeyETLAVDCrawlInterval = "etl.avd_crawl_interval"
+
+	// KeySetupToken 是初始化令牌（bootstrap token）的存储键。
+	//
+	// 设计文档 §7:518：SETUP_TOKEN 显式配置时优先用环境变量；
+	// 未配置时可用 `diting setup-token --generate` 生成并存到这张表。
+	KeySetupToken = "auth.setup_token"
 )
 
 // cacheTTL 是进程内缓存的有效期。

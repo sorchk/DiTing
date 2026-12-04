@@ -21,7 +21,15 @@ import (
 	"github.com/diting/diting/internal/auth"
 	"github.com/diting/diting/internal/config"
 	"github.com/diting/diting/internal/etl"
+	"github.com/diting/diting/internal/mcp"
+	"github.com/diting/diting/internal/search"
 	"github.com/diting/diting/internal/store"
+)
+
+// appName 与 appVersion 是对外暴露的服务标识（写进 MCP serverInfo）。
+const (
+	appName    = "diting"
+	appVersion = "0.1.0"
 )
 
 const usageText = `谛听 diting —— 本地漏洞情报站
@@ -35,6 +43,10 @@ const usageText = `谛听 diting —— 本地漏洞情报站
   diting import cvelistv5 [--archive <路径> | --url <资产地址>]
                     从 cvelistV5 全量归档导入 CVE 记录
   diting seed aliases   写入内置的人工产品别名种子
+  diting setup-token [--generate]
+                     打印初始化令牌（bootstrap token）
+  diting admin reset-password <用户名>
+                     本机破窗：重置指定用户密码
 
 配置全部来自环境变量，参见 .env.example 与设计文档 §13。
 `
@@ -181,6 +193,15 @@ func run(args []string) error {
 			return err
 		}
 		return runImport(fs.Args())
+	case "admin":
+		fs := flag.NewFlagSet("admin", flag.ContinueOnError)
+		fs.Usage = func() { fmt.Fprint(fs.Output(), adminUsageText) }
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		return runAdmin(fs.Args())
+	case "setup-token":
+		return runSetupToken(args[1:])
 	case "help", "-h", "--help":
 		fmt.Print(usageText)
 		return nil
@@ -230,11 +251,32 @@ func runServe(allowRemote bool) error {
 
 	sessions := auth.NewSessionManager(pool, cfg.SessionTTL)
 	recorder := audit.New(pool)
+
+	// MCP 端点：独立端点 POST /mcp，用 Bearer Token 认证。
+	// 令牌由数据库管理（明文只显示一次，库里只存 SHA-256）。
+	mcpHandler := mcp.NewHandler(mcp.Deps{
+		Search:         search.New(pool),
+		Tokens:         mcp.NewDBTokenVerifier(pool),
+		Audit:          mcp.NewAuditSink(recorder),
+		ServerName:     appName,
+		ServerVersion:  appVersion,
+		AllowedOrigins: cfg.MCPAllowedOrigins,
+	})
+
+	// 初始化令牌：环境变量优先；未配置时回落到系统设置表里的 auth.setup_token
+	// （由 `diting setup-token --generate` 写入）。
+	if cfg.SetupToken == "" {
+		if token, err := loadSetupToken(ctx, pool); err == nil && token != "" {
+			cfg.SetupToken = token
+		}
+	}
+
 	router := api.NewRouter(api.Deps{
-		Pool:     pool,
-		Cfg:      cfg,
-		Sessions: sessions,
-		Audit:    recorder,
+		Pool:       pool,
+		Cfg:        cfg,
+		Sessions:   sessions,
+		Audit:      recorder,
+		MCPHandler: mcpHandler,
 	})
 
 	srv := &http.Server{

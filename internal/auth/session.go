@@ -150,6 +150,21 @@ func (m *SessionManager) RevokeAllForUser(ctx context.Context, userID uuid.UUID)
 	return nil
 }
 
+// RevokeAllForUserExcept 撤销某用户除指定会话外的全部未撤销会话。
+//
+// 用于「修改密码后撤销其他会话」：当前会话保留，其余全部失效。
+func (m *SessionManager) RevokeAllForUserExcept(ctx context.Context, userID, keepID uuid.UUID) error {
+	if m.pool == nil {
+		return errors.New("会话管理器未配置数据库连接池")
+	}
+	const q = `UPDATE sessions SET revoked_at = NOW()
+	            WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL`
+	if _, err := m.pool.Exec(ctx, q, userID, keepID); err != nil {
+		return fmt.Errorf("撤销用户会话失败：%w", err)
+	}
+	return nil
+}
+
 // hashToken 计算会话令牌的 SHA-256 十六进制值。
 func hashToken(token string) string {
 	sum := sha256.Sum256([]byte(token))

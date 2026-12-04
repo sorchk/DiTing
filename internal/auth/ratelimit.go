@@ -140,3 +140,43 @@ func (l *Limiter) IPFailures(ctx context.Context, ip string) (int, error) {
 func (l *Limiter) IPBlocked(_ context.Context, failures int) bool {
 	return failures >= MaxIPFailuresPerHour
 }
+
+// IPBlock 判断该 IP 是否处于冷却期，并返回冷却结束时间。
+//
+// 判定规则（设计文档 §7）：最近一小时失败次数达到 MaxIPFailuresPerHour 时，
+// 从最近一次失败起冷却 IPLockDuration；冷却期内拒绝该 IP 的登录请求。
+// 冷却结束后计数窗口自然滑动，IP 重新可用。
+func (l *Limiter) IPBlock(ctx context.Context, ip string) (bool, time.Time, error) {
+	if l.pool == nil {
+		return false, time.Time{}, errors.New("限流器未配置数据库连接池")
+	}
+
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		// 非法 IP 无法统计，按未封禁处理。
+		return false, time.Time{}, nil
+	}
+
+	const q = `SELECT COUNT(*), MAX(created_at)
+	             FROM audit_logs
+	            WHERE action = 'auth.login'
+	              AND ip = $1
+	              AND detail->>'failed' = 'true'
+	              AND created_at > NOW() - $2::interval`
+	var (
+		count    int
+		lastFail *time.Time
+	)
+	if err := l.pool.QueryRow(ctx, q, addr, ipFailureWindow).Scan(&count, &lastFail); err != nil {
+		return false, time.Time{}, fmt.Errorf("统计 IP 登录失败次数失败：%w", err)
+	}
+	if count < MaxIPFailuresPerHour || lastFail == nil {
+		return false, time.Time{}, nil
+	}
+
+	until := lastFail.Add(IPLockDuration)
+	if !until.After(time.Now()) {
+		return false, time.Time{}, nil
+	}
+	return true, until, nil
+}

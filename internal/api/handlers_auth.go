@@ -159,13 +159,14 @@ func (s *server) handleLogin(c *gin.Context) {
 	ctx := c.Request.Context()
 	ip := s.clientIP(c)
 
-	// IP 维度限流：一小时内失败次数超限直接拒绝。
-	failures, err := s.limiter.IPFailures(ctx, ip)
+	// IP 维度限流：一小时内失败次数超限后冷却 15 分钟。
+	blocked, until, err := s.limiter.IPBlock(ctx, ip)
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, codeInternal, "校验登录限流状态失败")
 		return
 	}
-	if failures >= auth.MaxIPFailuresPerHour {
+	if blocked {
+		c.Header("Retry-After", retryAfterSeconds(until))
 		respondError(c, http.StatusTooManyRequests, codeIPRateLimited, "该来源的登录尝试过于频繁，请稍后再试")
 		return
 	}

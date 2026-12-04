@@ -172,6 +172,17 @@ func DatabaseURL(getenv func(string) string) (string, error) {
 	return dsn, nil
 }
 
+// OTPEncryptionKey 解析 OTP 加密密钥，返回 32 字节密钥。
+//
+// 单独暴露给只需要密钥的子命令（如 diting setup-token 需要加密系统设置项）。
+// 返回值不包含密钥内容，错误信息里也不会泄漏密钥。
+func OTPEncryptionKey(getenv func(string) string) ([]byte, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	return parseOTPEncryptionKey(getenv("OTP_ENCRYPTION_KEY"))
+}
+
 // Validate 校验配置，返回全部问题的合并错误；错误信息中包含出问题的环境变量名。
 //
 // 对同一个变量只报一次错：OTP 密钥的长度问题在解析阶段（parseOTPEncryptionKey）已经报过，
