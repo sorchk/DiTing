@@ -99,9 +99,17 @@ type Reference struct {
 
 // Affected 是一个受影响产品条目。
 type Affected struct {
-	Vendor        string    `json:"vendor"`
-	Product       string    `json:"product"`
-	Platforms     []string  `json:"platforms"`
+	Vendor    string   `json:"vendor"`
+	Product   string   `json:"product"`
+	Platforms []string `json:"platforms"`
+	// PackageName 是受影响包名（Red Hat 等 CNA 的写法）。
+	//
+	// CVE 5.0 里 product 与 packageName 都可选，实测大量记录只给 packageName
+	// （例如 CVE-2026-89059 的 RESTEasy 条目），product 缺失。
+	// 产品名是检索入口，product 为空时用 packageName 兜底。
+	PackageName string `json:"packageName"`
+	// CollectionURL 是包集合地址（packageName 所属的仓库/发布页）。
+	CollectionURL string    `json:"collectionURL"`
 	DefaultStatus string    `json:"defaultStatus"`
 	Versions      []Version `json:"versions"`
 }
@@ -384,8 +392,14 @@ func affectedRows(item Affected) []domain.AffectedProduct {
 	vendor := domain.NormalizeVendor(item.Vendor)
 	product := domain.NormalizeProduct(item.Product)
 	display := strings.TrimSpace(item.Product)
-	if vendor == "" && product == "" {
-		// 既没有厂商也没有产品名：无可用身份信息，不产出。
+	if product == "" {
+		// product 缺失时用 packageName 兜底（Red Hat 等 CNA 的常见写法）。
+		product = domain.NormalizeProduct(item.PackageName)
+		display = strings.TrimSpace(item.PackageName)
+	}
+	if product == "" {
+		// 产品名是检索入口：product 与 packageName 都缺失的行没有任何检索价值，
+		// 只会在 affected_products 里留下空产品的行，直接不产出。
 		return nil
 	}
 

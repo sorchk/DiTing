@@ -66,6 +66,22 @@ go vet ./... && gofmt -l internal/ cmd/   # 静态检查（gofmt 不要带 "."�
 - **SKIP 不等于通过**：用例被跳过时要查明原因（通常是环境变量没加载）。
 - 性能基准默认关闭，显式开启：`DITING_BENCH=1 go test ./internal/search/ -run TestSearchP95`。
 
+### 真实上游冒烟（`-tags live`）
+
+默认测试全部用 fixture、不联网；以下用例走**真实上游**，用来发现"fixture 与上游
+真实形态不符"的问题（上游改版、字段可选性被误当成必填）。发布前建议跑一次：
+
+```bash
+go test -tags live ./internal/etl/adapters/cvelistv5/ -run Live -v -timeout 15m
+go test -tags live ./internal/etl/adapters/nvd/ -run Live -v -timeout 15m
+go test -tags live ./internal/etl/adapters/osv/ -run Live -v -timeout 20m
+go test -tags live ./internal/etl/ -run Live -v -timeout 20m   # 真实数据跑完整落库路径
+```
+
+- 这些用例会真的访问 cvelistV5 / NVD / OSV，需要出网；NVD 无 API Key 时限速严格，用例只取单页。
+- OSV 用例下载 Go 生态全量包（约 13 MB）。
+- `internal/etl` 的那条会在隔离 schema 里建库、跑完整管线和写入，不碰 public。
+
 ## worktree 并行开发
 
 ```bash

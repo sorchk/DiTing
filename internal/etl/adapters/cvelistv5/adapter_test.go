@@ -839,3 +839,63 @@ func TestParse_PrefersEnglishDescription(t *testing.T) {
 		t.Errorf("version_exact = %q，期望 1.0.0", rec.Affected[0].VersionExact)
 	}
 }
+
+// TestParse_ProductFallsBackToPackageName 验证 product 缺失时用 packageName 兜底。
+//
+// 上游真实形态（CVE-2026-89059，Red Hat 风格）：affected[] 条目只给
+// vendor + packageName，没有 product；此前会把产品名解析成空串，
+// 落库后得到没有产品名的受影响行，检索永远查不到。
+func TestParse_ProductFallsBackToPackageName(t *testing.T) {
+	raw := []byte(`{
+      "dataType": "CVE_RECORD",
+      "dataVersion": "5.0",
+      "cveMetadata": {"cveId": "CVE-2026-89059", "state": "PUBLISHED"},
+      "containers": {"cna": {
+        "affected": [{
+          "vendor": "Red Hat",
+          "packageName": "RESTEasy",
+          "collectionURL": "https://github.com/resteasy/resteasy",
+          "versions": [{"status": "affected", "version": "0", "lessThan": "6.2.19.Final", "versionType": "maven"}]
+        }]
+      }}
+    }`)
+	rec, err := cverec.Parse(raw, "CVE-2026-89059")
+	if err != nil {
+		t.Fatalf("解析记录失败：%v", err)
+	}
+	if len(rec.Affected) != 1 {
+		t.Fatalf("受影响行数 = %d，期望 1", len(rec.Affected))
+	}
+	row := rec.Affected[0]
+	if row.Product != domain.NormalizeProduct("RESTEasy") {
+		t.Errorf("product = %q，期望用 packageName 兜底为 %q", row.Product, domain.NormalizeProduct("RESTEasy"))
+	}
+	if row.ProductDisplay != "RESTEasy" {
+		t.Errorf("product_display = %q，期望保留原文 \"RESTEasy\"", row.ProductDisplay)
+	}
+	if row.Vendor != domain.NormalizeVendor("Red Hat") {
+		t.Errorf("vendor = %q，期望归一化值", row.Vendor)
+	}
+}
+
+// TestParse_NoProductNoPackageNameSkipped 验证产品名与包名都缺失时不出行。
+func TestParse_NoProductNoPackageNameSkipped(t *testing.T) {
+	raw := []byte(`{
+      "dataType": "CVE_RECORD",
+      "dataVersion": "5.0",
+      "cveMetadata": {"cveId": "CVE-2026-80001", "state": "PUBLISHED"},
+      "containers": {"cna": {
+        "affected": [{
+          "vendor": "Some Vendor",
+          "versions": [{"status": "affected", "version": "1.0"}]
+        }]
+      }}
+    }`)
+	rec, err := cverec.Parse(raw, "CVE-2026-80001")
+	if err != nil {
+		t.Fatalf("解析记录失败：%v", err)
+	}
+	if len(rec.Affected) != 0 {
+		t.Fatalf("受影响行数 = %d，期望 0（没有产品名无法被检索）", len(rec.Affected))
+	}
+}
