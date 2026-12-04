@@ -558,17 +558,18 @@ CREATE TABLE system_settings (
 3. 客户端必须发 `Accept: application/json, text/event-stream`；本服务始终返回 `Content-Type: application/json`。缺少 Accept 时仍按 JSON 处理（我的决定，避免误拒非严格客户端）。
 4. `Mcp-Method` 头必须与 `body.method` 一致；缺失或不匹配 → HTTP 400 + `-32020 HeaderMismatch`。
 5. `Mcp-Name`（`tools/call`）必须与 `params.name` 一致，支持 `=?base64?…?=` 哨兵解码；不一致 → 400 + HeaderMismatch。工具 schema 不声明 `x-mcp-header`，因此不实现 `Mcp-Param-*` 镜像头，收到时忽略（列为 M1 实测项）。
-6. `MCP-Protocol-Version` 头必须与 `_meta["io.modelcontextprotocol/protocolVersion"]` 一致，不一致 → 400 + HeaderMismatch；版本不在支持列表 → 400 + `-32022 UnsupportedProtocolVersionError`，`data.supported = ["2026-07-28"]`、`data.requested` 为请求版本。
-7. 请求 `_meta` 缺 `io.modelcontextprotocol/protocolVersion` 或 `io.modelcontextprotocol/clientCapabilities` → HTTP 400 + `-32602`。
-8. 不依赖客户端未声明的能力（本服务不要求任何客户端能力，因此不会触发 `-32021`）。
-9. Origin 头存在且不在白名单 → 403；不存在（非浏览器客户端）→ 放行。
-10. 未知方法 → HTTP 404 + `-32601`；对 `initialize` 的错误消息中写明支持的协议版本（规范 SHOULD，便于 legacy 客户端给出可读诊断）。
-11. 所有 result 含 `resultType: "complete"`；result `_meta` 含 `io.modelcontextprotocol/serverInfo`。
-12. 无状态：不读不写 `Mcp-Session-Id`，忽略 `Last-Event-ID`，不依赖同一连接上的先前请求。
-13. **必须**实现 `server/discover`：返回 `resultType`、`supportedVersions: ["2026-07-28"]`、`capabilities: {"tools": {}}`、`_meta["io.modelcontextprotocol/serverInfo"]`、`instructions`（给 LLM 的使用说明）、`ttlMs`、`cacheScope`。
-14. 只使用规范定义的错误码：`-32700/-32600/-32601/-32602/-32603`、`-32020`、`-32021`、`-32022`；不使用 `-32002`、`-32042`，不使用 `-32000..-32019`。
-15. 请求体上限 1 MiB（超出 → 413）；单请求处理超时 30s；Rerank 内部超时 3s。
-16. 不实现 SSE、subscriptions、MRTR、resources、prompts、logging、分页游标。
+6. 每个 POST **必须**带 `MCP-Protocol-Version` 头：头缺失 → 400 + `-32020 HeaderMismatch`；头与 `_meta["io.modelcontextprotocol/protocolVersion"]` 不一致 → 同样 400 + `-32020`（报错码必须分清"头对不上"与"版本不支持"，否则客户端会误以为换个版本就能重试）。
+7. 版本不在支持列表 → 400 + `-32022 UnsupportedProtocolVersionError`，`data.supported = ["2026-07-28"]`、`data.requested` 为请求版本。
+8. 请求 `_meta` 的 `io.modelcontextprotocol/protocolVersion` 与 `io.modelcontextprotocol/clientCapabilities` 均为**必填**：缺 protocolVersion、缺 clientCapabilities、或 clientCapabilities 不是对象 → HTTP 400 + `-32602`（malformed request）。
+9. 不依赖客户端未声明的能力（本服务不要求任何客户端能力，因此不会触发 `-32021`）。
+10. Origin 头存在且不在白名单 → 403；不存在（非浏览器客户端）→ 放行。
+11. 未知方法 → HTTP 404 + `-32601`；对 `initialize` 的错误消息中写明支持的协议版本（规范 SHOULD，便于 legacy 客户端给出可读诊断）。
+12. 所有 result 含 `resultType: "complete"`；result `_meta` 含 `io.modelcontextprotocol/serverInfo`。
+13. 无状态：不读不写 `Mcp-Session-Id`，忽略 `Last-Event-ID`，不依赖同一连接上的先前请求。
+14. **必须**实现 `server/discover`：返回 `resultType`、`supportedVersions: ["2026-07-28"]`、`capabilities: {"tools": {}}`、`_meta["io.modelcontextprotocol/serverInfo"]`、`instructions`（给 LLM 的使用说明）、`ttlMs`、`cacheScope`。
+15. 只使用规范定义的错误码：`-32700/-32600/-32601/-32602/-32603`、`-32020`、`-32021`、`-32022`；不使用 `-32002`、`-32042`，不使用 `-32000..-32019`。
+16. 请求体上限 1 MiB（超出 → 413）；单请求处理超时 30s；Rerank 内部超时 3s。
+17. 不实现 SSE、subscriptions、MRTR、resources、prompts、logging、分页游标。
 
 ### 8.2 工具契约
 
@@ -727,6 +728,13 @@ type RawRecord struct {
 | OSV | GCS 批量包 | 各 ecosystem `all.zip` + `modified` 时间 | 生态范围由 `ETL_OSV_ECOSYSTEMS` 控制，默认 npm、pypi、go、maven、debian、alpine；**全量历史**（D11） |
 | CNNVD | XML | 管理员手工导入（`diting import cnnvd <file\|dir>`） | **2026-12-04 实测**：站点为 SPA，接口在 `/cnnvdweb/*` 且需前端签名（`/cnnvdweb/tourist/sign` + `X-Appid`/`X-Timestamp`），未签名返回 `5111 缺少必要的签名校验参数！`；官方 XML 包下载入口同属签名+权限体系 → 不做逆向自动抓取，改为手工导入通道；CNVD 备选实测 HTTP 521，暂不采用 |
 | AVD（P2/M3） | colly 网页抓取 | 列表页翻页 + 去重 | 默认关闭；失败静默跳过；仅列表页核心字段 |
+
+**CNNVD 手工导入的口径（2026-12-04 裁定）**：
+- **源内唯一键只能是条目自身的 CNNVD 编号**。缺自身编号的条目（哪怕带关联 CVE）一律跳过并计入失败数——用关联 CVE 顶替 `source_id` 会让两条不同 CNNVD 编号、同一 CVE 的记录撞 `(source, source_id)` 唯一键而相互覆盖。
+- **关联 CVE 只认显式 CVE 字段**（`cveid` / `cve-id` / `cveId` / `CVE_ID` / `cve` 等）。编号字段里的 CVE 形态取值与参考链接里的 CVE 都**不**算关联，链接只进 `ref_urls`。
+- **解析必须流式**：识别到记录元素时只解码这一棵子树，解完立即转成记录并释放；整包元素树不得同时驻留内存（年度包可达数百 MB）。
+- **失败必须留痕**：整包解析失败同样在 `sync_runs` 建一条 `status='failed'` 记录并写原因（不得让运行记录缺失或停在 `running`）；单条入库失败计入 `failed` 不中断整批；目录导入时单个包失败不中断其余包，最后汇总并以非 0 退出码结束。
+- **开关独立**：手工导入受 `ETL_IMPORT_ENABLED` 控制，与定时抓取开关解耦（关掉自动同步不影响管理员的一次性导入）。
 
 **调度**：进程内 ticker（`ETL_SYNC_INTERVAL`，默认 24h），启动时错峰 + 抖动；用 PostgreSQL advisory lock 保证同一源同一时刻只有一个同步在跑；手动触发与定时共用同一入口。
 
