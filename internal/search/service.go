@@ -71,27 +71,30 @@ type Query struct {
 }
 
 // Item 是一条检索结果。
+//
+// JSON 字段名与 MCP 工具声明的 outputSchema 保持一致（snake_case），
+// 这样 structuredContent 才能与 schema 对齐。
 type Item struct {
-	PrimaryID    string
-	Title        string
-	Severity     string
-	CVSSV3Score  *float64
-	PublishedAt  *time.Time
-	Status       string
-	VersionMatch string
-	SourceIDs    []string
-	Description  string
+	PrimaryID    string     `json:"primary_id"`
+	Title        string     `json:"title"`
+	Severity     string     `json:"severity"`
+	CVSSV3Score  *float64   `json:"cvss_v3_score,omitempty"`
+	PublishedAt  *time.Time `json:"published_at,omitempty"`
+	Status       string     `json:"status"`
+	VersionMatch string     `json:"version_match"`
+	SourceIDs    []string   `json:"source_ids"`
+	Description  string     `json:"description,omitempty"`
 }
 
 // Result 是一次检索的结果。
 type Result struct {
-	Items             []Item
-	Total             int64
-	Page              int
-	PageSize          int
-	EnhancementStatus string
-	Degraded          bool
-	DegradedReason    string
+	Items             []Item `json:"items"`
+	Total             int64  `json:"total"`
+	Page              int    `json:"page"`
+	PageSize          int    `json:"page_size"`
+	EnhancementStatus string `json:"enhancement_status"`
+	Degraded          bool   `json:"degraded"`
+	DegradedReason    string `json:"degraded_reason"`
 }
 
 // Service 结构化检索服务。
