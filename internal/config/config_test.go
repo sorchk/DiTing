@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -25,13 +26,13 @@ func validEnv(overrides map[string]string) func(string) string {
 }
 
 func TestLoadFromEnv_Defaults(t *testing.T) {
-	// 不设置任何环境变量：必填项缺失会报错，但返回值已填入默认值，便于诊断。
-	c, err := LoadFromEnv(func(string) string { return "" })
-	if c == nil {
-		t.Fatal("期望返回非 nil 的 *Config（用于检查默认值）")
+	// 只提供必填项，其余环境变量留空，检查默认值。
+	c, err := LoadFromEnv(validEnv(nil))
+	if err != nil {
+		t.Fatalf("期望合法的配置通过校验，实际错误：%v", err)
 	}
-	if err == nil {
-		t.Error("期望缺少必填项 DATABASE_URL 时返回错误")
+	if c == nil {
+		t.Fatal("期望返回非 nil 的 *Config")
 	}
 
 	if c.BindAddr != "127.0.0.1:9191" {
@@ -70,9 +71,12 @@ func TestLoadFromEnv_Defaults(t *testing.T) {
 }
 
 func TestLoadFromEnv_MissingDatabaseURL(t *testing.T) {
-	_, err := LoadFromEnv(func(string) string { return "" })
+	c, err := LoadFromEnv(func(string) string { return "" })
 	if err == nil {
 		t.Fatal("期望缺少 DATABASE_URL 时返回错误")
+	}
+	if c != nil {
+		t.Errorf("期望校验失败时返回 nil 配置，实际返回 %+v", c)
 	}
 	if !strings.Contains(err.Error(), "DATABASE_URL") {
 		t.Errorf("错误信息 = %q，期望包含 %q", err.Error(), "DATABASE_URL")
@@ -80,7 +84,7 @@ func TestLoadFromEnv_MissingDatabaseURL(t *testing.T) {
 }
 
 func TestLoadFromEnv_OTPKeyMustBe32Bytes(t *testing.T) {
-	_, err := LoadFromEnv(func(k string) string {
+	c, err := LoadFromEnv(func(k string) string {
 		switch k {
 		case "DATABASE_URL":
 			return "postgres://x/y"
@@ -92,8 +96,18 @@ func TestLoadFromEnv_OTPKeyMustBe32Bytes(t *testing.T) {
 	if err == nil {
 		t.Fatal("期望 OTP_ENCRYPTION_KEY 长度非法时返回错误")
 	}
+	if c != nil {
+		t.Errorf("期望校验失败时返回 nil 配置，实际返回 %+v", c)
+	}
 	if !strings.Contains(err.Error(), "OTP_ENCRYPTION_KEY") {
 		t.Errorf("错误信息 = %q，期望包含 %q", err.Error(), "OTP_ENCRYPTION_KEY")
+	}
+	// 同一变量只应出现一条信息：解析阶段已经报出真实长度，不应再冒出冲突的长度描述。
+	if !strings.Contains(err.Error(), "实际 5 字节") {
+		t.Errorf("错误信息 = %q，期望包含真实长度 %q", err.Error(), "实际 5 字节")
+	}
+	if strings.Contains(err.Error(), "0 字节") {
+		t.Errorf("错误信息 = %q，不应出现与真实长度冲突的 %q", err.Error(), "0 字节")
 	}
 }
 
@@ -119,13 +133,63 @@ func TestLoadFromEnv_OTPKeyAcceptsHexAndPlaintext(t *testing.T) {
 	}
 }
 
+func TestLoadFromEnv_OTPKeyMustBeHexWhen64Chars(t *testing.T) {
+	// 64 个字符但不是合法 hex
+	c, err := LoadFromEnv(validEnv(map[string]string{"OTP_ENCRYPTION_KEY": strings.Repeat("z", 64)}))
+	if err == nil {
+		t.Fatal("期望 64 位非 hex 的 OTP_ENCRYPTION_KEY 返回错误")
+	}
+	if c != nil {
+		t.Errorf("期望校验失败时返回 nil 配置，实际返回 %+v", c)
+	}
+	if !strings.Contains(err.Error(), "OTP_ENCRYPTION_KEY") {
+		t.Errorf("错误信息 = %q，期望包含 %q", err.Error(), "OTP_ENCRYPTION_KEY")
+	}
+}
+
 func TestLoadFromEnv_PublicOriginMustBeAbsoluteURL(t *testing.T) {
-	_, err := LoadFromEnv(validEnv(map[string]string{"PUBLIC_ORIGIN": "not-a-url"}))
+	c, err := LoadFromEnv(validEnv(map[string]string{"PUBLIC_ORIGIN": "not-a-url"}))
 	if err == nil {
 		t.Fatal("期望 PUBLIC_ORIGIN 非绝对 URL 时返回错误")
 	}
+	if c != nil {
+		t.Errorf("期望校验失败时返回 nil 配置，实际返回 %+v", c)
+	}
 	if !strings.Contains(err.Error(), "PUBLIC_ORIGIN") {
 		t.Errorf("错误信息 = %q，期望包含 %q", err.Error(), "PUBLIC_ORIGIN")
+	}
+}
+
+func TestLoadFromEnv_WebAuthnRPOriginMustMatchPublicOrigin(t *testing.T) {
+	// 两者不同 → 报错且错误信息含 WEBAUTHN_RP_ORIGIN
+	c, err := LoadFromEnv(validEnv(map[string]string{
+		"PUBLIC_ORIGIN":      "https://a.example.com",
+		"WEBAUTHN_RP_ORIGIN": "https://b.example.com",
+	}))
+	if err == nil {
+		t.Fatal("期望 WEBAUTHN_RP_ORIGIN 与 PUBLIC_ORIGIN 不一致时返回错误")
+	}
+	if c != nil {
+		t.Errorf("期望校验失败时返回 nil 配置，实际返回 %+v", c)
+	}
+	if !strings.Contains(err.Error(), "WEBAUTHN_RP_ORIGIN") {
+		t.Errorf("错误信息 = %q，期望包含 %q", err.Error(), "WEBAUTHN_RP_ORIGIN")
+	}
+
+	// 两者相同 → 无该错误
+	if _, err := LoadFromEnv(validEnv(map[string]string{
+		"PUBLIC_ORIGIN":      "https://a.example.com",
+		"WEBAUTHN_RP_ORIGIN": "https://a.example.com",
+	})); err != nil {
+		t.Errorf("期望相同的 origin 通过校验，实际错误：%v", err)
+	}
+
+	// 仅尾斜杠不同 → 视为相同，不报错
+	if _, err := LoadFromEnv(validEnv(map[string]string{
+		"PUBLIC_ORIGIN":      "https://a.example.com",
+		"WEBAUTHN_RP_ORIGIN": "https://a.example.com/",
+	})); err != nil {
+		t.Errorf("期望仅尾斜杠不同的 origin 通过校验，实际错误：%v", err)
 	}
 }
 
@@ -150,17 +214,23 @@ func TestLoadFromEnv_Overrides(t *testing.T) {
 }
 
 func TestLoadFromEnv_InvalidDurationAndInt(t *testing.T) {
-	_, err := LoadFromEnv(validEnv(map[string]string{"ETL_SYNC_INTERVAL": "not-a-duration"}))
+	c, err := LoadFromEnv(validEnv(map[string]string{"ETL_SYNC_INTERVAL": "not-a-duration"}))
 	if err == nil {
 		t.Fatal("期望非法的 ETL_SYNC_INTERVAL 返回错误")
+	}
+	if c != nil {
+		t.Errorf("期望校验失败时返回 nil 配置，实际返回 %+v", c)
 	}
 	if !strings.Contains(err.Error(), "ETL_SYNC_INTERVAL") {
 		t.Errorf("错误信息 = %q，期望包含 %q", err.Error(), "ETL_SYNC_INTERVAL")
 	}
 
-	_, err = LoadFromEnv(validEnv(map[string]string{"EMBEDDING_DIM": "abc"}))
+	c, err = LoadFromEnv(validEnv(map[string]string{"EMBEDDING_DIM": "abc"}))
 	if err == nil {
 		t.Fatal("期望非法的 EMBEDDING_DIM 返回错误")
+	}
+	if c != nil {
+		t.Errorf("期望校验失败时返回 nil 配置，实际返回 %+v", c)
 	}
 	if !strings.Contains(err.Error(), "EMBEDDING_DIM") {
 		t.Errorf("错误信息 = %q，期望包含 %q", err.Error(), "EMBEDDING_DIM")
@@ -183,16 +253,90 @@ func TestLoadFromEnv_ListValues(t *testing.T) {
 	}
 }
 
+func TestValidate(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			BindAddr:         "127.0.0.1:9191",
+			PublicOrigin:     "http://localhost:9191",
+			WebAuthnRPOrigin: "http://localhost:9191",
+			DatabaseURL:      "postgres://tianshu@localhost:5432/tianshu",
+			OTPEncryptionKey: []byte(strings.Repeat("k", 32)),
+			EmbeddingDim:     1024,
+		}
+	}
+
+	t.Run("合法配置通过校验", func(t *testing.T) {
+		if err := base().Validate(); err != nil {
+			t.Errorf("期望通过校验，实际错误：%v", err)
+		}
+	})
+
+	t.Run("AI_PROXY 协议非法", func(t *testing.T) {
+		c := base()
+		c.AIProxy = "ftp://proxy.example.com:21"
+		err := c.Validate()
+		if err == nil {
+			t.Fatal("期望非法代理协议返回错误")
+		}
+		if !strings.Contains(err.Error(), "AI_PROXY") {
+			t.Errorf("错误信息 = %q，期望包含 %q", err.Error(), "AI_PROXY")
+		}
+	})
+
+	t.Run("ETL_PROXY 协议非法", func(t *testing.T) {
+		c := base()
+		c.ETLProxy = "gopher://proxy.example.com"
+		err := c.Validate()
+		if err == nil {
+			t.Fatal("期望非法代理协议返回错误")
+		}
+		if !strings.Contains(err.Error(), "ETL_PROXY") {
+			t.Errorf("错误信息 = %q，期望包含 %q", err.Error(), "ETL_PROXY")
+		}
+	})
+
+	t.Run("OTP 密钥长度非法", func(t *testing.T) {
+		c := base()
+		c.OTPEncryptionKey = []byte("short")
+		err := c.Validate()
+		if err == nil {
+			t.Fatal("期望长度非法的 OTP 密钥返回错误")
+		}
+		if !strings.Contains(err.Error(), "OTP_ENCRYPTION_KEY") {
+			t.Errorf("错误信息 = %q，期望包含 %q", err.Error(), "OTP_ENCRYPTION_KEY")
+		}
+		if !strings.Contains(err.Error(), "实际 5 字节") {
+			t.Errorf("错误信息 = %q，期望包含真实长度 %q", err.Error(), "实际 5 字节")
+		}
+	})
+
+	t.Run("WEBAUTHN_RP_ORIGIN 与 PUBLIC_ORIGIN 不一致", func(t *testing.T) {
+		c := base()
+		c.WebAuthnRPOrigin = "https://other.example.com"
+		err := c.Validate()
+		if err == nil {
+			t.Fatal("期望 origin 不一致返回错误")
+		}
+		if !strings.Contains(err.Error(), "WEBAUTHN_RP_ORIGIN") {
+			t.Errorf("错误信息 = %q，期望包含 %q", err.Error(), "WEBAUTHN_RP_ORIGIN")
+		}
+	})
+}
+
 func TestLoad(t *testing.T) {
-	// Load 走 os.Getenv；未设置任何变量时同样应报错并给出默认值。
+	// Load 走 os.Getenv，结果取决于宿主环境；这里只校验契约：
+	// 成功时返回非 nil 配置，失败时返回 nil 配置与错误。
 	c, err := Load()
+	if err != nil {
+		if c != nil {
+			t.Errorf("期望校验失败时返回 nil 配置，实际返回 %+v", c)
+		}
+		return
+	}
 	if c == nil {
 		t.Fatal("期望返回非 nil 的 *Config")
 	}
-	if c.BindAddr != "127.0.0.1:9191" {
+	if os.Getenv("BIND_ADDR") == "" && c.BindAddr != "127.0.0.1:9191" {
 		t.Errorf("BindAddr = %q，期望 %q", c.BindAddr, "127.0.0.1:9191")
-	}
-	if err == nil {
-		t.Log("当前环境已提供全部必填项，校验通过")
 	}
 }

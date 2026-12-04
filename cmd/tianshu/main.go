@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 
@@ -99,13 +100,13 @@ func printSummary(cfg *config.Config) {
 		cfg.EmbeddingBaseURL, cfg.EmbeddingModel, cfg.EmbeddingDim, cfg.EmbeddingTimeout, configured(cfg.EmbeddingAPIKey != ""))
 	fmt.Printf("  Rerank            : base=%s model=%s timeout=%s api_key=%s\n",
 		cfg.RerankBaseURL, cfg.RerankModel, cfg.RerankTimeout, configured(cfg.RerankAPIKey != ""))
-	fmt.Printf("  AI 代理           : %s\n", cfg.AIProxy)
+	fmt.Printf("  AI 代理           : %s\n", maskProxy(cfg.AIProxy))
 	fmt.Printf("  ETL 数据源        : %s\n", strings.Join(cfg.ETLSources, ", "))
 	fmt.Printf("  ETL OSV 生态      : %s\n", strings.Join(cfg.ETLOsvEcosystems, ", "))
 	fmt.Printf("  ETL 同步间隔      : %s\n", cfg.ETLSyncInterval)
 	fmt.Printf("  ETL HTTP 超时     : %s\n", cfg.ETLHTTPTimeout)
 	fmt.Printf("  ETL User-Agent    : %s\n", cfg.ETLUserAgent)
-	fmt.Printf("  ETL 代理          : %s\n", cfg.ETLProxy)
+	fmt.Printf("  ETL 代理          : %s\n", maskProxy(cfg.ETLProxy))
 	fmt.Printf("  ETL NVD API Key   : %s\n", configured(cfg.ETLNVDAPIKey != ""))
 	fmt.Printf("  ETL AVD           : enabled=%t interval=%s\n", cfg.ETLAVDEnabled, cfg.ETLAVDCrawlInterval)
 }
@@ -126,4 +127,22 @@ func maskDatabaseURL(raw string) string {
 		return "已配置"
 	}
 	return raw[:scheme+3] + "***" + raw[at:]
+}
+
+// maskProxy 隐藏代理地址中的凭据（userinfo），保留 scheme://host:port。
+//
+// 代理 URL 可能带 `http://user:pass@host:port` 形式的凭据，直接打印会把口令写进日志；
+// 解析失败时不回显原文，只提示已配置。
+func maskProxy(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return "未配置"
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "已配置"
+	}
+	if u.User == nil {
+		return raw
+	}
+	return u.Scheme + "://***@" + u.Host
 }

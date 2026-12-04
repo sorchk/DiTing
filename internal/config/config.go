@@ -2,6 +2,8 @@
 //
 // 配置项与设计文档 §13 的配置清单一一对应，只从环境变量读取；
 // 系统设置页对这些项的覆盖属于后续任务，不在本包范围内。
+//
+// Load 与 LoadFromEnv 在校验失败时返回 nil 与错误，调用方必须先判断 err。
 package config
 
 import (
@@ -85,8 +87,8 @@ func Load() (*Config, error) {
 
 // LoadFromEnv 通过给定的取值函数加载配置并完成校验。
 //
-// 无论校验是否通过，返回的 *Config 始终非 nil 且已填入默认值与解析后的值，
-// 调用方据此可以直接打印配置摘要；err 非 nil 时调用方应终止启动。
+// 校验通过时返回填好默认值与解析值的 *Config；校验失败时返回 nil 与错误，
+// 调用方必须在 err != nil 时终止，不要在忽略 err 的情况下继续使用配置。
 // 错误信息中总是包含出问题的环境变量名。
 func LoadFromEnv(getenv func(string) string) (*Config, error) {
 	if getenv == nil {
@@ -146,17 +148,24 @@ func LoadFromEnv(getenv func(string) string) (*Config, error) {
 	if err := c.Validate(); err != nil {
 		errs = append(errs, err)
 	}
-	return c, errors.Join(errs...)
+	if err := errors.Join(errs...); err != nil {
+		// 校验失败一律返回 nil，避免调用方在忽略 err 时拿到半成品配置。
+		return nil, err
+	}
+	return c, nil
 }
 
 // Validate 校验配置，返回全部问题的合并错误；错误信息中包含出问题的环境变量名。
+//
+// 对同一个变量只报一次错：OTP 密钥的长度问题在解析阶段（parseOTPEncryptionKey）已经报过，
+// 因此这里只在密钥已解析出来但长度仍不对时才补充长度错误。
 func (c *Config) Validate() error {
 	var errs []error
 
 	if strings.TrimSpace(c.DatabaseURL) == "" {
 		errs = append(errs, errors.New("DATABASE_URL 未设置"))
 	}
-	if len(c.OTPEncryptionKey) != 32 {
+	if c.OTPEncryptionKey != nil && len(c.OTPEncryptionKey) != 32 {
 		errs = append(errs, fmt.Errorf("OTP_ENCRYPTION_KEY 长度非法：期望 32 字节（64 位 hex 或 32 字节明文），实际 %d 字节", len(c.OTPEncryptionKey)))
 	}
 	if strings.TrimSpace(c.BindAddr) == "" {
@@ -168,8 +177,9 @@ func (c *Config) Validate() error {
 	if err := validateHTTPURL(c.WebAuthnRPOrigin); err != nil {
 		errs = append(errs, fmt.Errorf("WEBAUTHN_RP_ORIGIN 非法：%w", err))
 	}
-	// Passkey 只能在浏览器地址栏所对应的 origin 下使用，因此两者必须一致。
-	if c.PublicOrigin != "" && c.WebAuthnRPOrigin != "" && c.PublicOrigin != c.WebAuthnRPOrigin {
+	// Passkey 只能在浏览器地址栏所对应的 origin 下使用，因此两者必须一致（忽略尾斜杠差异）。
+	if c.PublicOrigin != "" && c.WebAuthnRPOrigin != "" &&
+		normalizeOrigin(c.PublicOrigin) != normalizeOrigin(c.WebAuthnRPOrigin) {
 		errs = append(errs, fmt.Errorf("WEBAUTHN_RP_ORIGIN (%s) 必须与 PUBLIC_ORIGIN (%s) 一致", c.WebAuthnRPOrigin, c.PublicOrigin))
 	}
 	if c.EmbeddingDim <= 0 {
@@ -182,6 +192,11 @@ func (c *Config) Validate() error {
 		errs = append(errs, fmt.Errorf("ETL_PROXY 非法：%w", err))
 	}
 	return errors.Join(errs...)
+}
+
+// normalizeOrigin 归一化来源：去掉尾斜杠，用于比较两个 origin 是否等价。
+func normalizeOrigin(raw string) string {
+	return strings.TrimRight(strings.TrimSpace(raw), "/")
 }
 
 // parseOTPEncryptionKey 解析 OTP 密钥：支持 64 位 hex 或 32 字节明文，必须恰好 32 字节。
