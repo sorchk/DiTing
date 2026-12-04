@@ -45,6 +45,39 @@
 
 ---
 
+## 附录 A：外部漏洞数据源结构速查（2026-12-04 实测）
+
+供 Task 7/8/9/10 的适配器实现直接对照，避免猜字段。以下均为真实响应抽样（CVE-2024-0001 / GHSA-jfh8-c2jp-5v3q）。
+
+**A.1 cvelistV5（`https://cveawg.mitre.org/api/cve/{cveId}`）**
+- 顶层：`dataType` / `dataVersion` / `cveMetadata` / `containers`。
+- `cveMetadata`：`cveId`、`state`（`PUBLISHED` / `REJECTED`）、`datePublished`、`dateUpdated`、`assignerShortName`、`dateReserved`。
+- `containers.cna`：`affected` / `descriptions` / `metrics` / `problemTypes` / `references` / `solutions` / `providerMetadata`。
+- `containers.cna.metrics[]`：形如 `{"cvssV3_1": {"baseScore": 10, "baseSeverity": "CRITICAL", "vectorString": "CVSS:3.1/AV:N/...", "version": "3.1"}, "format": "CVSS"}` —— **baseSeverity 是大写**（Task 4 归一化缺陷的实证）；也可能有 `cvssV4_0`。
+- `containers.cna.affected[]`：`product`、`vendor`、`platforms`、`defaultStatus`、`versions[]`（`version` / `lessThan` / `lessThanOrEqual` / `status` / `versionType`；`versionType` 可能是 `custom`）。
+- `containers.cna.descriptions[]`：`lang` / `value`（HTML 文本）。
+- `containers.cna.problemTypes[]`：`descriptions[].description`（形如 `CWE-1188`）。
+
+**A.2 NVD API 2.0（`https://services.nvd.nist.gov/rest/json/cves/2.0`）**
+- 顶层：`resultsPerPage` / `startIndex` / `totalResults` / `vulnerabilities[]`；每条 `vulnerabilities[].cve`。
+- `cve`：`id`、`sourceIdentifier`、`published`、`lastModified`、`vulnStatus`（`Analyzed` / `Modified` / `Awaiting Analysis` / `Rejected`）、`descriptions[]`、`metrics`、`weaknesses[]`、`configurations[]`、`references[]`。
+- `metrics`：`cvssMetricV31[]` / `cvssMetricV30[]` / `cvssMetricV40[]`，每项含 `source`、`type`（`Primary` / `Secondary`）、`cvssData{baseScore, baseSeverity, vectorString, version, ...}` —— **baseSeverity 大写**；应优先取 `type == "Primary"` 且 `source` 为 NVD 的那一条。
+- `weaknesses[]`：`source` / `type`（`Primary` / `Secondary`）/ `description[].value`（`CWE-1188`）。
+- `configurations[].nodes[].cpeMatch[]`：`criteria`（CPE 2.3）、`vulnerable`、`versionStartIncluding` / `versionEndIncluding` / `versionStartExcluding` / `versionEndExcluding` / `version` —— 这是 `range_kind = "cpe"` 的受影响产品来源。
+- 分页：`startIndex` / `resultsPerPage`（单页上限 2000）；增量按 `lastModifiedStartDate` / `lastModifiedEndDate` 过滤。
+
+**A.3 OSV（`https://api.osv.dev/v1/vulns/{id}`）**
+- 顶层：`id`（`GHSA-xxx`）、`aliases`（含 `CVE-...`）、`related`、`summary`、`details`、`published`、`modified`、`withdrawn`、`references[]`、`affected[]`、`database_specific`、`severity[]`。
+- `severity[]`：`{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/..."}` —— **只有向量串，没有数值分数**；数值分数不可得时 `cvss_v3_score` 留空。
+- `database_specific`：`severity`（如 `"CRITICAL"`，大写）、`cwe_ids[]`、`github_reviewed` 等。
+- `affected[]`：`package{name, ecosystem, purl}`、`ranges[]`（`type` 为 `ECOSYSTEM` / `SEMVER` / `GIT`，`events[]` 为 `introduced` / `fixed` / `last_affected` / `limit`）、`versions[]`（逐版本列表）、`ecosystem_specific`。
+- 主流生态（用户已确认纳入范围）：`npm`、`PyPI`、`Go`、`Maven`、`Debian`、`Alpine`。
+- 受影响产品建模约定：**优先用 `ranges`**（构造 `range_kind=semver` 的 start/end），`ranges` 缺失时才退回 `versions[]` 逐条生成 `version_exact` 记录。
+
+**A.4 CNNVD**：`XML` 前置条件（URL、字段、文件命名）尚待调研，Task 10 开工前先确认可达性与样本。
+
+---
+
 ## 文件结构（本计划新建/修改的文件一览）
 
 ```
