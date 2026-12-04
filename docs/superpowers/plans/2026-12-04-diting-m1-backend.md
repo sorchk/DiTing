@@ -75,21 +75,26 @@
 - GitHub `git/trees?recursive=1` 实测 **truncated=true**（77310 条目，不完整）→ **不能**用它枚举全量 CVE。
 - 结论：**全量回填以 release 归档 zip 为唯一可靠来源**（下载后解压逐条导入），不自行遍历 GitHub 目录。
 
-**A.2 NVD API 2.0（`https://services.nvd.nist.gov/rest/json/cves/2.0`）**
-- 顶层：`resultsPerPage` / `startIndex` / `totalResults` / `vulnerabilities[]`；每条 `vulnerabilities[].cve`。
-- `cve`：`id`、`sourceIdentifier`、`published`、`lastModified`、`vulnStatus`（`Analyzed` / `Modified` / `Awaiting Analysis` / `Rejected`）、`descriptions[]`、`metrics`、`weaknesses[]`、`configurations[]`、`references[]`。
-- `metrics`：`cvssMetricV31[]` / `cvssMetricV30[]` / `cvssMetricV40[]`，每项含 `source`、`type`（`Primary` / `Secondary`）、`cvssData{baseScore, baseSeverity, vectorString, version, ...}` —— **baseSeverity 大写**；应优先取 `type == "Primary"` 且 `source` 为 NVD 的那一条。
-- `weaknesses[]`：`source` / `type`（`Primary` / `Secondary`）/ `description[].value`（`CWE-1188`）。
-- `configurations[].nodes[].cpeMatch[]`：`criteria`（CPE 2.3）、`vulnerable`、`versionStartIncluding` / `versionEndIncluding` / `versionStartExcluding` / `versionEndExcluding` / `version` —— 这是 `range_kind = "cpe"` 的受影响产品来源。
-- 分页：`startIndex` / `resultsPerPage`（单页上限 2000）；增量按 `lastModifiedStartDate` / `lastModifiedEndDate` 过滤。
+**A.2 NVD API 2.0（`https://services.nvd.nist.gov/rest/json/cves/2.0`）—— 2026-12-04 实测**
+- 顶层：`resultsPerPage` / `startIndex` / `totalResults` / `format` / `version` / `timestamp` / `vulnerabilities[]`；每条 `vulnerabilities[].cve`。实测全库 `totalResults` = **438161**。
+- `cve`：`id`、`sourceIdentifier`、`published`、`lastModified`、`vulnStatus`（`Analyzed` / `Modified` / `Awaiting Analysis` / `Rejected`）、`cveTags`、`descriptions[]`、`affected[]`、`metrics`、`weaknesses[]`、`configurations[]`、`references[]`。
+- `metrics`：`cvssMetricV31[]` / `cvssMetricV30[]` / `cvssMetricV40[]` / `cvssMetricV2[]`，每项含 `source`（如 `nvd@nist.gov`）、`type`（`Primary` / `Secondary`）、`cvssData{version, vectorString, baseScore, ...}`。
+  - **`baseSeverity` 的位置两样**：V30/V31/V40 在 `cvssData.baseSeverity`（**大写**）；**`cvssMetricV2` 的 `baseSeverity` 在 metric 层**（`cvssData` 里没有该字段）→ 两处都要读。
+  - 同一 CVE 会有 Primary + Secondary 多条 → 优先 `type=="Primary"` 且 `source` 含 `nvd`。
+- `weaknesses[]`：`source` / `type`（`Primary` / `Secondary`）/ `description[].value` —— 值可能是 `CWE-1188`，**也可能是 `NVD-CWE-Other` / `NVD-CWE-noinfo`** → CWE 抽取只接受 `CWE-\d+`。
+- `configurations[].nodes[]`：`operator`（`OR` / `AND`）/ `negate` / `cpeMatch[]`；`cpeMatch[]` 实测形态 `{"vulnerable": true, "criteria": "cpe:2.3:a:eric_allman:sendmail:5.58:*:*:*:*:*:*:*", "matchCriteriaId": "1D07F493-..."}` —— **版本可能写在 criteria 的第 5 段**（示例中的 `5.58`），也可能另有 `versionStartIncluding` / `versionStartExcluding` / `versionEndIncluding` / `versionEndExcluding` / `version` 独立字段 → 两种都要处理；这是 `range_kind = "cpe"` 的受影响产品来源。
+- `affected[]`（实测存在的新字段）：`[{"source": "cve@mitre.org", "affectedData": [{"vendor": "n/a", "product": "n/a", "versions": [{"version": "n/a", "status": "affected"}]}]}]` —— **vendor / product / version 可能是 `"n/a"` 占位** → 必须跳过占位，否则会产出垃圾受影响产品行。
+- 分页与限速：`startIndex` / `resultsPerPage`（单页上限 2000，438161 条 → 219 页）；**无 API Key 时官方限速 5 次/30 秒** → 适配器必须限速 + 退避重试（429/503 按 `Retry-After` 或指数退避）。
+- **增量过滤的参数名（实测，易错）**：正确是 **`lastModStartDate` / `lastModEndDate`**；写成 `lastModifiedStartDate` / `lastModifiedEndDate` 会得到 **HTTP 404 + 空 body + 响应头 `message: Invalid parameter: lastModifiedEndDate`** → 适配器必须把这种 404 识别为**参数错误并报错**，不得当成"无数据"静默结束。单次查询窗口跨度上限 **120 天**。
 
-**A.3 OSV（`https://api.osv.dev/v1/vulns/{id}`）**
-- 顶层：`id`（`GHSA-xxx`）、`aliases`（含 `CVE-...`）、`related`、`summary`、`details`、`published`、`modified`、`withdrawn`、`references[]`、`affected[]`、`database_specific`、`severity[]`。
+**A.3 OSV（`https://api.osv.dev/v1/vulns/{id}` 与批量桶 `https://osv-vulnerabilities.storage.googleapis.com/`）—— 2026-12-04 实测**
+- 单条顶层：`id`（`GHSA-xxx`）、`summary`、`details`、`aliases`（含 `CVE-...`）、`related`、`modified`、`published`、`withdrawn`、`references[]`、`affected[]`、`database_specific`、`schema_version`、`severity[]`。
 - `severity[]`：`{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/..."}` —— **只有向量串，没有数值分数**；数值分数不可得时 `cvss_v3_score` 留空。
-- `database_specific`：`severity`（如 `"CRITICAL"`，大写）、`cwe_ids[]`、`github_reviewed` 等。
-- `affected[]`：`package{name, ecosystem, purl}`、`ranges[]`（`type` 为 `ECOSYSTEM` / `SEMVER` / `GIT`，`events[]` 为 `introduced` / `fixed` / `last_affected` / `limit`）、`versions[]`（逐版本列表）、`ecosystem_specific`。
+- `database_specific`：`severity`（如 `"CRITICAL"`，**大写**）、`cwe_ids[]`（实测 `["CWE-20","CWE-400","CWE-502","CWE-917"]`）、`github_reviewed`、`github_reviewed_at`、`nvd_published_at`。
+- `affected[]`：`package{name, ecosystem, purl}`、`ranges[]`（实测 `type` 取 **`ECOSYSTEM`**（另有 `SEMVER` / `GIT`）、`events[]` 为 `introduced` / `fixed` / `last_affected` / `limit`）、`versions[]`（逐版本列表）、`ecosystem_specific`、`database_specific`。
 - 主流生态（用户已确认纳入范围）：`npm`、`PyPI`、`Go`、`Maven`、`Debian`、`Alpine`。
 - 受影响产品建模约定：**优先用 `ranges`**（构造 `range_kind=semver` 的 start/end），`ranges` 缺失时才退回 `versions[]` 逐条生成 `version_exact` 记录。
+- **批量包（实测可用）**：`https://osv-vulnerabilities.storage.googleapis.com/<生态>/all.zip` 返回 200 `application/zip`；实测大小 —— npm **223.3 MB**、PyPI 38.5 MB、Go 13.2 MB、Maven 10.6 MB、Debian 90.3 MB、Alpine 10.2 MB（六生态合计约 386 MB）。桶根目录 `https://osv-vulnerabilities.storage.googleapis.com/` 返回 XML 列表（实测前缀解析为空，**不要**依赖桶根列表）。
 
 **A.4 CNNVD**（2026-12-04 实测结论：**自动抓取不可行**，见 Task 10）
 - `https://www.cnnvd.org.cn/` 是 Vue SPA；所有 `/web/*` 路径返回同一份 985 字节的壳页面，真实接口在 `/cnnvdweb/*` 下。
@@ -840,6 +845,17 @@ Expected: 提交成功。
   ```
   `BaseURL` 默认 `https://services.nvd.nist.gov/rest/json/cves/2.0`；增量用 `lastModStartDate`/`lastModEndDate`，分页用 `startIndex`/`resultsPerPage`（默认 2000）。
 
+**强制约束（2026-12-04 实测 + 附录 A.2 订正，逐条可验证）**
+1. **增量参数名必须是 `lastModStartDate` / `lastModEndDate`**。写成 `lastModifiedStartDate` / `lastModifiedEndDate` 会得到 **HTTP 404 + 空 body + 响应头 `message: Invalid parameter: lastModifiedEndDate`** → 适配器必须把这种 404 识别为**参数错误并返回错误**，**不得**当成"无数据"静默结束（静默结束 = 永久漏抓）。
+2. 单次查询窗口跨度上限 **120 天** → 首次全量必须**按 ≤120 天切片回溯**（从最早年份起），单窗取不到全量。
+3. `vulnerabilities[].cve.affected[]`（实测新字段）`[{source, affectedData:[{vendor, product, versions:[{version, status}]}]}]` —— vendor / product / version 可能是 `"n/a"` 占位 → **必须跳过占位**。
+4. `weaknesses[].description[].value` 可能是 `NVD-CWE-Other` / `NVD-CWE-noinfo` → CWE 抽取只接受 `CWE-\d+`。
+5. **CVSS 取值位置两样**：`cvssMetricV31` > `cvssMetricV30` > `cvssMetricV40` > `cvssMetricV2`；**`cvssMetricV2` 的 `baseSeverity` 在 metric 层**（`cvssData` 内没有该字段），V30/V31/V40 的在 `cvssData.baseSeverity` → 两处都要读。同一 CVE 有 Primary + Secondary 多条 → 优先 `type=="Primary"` 且 `source` 含 `nvd`。
+6. `vulnStatus` ∈ `Analyzed` / `Modified` / `Awaiting Analysis` / `Rejected` → `Rejected` → `rejected`，其余 → `active`（交 `domain.NormalizeStatus`）。
+7. `configurations[].nodes[].cpeMatch[]`：**版本可能写在 criteria 第 5 段**（实测 `cpe:2.3:a:eric_allman:sendmail:5.58:*:...`），也可能有 `versionStartIncluding` / `versionStartExcluding` / `versionEndIncluding` / `versionEndExcluding` / `version` 独立字段 → 两种都要处理；`vulnerable==false` 跳过；节点 `negate==true` 表示排除语义。
+8. **限速与退避**：无 API Key 时官方限速 **5 次/30 秒** → 适配器必须限速（默认 5 次/30 秒，可配）+ 对 429/503 按 `Retry-After` 或指数退避重试；HTTP 客户端必须设 `Timeout`（默认 60s）与 UA。
+9. 单页内某条记录解析失败 → **跳过该条**并计入 `Next.Extra["failed_ids"]` / `Next.Extra["skipped_count"]`，不得中断整页。
+
 - [ ] **Step 1: 写失败的测试**
 
 ```go
@@ -855,6 +871,18 @@ func TestFetch_ParsesCVSSAndCPE(t *testing.T) {
 }
 func TestFetch_UsesCursorWindow(t *testing.T) {
     // cursor.LastModified 非零 → 断言请求参数含 lastModStartDate
+}
+func TestFetch_UnknownDateParamsReturnError(t *testing.T) {
+    // 上游返回 404 + 响应头 message 含 "Invalid parameter" → 适配器必须报错，不得静默返回空批
+}
+func TestFetch_SkipsNAPlaceholderAffected(t *testing.T) {
+    // affected[].affectedData[].vendor=="n/a" → 不产出受影响产品行
+}
+func TestFetch_CWEOnlyAcceptsNumeric(t *testing.T) {
+    // weaknesses description 值为 "NVD-CWE-Other" → 不进 CWE 列表
+}
+func TestFetch_ReadsV2BaseSeverityFromMetricLevel(t *testing.T) {
+    // 只有 cvssMetricV2 → severity 仍能从 metric 层取到
 }
 ```
 
