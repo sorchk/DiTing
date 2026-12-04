@@ -135,7 +135,8 @@ func LoadFromEnv(getenv func(string) string) (*Config, error) {
 	c.AIProxy = envString(getenv, "AI_PROXY", "")
 
 	// ETL
-	c.ETLSources = envList(getenv, "ETL_SOURCES", []string{"cvelistv5", "nvd", "osv", "cnnvd"})
+	// 默认三源自动同步；CNNVD 不做逆向抓取，改由管理员手工导入官方 XML 包（D21）。
+	c.ETLSources = envList(getenv, "ETL_SOURCES", []string{"cvelistv5", "nvd", "osv"})
 	c.ETLOsvEcosystems = envList(getenv, "ETL_OSV_ECOSYSTEMS", []string{"npm", "pypi", "go", "maven", "debian", "alpine"})
 	c.ETLSyncInterval = envDuration(getenv, "ETL_SYNC_INTERVAL", defaultETLSyncInterval, &errs)
 	c.ETLNVDAPIKey = strings.TrimSpace(getenv("ETL_NVD_API_KEY"))

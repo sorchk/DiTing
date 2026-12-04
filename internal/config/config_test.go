@@ -59,8 +59,8 @@ func TestLoadFromEnv_Defaults(t *testing.T) {
 	if c.LogLevel != "info" {
 		t.Errorf("LogLevel = %q，期望 %q", c.LogLevel, "info")
 	}
-	if !reflect.DeepEqual(c.ETLSources, []string{"cvelistv5", "nvd", "osv", "cnnvd"}) {
-		t.Errorf("ETLSources = %v，期望四个默认源", c.ETLSources)
+	if !reflect.DeepEqual(c.ETLSources, []string{"cvelistv5", "nvd", "osv"}) {
+		t.Errorf("ETLSources = %v，期望三个默认源（CNNVD 走手工导入）", c.ETLSources)
 	}
 	if !reflect.DeepEqual(c.ETLOsvEcosystems, []string{"npm", "pypi", "go", "maven", "debian", "alpine"}) {
 		t.Errorf("ETLOsvEcosystems = %v，期望六个默认生态", c.ETLOsvEcosystems)
