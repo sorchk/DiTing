@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS affected_products (
     version_end TEXT,
     version_end_inclusive BOOLEAN NOT NULL DEFAULT FALSE,
     version_exact TEXT,                       -- 精确受影响版本（OSV affected[].versions）
+    last_affected TEXT,                       -- 最后一个受影响版本（OSV ranges 的 last_affected 事件），语义为含端点的上界（spec §6.5）
     version_range_raw TEXT NOT NULL,          -- 源原文，展示与回溯用
     UNIQUE (vulnerability_id, source, vendor, product, version_range_raw)
 );
