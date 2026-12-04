@@ -121,12 +121,25 @@ func parseSegment(s string) (int64, bool) {
 //
 //   - (KindExact, true)：精确版本命中，调用方保留该条结果。
 //   - (KindRange, true)：落在版本区间内，调用方保留该条结果。
-//   - (KindNone, false)：可以确定**不命中**（精确版本不相等，或在区间之外），
-//     调用方**应当过滤掉**该条结果。
-//   - (KindUnknown, false)：版本信息不足、无法判定（range_kind 为 unknown、
-//     查询版本为空或不可解析、端点存在但不可解析），调用方**不得过滤**该条结果。
+//   - (KindNone, false)：可以确定**不命中**（精确版本与查询版本不是同一版本，
+//     或在区间之外），调用方**应当过滤掉**该条结果。
+//   - (KindUnknown, false)：版本信息不足、无法判定（range_kind 非 semver/cpe、
+//     查询版本为空或不可解析、精确版本不可解析、端点存在但不可解析），
+//     调用方**不得过滤**该条结果。
 //
 // 判定顺序：查询版本可解析性 → 精确版本优先 → 区间语义（semver 或 cpe）。
+//
+// # version_exact 的比较口径
+//
+// 精确版本的比较与区间路径**保持一致**（spec §6.5），而不是字符串全等：
+//
+//   - 两端（查询版本、精确版本）都能规范化成 semver → 按 semver 比较，
+//     预发布排在正式版之前（1.2.3-rc1 < 1.2.3）；
+//   - 否则**整体退化**为点分段比较（数值段按数值、其余按字典序），
+//     Compare()==0 即视为同一版本 —— 因此 "1.2" 与 "1.2.0" 视为同一版本，
+//     不会因两端写法（段数）差异把**真正受影响的产品过滤掉**。
+//
+// "不可解析优先"原则不变：查询版本或精确版本不可解析时返回 KindUnknown（不过滤）。
 func Match(query string, p domain.AffectedProduct) (Kind, bool) {
 	q := Normalize(query)
 	if !parseable(q) {
@@ -138,16 +151,19 @@ func Match(query string, p domain.AffectedProduct) (Kind, bool) {
 	// 精确版本优先：存在 version_exact 时不再走区间判定。
 	if exact := Normalize(p.VersionExact); exact != "" {
 		if !parseable(exact) {
-			// 精确版本本身不可解析 → 无法判定。
+			// 精确版本本身不可解析 → 无法判定（不过滤）。
 			return KindUnknown, false
 		}
-		if q == exact {
+		if sameVersion(q, exact) {
 			return KindExact, true
 		}
 		return KindNone, false
 	}
 
-	kind := strings.ToLower(strings.TrimSpace(p.RangeKind))
+	// range_kind 取值域为 "semver" / "cpe" / "unknown"（DB CHECK 约束）。
+	// 这里**按大小写敏感**识别：非规范取值（如 "SemVer"、"CPE"）视为未识别，
+	// 与空串、其它未知取值一样按版本信息不足处理（不过滤），而不是猜测语义。
+	kind := strings.TrimSpace(p.RangeKind)
 	switch kind {
 	case rangeKindSemver, rangeKindCPE:
 		// 已知的区间语义，继续做区间判定。
@@ -155,7 +171,7 @@ func Match(query string, p domain.AffectedProduct) (Kind, bool) {
 		// range_kind 显式为 unknown 或为空：版本信息不足，不做版本过滤。
 		return KindUnknown, false
 	default:
-		// 未识别的 range_kind：同样按版本信息不足处理（不做版本过滤）。
+		// 未识别的 range_kind（含大小写不规范写法）：同样按版本信息不足处理（不做版本过滤）。
 		return KindUnknown, false
 	}
 
@@ -216,11 +232,42 @@ func Match(query string, p domain.AffectedProduct) (Kind, bool) {
 	return KindRange, true
 }
 
+// sameVersion 判定两个版本是否为同一版本。
+//
+// 比较口径与区间路径（comparator）一致：
+//
+//   - 两端都能规范化成 semver（semver.Canonical 非空）→ 按 semver 比较，
+//     预发布排在正式版之前（1.2.3-rc1 < 1.2.3）；注意 x/mod/semver 把
+//     "vMAJOR" / "vMAJOR.MINOR" 当作简写（Canonical("v1.2") == "v1.2.0"），
+//     因此 "1.2" 与 "1.2.0" 在 semver 口径下本就相等；
+//   - 否则**整体退化**为点分段比较：数值段按数值、其余按字典序，
+//     Compare()==0 即视为同一版本（如 "1.2.3" 与 "1.2.3.0"）。
+//
+// 采用"整体退化"而非"逐端退化"：只要有一端不能规范化，两端就统一按点分段比较，
+// 与区间路径的"整体退化"策略保持一致，避免同一对版本在不同写法下得出不同结论。
+//
+// 调用前提：a、b 均已归一（Normalize）且均可解析（parseable）。
+func sameVersion(a, b string) bool {
+	ca := semver.Canonical("v" + a)
+	cb := semver.Canonical("v" + b)
+	if ca != "" && cb != "" {
+		return semver.Compare(ca, cb) == 0
+	}
+	return Compare(a, b) == 0
+}
+
 // comparator 返回该区间语义下使用的比较函数。
 //
 // semver：**整体退化**，不是逐端退化 —— 查询版本与区间内所有存在的端点
-// （start / end / last_affected）只要有一个不能被 semver.Canonical 规范化
-// （例如端点写成 "1.0"、"1.2.3.4"、带非 semver 尾巴），整个区间比较就退回点分段比较。
+// （start / end / last_affected）只要有一个不能被 semver.Canonical 规范化，
+// 整个区间比较就退回点分段比较。
+//
+// 哪些版本不能被 semver.Canonical 规范化？golang.org/x/mod/semver 把
+// "vMAJOR" 与 "vMAJOR.MINOR" 当作 "vMAJOR.0.0" / "vMAJOR.MINOR.0" 的简写，
+// 因此 "1"、"1.2" 之类**短版本是可规范化的**（Canonical("v1.2") == "v1.2.0"）；
+// 真正不可规范化的是四段及以上（"1.2.3.4"）、非数字段（"1.2.3.RELEASE"）
+// 以及带非法预发布/构建尾巴的写法。
+//
 // cpe：一律点分段比较，不套用 semver 的预发布规则。
 func comparator(kind string, parts ...string) func(a, b string) int {
 	if kind != rangeKindSemver {

@@ -152,23 +152,31 @@ func TestMatch_Unknown(t *testing.T) {
 // TestNormalize 归一化：trim 空白并去掉一个前导 v/V。
 func TestNormalize(t *testing.T) {
 	cases := []struct {
+		name string
 		in   string
 		want string
 	}{
-		{" v1.2.3 ", "1.2.3"},
-		{"1.2.3 ", "1.2.3"},
-		{"", ""},
-		{"   ", ""},
-		{"V1.2.3", "1.2.3"},
-		{"v1.2.3", "1.2.3"},
-		{"vv1.2", "v1.2"},
-		{"1.2.3", "1.2.3"},
+		{"前后空白 + 前导 v", " v1.2.3 ", "1.2.3"},
+		{"尾部空白", "1.2.3 ", "1.2.3"},
+		{"空串", "", ""},
+		{"纯空白", "   ", ""},
+		{"前导大写 V", "V1.2.3", "1.2.3"},
+		{"前导小写 v", "v1.2.3", "1.2.3"},
+		{"只剥一层 v", "vv1.2", "v1.2"},
+		{"原样", "1.2.3", "1.2.3"},
+		{"单独一个 v → 空串", "v", ""},
+		{"单独一个大写 V → 空串", "V", ""},
+		{"只剥一层：vv1.2.3 → v1.2.3", "vv1.2.3", "v1.2.3"},
+		{"只剥一层：VV1.2.3 → V1.2.3", "VV1.2.3", "V1.2.3"},
+		{"空白 + 单独 v → 空串", " v ", ""},
 	}
 
 	for _, c := range cases {
-		if got := Normalize(c.in); got != c.want {
-			t.Fatalf("Normalize(%q) = %q，期望 %q", c.in, got, c.want)
-		}
+		t.Run(c.name, func(t *testing.T) {
+			if got := Normalize(c.in); got != c.want {
+				t.Fatalf("Normalize(%q) = %q，期望 %q", c.in, got, c.want)
+			}
+		})
 	}
 }
 
@@ -404,10 +412,19 @@ func TestMatch_EndpointUnparseable(t *testing.T) {
 
 // TestMatch_SemverFallbackToPointSegments semver 端点不是规范 semver 时，整个区间比较
 // 退回点分段比较（整体退化，不是逐端退化）。
+//
+// 注意：x/mod/semver 把 "vMAJOR" / "vMAJOR.MINOR" 当作简写
+// （Canonical("v1.0") == "v1.0.0"），因此 "1.0" 这类短版本**是可规范化的**；
+// 真正不可规范化的是四段及以上（"1.2.3.4"）与非数字段写法。
 func TestMatch_SemverFallbackToPointSegments(t *testing.T) {
+	shortStart := domain.AffectedProduct{
+		RangeKind:    "semver",
+		VersionStart: "1.0", // 短版本：可规范化为 v1.0.0，仍走 semver
+		VersionEnd:   "2.0.0",
+	}
 	nonCanonicalStart := domain.AffectedProduct{
 		RangeKind:    "semver",
-		VersionStart: "1.0", // 缺少 patch，semver.Canonical 失败
+		VersionStart: "1.2.3.4", // 四段版本，semver.Canonical 失败
 		VersionEnd:   "2.0.0",
 	}
 	nonCanonicalEnd := domain.AffectedProduct{
@@ -428,9 +445,11 @@ func TestMatch_SemverFallbackToPointSegments(t *testing.T) {
 		wantK   Kind
 		wantHit bool
 	}{
-		{"非规范下界：点分段比较命中", nonCanonicalStart, "1.5", KindRange, true},
-		{"非规范下界：点分段比较不命中（低于下界）", nonCanonicalStart, "0.5", KindNone, false},
-		{"非规范下界：点分段比较不命中（等于上界）", nonCanonicalStart, "2.0.0", KindNone, false},
+		{"短版本下界（可规范化）：区间内命中", shortStart, "1.5", KindRange, true},
+		{"短版本下界（可规范化）：低于下界不命中", shortStart, "0.5", KindNone, false},
+		{"短版本下界（可规范化）：等于上界不命中", shortStart, "2.0.0", KindNone, false},
+		{"非规范下界（四段）：点分段比较命中", nonCanonicalStart, "1.2.3.5", KindRange, true},
+		{"非规范下界（四段）：点分段比较不命中（低于下界）", nonCanonicalStart, "1.2.3", KindNone, false},
 		{"非规范上界：点分段比较命中", nonCanonicalEnd, "1.2.3", KindRange, true},
 		{"非规范上界：点分段比较不命中", nonCanonicalEnd, "1.2.3.5", KindNone, false},
 		{"规范端点走 semver：预发布低于正式版下界", canonical, "1.0.0-rc1", KindNone, false},
@@ -490,6 +509,159 @@ func TestMatch_LastAffected(t *testing.T) {
 		{"last_affected 更宽松：区间内命中", lastLooser, "1.4.0", KindRange, true},
 		{"cpe 区间同样遵守 last_affected", cpeLast, "1.9", KindRange, true},
 		{"cpe 区间超过 last_affected 不命中", cpeLast, "1.9.1", KindNone, false},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			gotK, gotHit := Match(c.query, c.p)
+			if gotK != c.wantK || gotHit != c.wantHit {
+				t.Fatalf("Match(%q) = (%q, %v)，期望 (%q, %v)", c.query, gotK, gotHit, c.wantK, c.wantHit)
+			}
+		})
+	}
+}
+
+// TestMatch_ExactSameVersion version_exact 的比较口径与区间路径一致：
+// 两端都可规范化为 semver → 按 semver 比较（预发布排在正式版之前）；
+// 否则整体退化为点分段比较（Compare()==0 即同一版本）。
+// 因此 "1.2" 与 "1.2.0" 视为同一版本，不会因写法差异误过滤掉受影响的产品。
+func TestMatch_ExactSameVersion(t *testing.T) {
+	cases := []struct {
+		name    string
+		exact   string
+		query   string
+		wantK   Kind
+		wantHit bool
+	}{
+		{"两段与三段：1.2 与 1.2.0 同一版本", "1.2", "1.2.0", KindExact, true},
+		{"两段与三段（反向）：1.2.0 与 1.2 同一版本", "1.2.0", "1.2", KindExact, true},
+		{"补零等价：1.2.3 与 1.2.3.0 同一版本", "1.2.3", "1.2.3.0", KindExact, true},
+		{"补零等价（反向）：1.2.3.0 与 1.2.3 同一版本", "1.2.3.0", "1.2.3", KindExact, true},
+		{"前导 v 归一后同一版本", "v1.2.3", "1.2.3", KindExact, true},
+		{"完全相同", "1.2.3", "1.2.3", KindExact, true},
+		{"1.2 与 1.2.3 不是同一版本（缺段按 0 补齐后不等）", "1.2", "1.2.3", KindNone, false},
+		{"数值段不同", "1.2.3", "1.2.4", KindNone, false},
+		{"数值段按数值比较（1.10 > 1.9）", "1.10.0", "1.9.0", KindNone, false},
+		{"预发布排在正式版之前（exact 是预发布）", "1.2.3-rc1", "1.2.3", KindNone, false},
+		{"预发布排在正式版之前（query 是预发布）", "1.2.3", "1.2.3-rc1", KindNone, false},
+		{"两个相同的预发布版本", "1.2.3-rc1", "1.2.3-rc1", KindExact, true},
+		{"不同的预发布版本", "1.2.3-rc1", "1.2.3-rc2", KindNone, false},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := domain.AffectedProduct{VersionExact: c.exact}
+			gotK, gotHit := Match(c.query, p)
+			if gotK != c.wantK || gotHit != c.wantHit {
+				t.Fatalf("Match(%q, {VersionExact:%q}) = (%q, %v)，期望 (%q, %v)",
+					c.query, c.exact, gotK, gotHit, c.wantK, c.wantHit)
+			}
+		})
+	}
+}
+
+// TestMatch_ExactWhitespaceAndUnparseable VersionExact 带首尾空白 / 前导 v 时应命中；
+// VersionExact 本身不可解析时返回 unknown（不过滤）。
+func TestMatch_ExactWhitespaceAndUnparseable(t *testing.T) {
+	cases := []struct {
+		name    string
+		exact   string
+		query   string
+		wantK   Kind
+		wantHit bool
+	}{
+		{"VersionExact 带首尾空白", " 1.2.3 ", "1.2.3", KindExact, true},
+		{"VersionExact 带空白与前导 v", " v1.2.3 ", "1.2.3", KindExact, true},
+		{"VersionExact 带首尾空白且段数不同", " 1.2 ", "1.2.0", KindExact, true},
+		{"VersionExact 不可解析（abc）", "abc", "1.2.3", KindUnknown, false},
+		{"VersionExact 不可解析（通配段 1.x）", "1.x", "1.2.3", KindUnknown, false},
+		{"VersionExact 为空串：视为不存在，改走区间判定", "", "1.2.3", KindRange, true},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := domain.AffectedProduct{VersionExact: c.exact, RangeKind: "semver", VersionStart: "1.0.0", VersionEnd: "2.0.0"}
+			gotK, gotHit := Match(c.query, p)
+			if gotK != c.wantK || gotHit != c.wantHit {
+				t.Fatalf("Match(%q, {VersionExact:%q}) = (%q, %v)，期望 (%q, %v)",
+					c.query, c.exact, gotK, gotHit, c.wantK, c.wantHit)
+			}
+		})
+	}
+}
+
+// TestMatch_RangeKindUnrecognized range_kind 取值域为 "semver" / "cpe" / "unknown"
+// （DB CHECK 约束）。大小写不规范的写法（"SemVer" / "CPE"）与其它未识别取值
+// （"weird"）、空串一样按版本信息不足处理（不过滤）。
+func TestMatch_RangeKindUnrecognized(t *testing.T) {
+	cases := []struct {
+		name      string
+		rangeKind string
+		wantK     Kind
+		wantHit   bool
+	}{
+		{"对照：规范小写 semver", "semver", KindRange, true},
+		{"对照：规范小写 cpe", "cpe", KindRange, true},
+		{"大小写混写 SemVer", "SemVer", KindUnknown, false},
+		{"全大写 SEMVER", "SEMVER", KindUnknown, false},
+		{"大小写混写 CPE", "CPE", KindUnknown, false},
+		{"未识别取值 weird", "weird", KindUnknown, false},
+		{"空串", "", KindUnknown, false},
+		{"unknown（显式）", "unknown", KindUnknown, false},
+		{"大小写混写 Unknown", "Unknown", KindUnknown, false},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p := domain.AffectedProduct{RangeKind: c.rangeKind, VersionStart: "1.0.0", VersionEnd: "2.0.0"}
+			gotK, gotHit := Match("1.5.0", p)
+			if gotK != c.wantK || gotHit != c.wantHit {
+				t.Fatalf("Match(\"1.5.0\", {RangeKind:%q}) = (%q, %v)，期望 (%q, %v)",
+					c.rangeKind, gotK, gotHit, c.wantK, c.wantHit)
+			}
+		})
+	}
+}
+
+// TestMatch_CPEBoundaryFlags cpe 区间配 VersionEndInclusive / VersionStartExclusive
+// 的边界语义：含端点时等于上界命中，独占时等于下界不命中。
+func TestMatch_CPEBoundaryFlags(t *testing.T) {
+	endInclusive := domain.AffectedProduct{
+		RangeKind:           "cpe",
+		VersionStart:        "1.2",
+		VersionEnd:          "1.10",
+		VersionEndInclusive: true,
+	}
+	startExclusive := domain.AffectedProduct{
+		RangeKind:             "cpe",
+		VersionStart:          "1.2",
+		VersionEnd:            "1.10",
+		VersionStartExclusive: true,
+	}
+	both := domain.AffectedProduct{
+		RangeKind:             "cpe",
+		VersionStart:          "1.2",
+		VersionEnd:            "1.10",
+		VersionEndInclusive:   true,
+		VersionStartExclusive: true,
+	}
+
+	cases := []struct {
+		name    string
+		p       domain.AffectedProduct
+		query   string
+		wantK   Kind
+		wantHit bool
+	}{
+		{"cpe 上界含：等于上界命中", endInclusive, "1.10", KindRange, true},
+		{"cpe 上界含：超过上界不命中", endInclusive, "1.10.1", KindNone, false},
+		{"cpe 上界含：区间内命中", endInclusive, "1.3", KindRange, true},
+		{"cpe 下界独占：等于下界不命中", startExclusive, "1.2", KindNone, false},
+		{"cpe 下界独占：高于下界命中", startExclusive, "1.3", KindRange, true},
+		{"cpe 下界独占：低于下界不命中", startExclusive, "1.1", KindNone, false},
+		{"cpe 上下界同时配置：等于上界命中", both, "1.10", KindRange, true},
+		{"cpe 上下界同时配置：等于下界不命中", both, "1.2", KindNone, false},
+		{"cpe 上下界同时配置：区间内命中", both, "1.5", KindRange, true},
 	}
 
 	for _, c := range cases {
