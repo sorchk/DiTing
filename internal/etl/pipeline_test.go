@@ -1256,3 +1256,117 @@ func TestCanonicalIDFamilyFallback(t *testing.T) {
 		})
 	}
 }
+
+// withRefURLs 覆盖记录里的参考链接（默认是 newRecord 按 primary_id 拼的占位链接）。
+func withRefURLs(rec domain.SourceRecord, urls ...string) domain.SourceRecord {
+	rec.Vulnerability.RefURLs = urls
+	return rec
+}
+
+// TestCrossSourceIdentityLinkage 覆盖修复轮 4 的三条跨源身份口径。
+//
+// 三个场景分别对应复审留下的三条 Minor：
+//   - Minor-3-1：生态级 advisory 编号（GO- 等）此前不在全局家族表里，
+//     被当成源内局部编号 → 回落时加源命名空间 → 同一 advisory 落成两行，
+//     且库内 primary_id 是非公开编号。
+//   - Minor-3-2：referenced 通道只拿裸编号去比 primary_id，
+//     库里是命名空间形态（"<来源>:<编号>"）时永远命不中 → 显式跨源链接失效。
+//   - Minor-3-3：退化家族编号（只有 "CVE-"、没有编号体）此前被当成全局编号，
+//     两个来源各一条会被并成同一行（跨源误合并）。
+//
+// 每个场景连续跑两轮，验证幂等：行数与规范 ID 集合保持不变。
+func TestCrossSourceIdentityLinkage(t *testing.T) {
+	cases := []struct {
+		name        string
+		batches     []etl.Batch
+		wantVulns   int
+		wantSources int
+		wantOwners  int
+		wantPrimary []string
+	}{
+		{
+			// Minor-3-1：GO- 是 Go 生态全局唯一编号，
+			// 两个来源各自的 "GO-2021-0001" 指的是同一条 advisory，
+			// 必须合并成一行，库内 primary_id 必须是公开编号 "GO-2021-0001"
+			// （不能是 "osv:GO-2021-0001" 这种非公开编号）。
+			name: "生态编号跨源必须合并成一行",
+			batches: []etl.Batch{
+				{Records: []domain.SourceRecord{newRecord("osv", "GO-2021-0001", "")}},
+				{Records: []domain.SourceRecord{newRecord("govuln", "GO-2021-0001", "")}},
+			},
+			wantVulns:   1,
+			wantSources: 2,
+			wantOwners:  1,
+			wantPrimary: []string{"GO-2021-0001"},
+		},
+		{
+			// Minor-3-2：库内的规范 ID 是命名空间形态 "osv:GO-2021-0001"
+			// （历史数据 / 适配器自报命名空间形态），
+			// 另一来源的记录在参考链接里给出裸编号 "GO-2021-0001"，
+			// referenced 通道必须同时试裸编号与命名空间形态才能命中。
+			name: "参考链接指向命名空间形态的编号必须合并",
+			batches: []etl.Batch{
+				{Records: []domain.SourceRecord{
+					withRefURLs(newRecord("osv", "GO-2021-0001", "osv:GO-2021-0001"),
+						"https://osv.dev/vulnerability/GO-2021-0001"),
+				}},
+				{Records: []domain.SourceRecord{
+					withRefURLs(newRecord("govuln", "GV-1", ""),
+						"https://vuln.go.dev/ID/GO-2021-0001"),
+				}},
+			},
+			wantVulns:   1,
+			wantSources: 2,
+			wantOwners:  1,
+			wantPrimary: []string{"osv:GO-2021-0001"},
+		},
+		{
+			// Minor-3-3："CVE-" 是退化形态（没有编号体），不是有效的全局编号，
+			// 两个来源各一条必须落成两行，绝不能被并成一行。
+			name: "退化家族编号跨源不得合并",
+			batches: []etl.Batch{
+				{Records: []domain.SourceRecord{newRecord("srca", "CVE-", "")}},
+				{Records: []domain.SourceRecord{newRecord("srcb", "CVE-", "")}},
+			},
+			wantVulns:   2,
+			wantSources: 2,
+			wantOwners:  2,
+			wantPrimary: []string{"srca:CVE-", "srcb:CVE-"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := newTestPool(t)
+			for round := 1; round <= 2; round++ {
+				results := runBatches(t, pool, "mixed", tc.batches)
+				for i, res := range results {
+					wantUpserted := len(tc.batches[i].Records)
+					if res.Upserted != wantUpserted || res.Failed != 0 {
+						t.Fatalf("第 %d 轮第 %d 批统计 = %+v，期望 upserted=%d failed=0",
+							round, i+1, res, wantUpserted)
+					}
+				}
+				mustCount(t, pool, tc.wantVulns, `SELECT count(*) FROM vulnerabilities`)
+				mustCount(t, pool, tc.wantSources, `SELECT count(*) FROM vulnerability_sources`)
+			}
+
+			got := mustStrings(t, pool, `SELECT primary_id FROM vulnerabilities`)
+			want := append([]string{}, tc.wantPrimary...)
+			sort.Strings(got)
+			sort.Strings(want)
+			if len(got) != len(want) {
+				t.Fatalf("primary_id 集合 = %v，期望 %v", got, want)
+			}
+			for i := range got {
+				if got[i] != want[i] {
+					t.Fatalf("primary_id 集合 = %v，期望 %v", got, want)
+				}
+			}
+			mustCount(t, pool, tc.wantOwners, `SELECT count(DISTINCT vulnerability_id) FROM vulnerability_sources`)
+			mustCount(t, pool, 0, `
+				SELECT count(*) FROM vulnerability_sources s
+				WHERE NOT EXISTS (SELECT 1 FROM vulnerabilities v WHERE v.id = s.vulnerability_id)`)
+		})
+	}
+}

@@ -1,6 +1,9 @@
 package domain
 
-import "strings"
+import (
+	"sort"
+	"strings"
+)
 
 // 来源默认优先级权重，数值越大越权威（spec §6.4 字段冲突规则）。
 const (
@@ -11,27 +14,42 @@ const (
 	priorityAVD       = 10
 )
 
+// controlledSourcePriorities 受控来源集合及其默认优先级权重。
+//
+// 受控来源是入库层承认的来源标识（归一化后小写）：
+// cvelistv5 / nvd / cnnvd / cnvd / osv / avd。
+// 命名空间形态的规范 ID（"<来源>:<编号>"）里的来源名只允许取自这个集合，
+// 详见 GlobalIDFamily 的注释（命名空间形态识别规则）。
+var controlledSourcePriorities = map[string]int{
+	"cvelistv5": priorityCvelistV5,
+	"nvd":       priorityNVD,
+	"cnnvd":     priorityCNNVD,
+	"cnvd":      priorityCNNVD,
+	"osv":       priorityOSV,
+	"avd":       priorityAVD,
+}
+
+// ControlledSources 返回受控来源名集合（升序、去重）。
+//
+// 用途：
+//   - 判定规范 ID 是否是命名空间形态（"<已知来源名>:<编号>"）；
+//   - 入库层为参考链接里的公开编号派生命名空间形态候选，
+//     用来命中库内以命名空间形态存放的历史行。
+func ControlledSources() []string {
+	out := make([]string, 0, len(controlledSourcePriorities))
+	for s := range controlledSourcePriorities {
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // DefaultSourcePriority 返回来源的默认优先级权重，数值越大越权威：
 // cvelistv5(50) > nvd(40) > cnnvd(30) > osv(20) > avd(10)；未知来源为 0。
 //
 // 注意：函数名不叫 SourcePriority，以免与 SourceRecord.SourcePriority 字段同名混淆。
 func DefaultSourcePriority(source string) int {
-	switch strings.ToLower(strings.TrimSpace(source)) {
-	case "cvelistv5":
-		return priorityCvelistV5
-	case "nvd":
-		return priorityNVD
-	case "cnnvd":
-		return priorityCNNVD
-	case "cnvd":
-		return priorityCNNVD
-	case "osv":
-		return priorityOSV
-	case "avd":
-		return priorityAVD
-	default:
-		return 0
-	}
+	return controlledSourcePriorities[strings.ToLower(strings.TrimSpace(source))]
 }
 
 // IsDomesticSource 判断是否为国内源（cnnvd / cnvd）。
