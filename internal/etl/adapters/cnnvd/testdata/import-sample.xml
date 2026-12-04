@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 导入通道用的自造样本：两条正常记录（其中一条关联 CVE）+ 一条缺编号的记录。
+     缺编号条目应被跳过并计入失败数。 -->
+<vulnerabilities>
+  <vulnerability>
+    <id>CNNVD-2024-0001</id>
+    <title>导入样例一</title>
+    <haseval>高危</haseval>
+    <cvssScore>7.5</cvssScore>
+    <description>导入通道用的第一条样例记录。</description>
+    <publishDate>2024-03-01</publishDate>
+    <affectedProducts>
+      <product>
+        <productName>Acme HTTP Server</productName>
+        <version>1.0.0</version>
+      </product>
+    </affectedProducts>
+  </vulnerability>
+  <vulnerability>
+    <id>CNNVD-2024-0002</id>
+    <title>导入样例二</title>
+    <haseval>严重</haseval>
+    <cvssScore>9.8</cvssScore>
+    <cve-id>CVE-2024-20999</cve-id>
+    <description>导入通道用的第二条样例记录，带 CVE 关联。</description>
+    <publishDate>2024-04-11</publishDate>
+    <affectedProducts>
+      <product>
+        <productName>Beta DB</productName>
+        <version>2.3.1</version>
+      </product>
+    </affectedProducts>
+  </vulnerability>
+  <vulnerability>
+    <title>缺编号的条目</title>
+    <haseval>低危</haseval>
+    <description>没有编号，应当被跳过并计入失败数。</description>
+  </vulnerability>
+</vulnerabilities>

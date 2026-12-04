@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 键名归一化样本：同一个语义用不同写法（cve-id / cveId / CVE_ID / cveid、
+     vulnId / vulnerabilityId / id），归一化后应当等价。 -->
+<vulnerabilities>
+  <vuln>
+    <vulnId>CNNVD-2024-1001</vulnId>
+    <vulnName>键名归一化样例一</vulnName>
+    <level>MEDIUM</level>
+    <cve-id>CVE-2024-30001</cve-id>
+  </vuln>
+  <vuln>
+    <vulnerabilityId>CNNVD-2024-1002</vulnerabilityId>
+    <title>键名归一化样例二</title>
+    <severity>LOW</severity>
+    <cveId>CVE-2024-30002</cveId>
+  </vuln>
+  <vuln>
+    <id>CNNVD-2024-1003</id>
+    <name>键名归一化样例三</name>
+    <haseval>中危</haseval>
+    <CVE_ID>CVE-2024-30003</CVE_ID>
+  </vuln>
+  <vuln>
+    <id>CNNVD-2024-1004</id>
+    <title>键名归一化样例四</title>
+    <cvsslevel>CRITICAL</cvsslevel>
+    <cveid>CVE-2024-30004</cveid>
+  </vuln>
+</vulnerabilities>

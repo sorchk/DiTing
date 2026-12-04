@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 受影响产品缺版本串的样本：version_range_raw 必须由 EnsureVersionRangeRaw 兜底，
+     不能留空（数据库列是 NOT NULL，且是受影响产品唯一键的一部分）。 -->
+<vulnerabilities>
+  <vulnerability>
+    <id>CNNVD-2024-5001</id>
+    <title>受影响产品缺版本号的样例</title>
+    <haseval>低危</haseval>
+    <affectedProducts>
+      <product>
+        <productName>Delta Tool</productName>
+      </product>
+    </affectedProducts>
+  </vulnerability>
+</vulnerabilities>

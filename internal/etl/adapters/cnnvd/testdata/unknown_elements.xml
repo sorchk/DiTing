@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 未知元素 / 未知属性样本：解析器必须忽略它们而不报错。 -->
+<vulnerabilities>
+  <vulnerability>
+    <id>CNNVD-2024-2001</id>
+    <unknownField>不应影响解析</unknownField>
+    <title>含未知元素的样例</title>
+    <haseval>低危</haseval>
+    <weird attr="x">忽略我</weird>
+    <affectedProducts>
+      <product>
+        <productName>Gamma Framework</productName>
+        <version>3.2</version>
+        <unknown>忽略</unknown>
+      </product>
+    </affectedProducts>
+  </vulnerability>
+</vulnerabilities>

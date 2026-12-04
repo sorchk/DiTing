@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -223,5 +224,158 @@ func TestImport_RecordsSyncRun(t *testing.T) {
 	}
 	if fetched != 1 || upserted != 1 || failed != 0 {
 		t.Errorf("sync_runs 计数 = fetched:%d upserted:%d failed:%d，期望 1/1/0", fetched, upserted, failed)
+	}
+}
+
+// cnnvdFixtureDir 是 CNNVD 适配器的 XML 夹具目录。
+const cnnvdFixtureDir = "adapters/cnnvd/testdata"
+
+// loadCNNVDFixture 读取一条 CNNVD XML 夹具。
+func loadCNNVDFixture(t *testing.T, name string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(cnnvdFixtureDir, name))
+	if err != nil {
+		t.Fatalf("读取夹具 %s 失败：%v", name, err)
+	}
+	return raw
+}
+
+// TestImportXML_WritesToDB 验证 XML 手工导入通道：写库、记账、幂等。
+//
+// 夹具里有 3 个条目：2 条正常记录 + 1 条缺编号的记录（应被跳过并计入失败数）。
+func TestImportXML_WritesToDB(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := context.Background()
+
+	raw := loadCNNVDFixture(t, "import-sample.xml")
+
+	stats, err := etl.ImportXML(ctx, pool, "cnnvd", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("导入失败：%v", err)
+	}
+	if stats.Total != 3 {
+		t.Errorf("总数 = %d，期望 3", stats.Total)
+	}
+	if stats.Inserted != 2 {
+		t.Errorf("新增 = %d，期望 2", stats.Inserted)
+	}
+	if stats.Updated != 0 {
+		t.Errorf("更新 = %d，期望 0", stats.Updated)
+	}
+	if stats.Failed != 1 {
+		t.Errorf("失败 = %d，期望 1（缺编号的条目）", stats.Failed)
+	}
+
+	if got := countRows(t, pool, "vulnerabilities"); got != 2 {
+		t.Errorf("vulnerabilities 行数 = %d，期望 2", got)
+	}
+	if got := countRows(t, pool, "vulnerability_sources"); got != 2 {
+		t.Errorf("vulnerability_sources 行数 = %d，期望 2", got)
+	}
+	if got := countRows(t, pool, "affected_products"); got != 2 {
+		t.Errorf("affected_products 行数 = %d，期望 2", got)
+	}
+
+	// sync_runs 记账：来源为 cnnvd，计数与统计一致。
+	var status string
+	var fetched, upserted, failed int
+	err = pool.QueryRow(ctx,
+		`SELECT status, fetched, upserted, failed FROM sync_runs WHERE source = 'cnnvd' ORDER BY id DESC LIMIT 1`).
+		Scan(&status, &fetched, &upserted, &failed)
+	if err != nil {
+		t.Fatalf("读取 sync_runs 失败：%v", err)
+	}
+	if status != "ok" {
+		t.Errorf("sync_runs.status = %q，期望 ok", status)
+	}
+	if fetched != 3 || upserted != 2 || failed != 1 {
+		t.Errorf("sync_runs 计数 = fetched:%d upserted:%d failed:%d，期望 3/2/1", fetched, upserted, failed)
+	}
+
+	// 幂等：重复导入同一份 XML，行数不变、更新计数增加。
+	stats2, err := etl.ImportXML(ctx, pool, "cnnvd", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("重复导入失败：%v", err)
+	}
+	if stats2.Total != 3 {
+		t.Errorf("重复导入总数 = %d，期望 3", stats2.Total)
+	}
+	if stats2.Inserted != 0 {
+		t.Errorf("重复导入新增 = %d，期望 0", stats2.Inserted)
+	}
+	if stats2.Updated != 2 {
+		t.Errorf("重复导入更新 = %d，期望 2", stats2.Updated)
+	}
+	if stats2.Failed != 1 {
+		t.Errorf("重复导入失败 = %d，期望 1", stats2.Failed)
+	}
+	if got := countRows(t, pool, "vulnerabilities"); got != 2 {
+		t.Errorf("重复导入后 vulnerabilities 行数 = %d，期望 2", got)
+	}
+	if got := countRows(t, pool, "vulnerability_sources"); got != 2 {
+		t.Errorf("重复导入后 vulnerability_sources 行数 = %d，期望 2", got)
+	}
+	if got := countRows(t, pool, "affected_products"); got != 2 {
+		t.Errorf("重复导入后 affected_products 行数 = %d，期望 2", got)
+	}
+}
+
+// TestImportXML_InvalidXMLDoesNotWrite 整包 XML 非法时不写库。
+func TestImportXML_InvalidXMLDoesNotWrite(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := context.Background()
+
+	raw := loadCNNVDFixture(t, "invalid.xml")
+	if _, err := etl.ImportXML(ctx, pool, "cnnvd", bytes.NewReader(raw)); err == nil {
+		t.Fatalf("非法 XML 应当返回错误")
+	}
+	if got := countRows(t, pool, "vulnerabilities"); got != 0 {
+		t.Errorf("解析失败后 vulnerabilities 行数 = %d，期望 0", got)
+	}
+
+	// 解析失败必须在 sync_runs 留下 failed 记录：
+	// 否则管理端看到的是"这条导入从未开始"，出问题时无从追查。
+	var status string
+	var finished bool
+	var msg string
+	err := pool.QueryRow(ctx,
+		`SELECT status, finished_at IS NOT NULL, COALESCE(error, '')
+		   FROM sync_runs WHERE source = 'cnnvd' ORDER BY id DESC LIMIT 1`).
+		Scan(&status, &finished, &msg)
+	if err != nil {
+		t.Fatalf("读取 sync_runs 失败：%v", err)
+	}
+	if status != "failed" {
+		t.Errorf("sync_runs.status = %q，期望 failed", status)
+	}
+	if !finished {
+		t.Error("sync_runs.finished_at 为空：失败记录也必须收尾，不能停在 running")
+	}
+	if strings.TrimSpace(msg) == "" {
+		t.Error("sync_runs.error 为空：失败原因必须写进 error 列")
+	}
+}
+
+// TestImportXML_RejectsUnknownSource XML 通道只允许白名单来源。
+//
+// 解析器是 CNNVD 专用的，允许任意来源名会造出
+// "用 CNNVD 解析结果冒充别家来源"的记录。
+func TestImportXML_RejectsUnknownSource(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := context.Background()
+
+	raw := loadCNNVDFixture(t, "import-sample.xml")
+	_, err := etl.ImportXML(ctx, pool, "nvd", bytes.NewReader(raw))
+	if err == nil {
+		t.Fatal("非白名单来源应当被拒绝")
+	}
+	if !strings.Contains(err.Error(), "不支持来源") {
+		t.Errorf("错误信息 = %v，期望说明来源不受支持", err)
+	}
+	if got := countRows(t, pool, "vulnerabilities"); got != 0 {
+		t.Errorf("来源被拒后 vulnerabilities 行数 = %d，期望 0", got)
+	}
+	if got := countRows(t, pool, "sync_runs"); got != 0 {
+		t.Errorf("来源被拒后不应留下 sync_runs 记录，实际 %d 条", got)
 	}
 }

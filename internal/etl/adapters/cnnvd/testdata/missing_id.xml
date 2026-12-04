@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 缺编号样本：第一条没有任何编号（应被跳过并计入失败数），第二条正常。 -->
+<vulnerabilities>
+  <vulnerability>
+    <title>缺少编号的条目</title>
+    <haseval>中危</haseval>
+    <description>没有 CNNVD 编号，也没有关联 CVE。</description>
+  </vulnerability>
+  <vulnerability>
+    <id>CNNVD-2024-3001</id>
+    <title>正常条目</title>
+    <haseval>低危</haseval>
+  </vulnerability>
+</vulnerabilities>

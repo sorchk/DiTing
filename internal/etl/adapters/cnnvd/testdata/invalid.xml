@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 非法 XML 样本：标签未闭合，解析器必须返回错误而不是 panic。 -->
+<vulnerabilities>
+  <vulnerability>
+    <id>CNNVD-2024-4001</id>
+    <title>未闭合的标题
+</vulnerabilities>

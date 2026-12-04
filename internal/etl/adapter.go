@@ -2,10 +2,18 @@ package etl
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/diting/diting/internal/domain"
 )
+
+// ErrNotSupported 表示该来源不支持自动抓取。
+//
+// 用于"保留适配器接口、但默认关闭自动同步"的来源：
+// 例如 CNNVD 只支持管理员手工导入官方 XML 包（见 docs/etl/cnnvd.md），
+// 其适配器桩的 Fetch 一律返回本错误。
+var ErrNotSupported = errors.New("该来源不支持自动抓取")
 
 // Cursor 是增量同步游标。
 //

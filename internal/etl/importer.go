@@ -13,6 +13,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/diting/diting/internal/domain"
+	"github.com/diting/diting/internal/etl/adapters/cnnvd/cnnvdrec"
 	"github.com/diting/diting/internal/etl/adapters/cvelistv5/cverec"
 )
 
@@ -115,6 +117,109 @@ func ImportCVEArchive(ctx context.Context, pool *pgxpool.Pool, r io.Reader) (Imp
 		return stats, err
 	}
 	return stats, nil
+}
+
+// ImportXML 把 XML 形态的官方漏洞包导入漏洞库（当前用于 CNNVD 手工导入通道）。
+//
+// 入库通道与增量管线完全一致（复用 upsertRecord），因此：
+//   - **可重入**：同一份 XML 包重复导入，行数不变；
+//   - **可中断**：ctx 取消即返回，已入库的部分保持幂等；
+//   - **失败可见**：单条记录入库失败只计入 Failed 并继续处理下一条，
+//     不会像整包解析失败那样中断整批。
+//
+// 整包 XML 解析失败（文件损坏、不是 XML 等）直接返回错误、不写库：
+// 这种情况下继续处理只会产生半截数据。
+//
+// 缺编号（既没有 CNNVD 编号也没有关联 CVE）的条目由解析器跳过，
+// 这里计入 Total 与 Failed，失败原因写进 sync_runs.error。
+//
+// 注意：调用方需要保证目标库已执行过迁移（diting migrate）。
+func ImportXML(ctx context.Context, pool *pgxpool.Pool, source string, r io.Reader) (ImportStats, error) {
+	var stats ImportStats
+	if pool == nil {
+		return stats, errors.New("XML 导入未配置数据库连接池")
+	}
+	if r == nil {
+		return stats, errors.New("XML 导入缺少输入流")
+	}
+	if err := ctx.Err(); err != nil {
+		return stats, fmt.Errorf("XML 导入已取消：%w", err)
+	}
+	if strings.TrimSpace(source) == "" {
+		source = cnnvdrec.Source
+	}
+	// 来源白名单：这条通道的解析器是 CNNVD 专用的，
+	// 允许任意来源名会在 vulnerability_sources 里造出"用 CNNVD 解析结果冒充别家来源"的记录。
+	if !importXMLSources[source] {
+		return stats, fmt.Errorf("XML 导入不支持来源 %q（当前只支持 %s）", source, cnnvdrec.Source)
+	}
+
+	// 先登记运行记录再解析：整包解析失败也要在 sync_runs 里留下 failed，
+	// 否则管理端看到的是一条"从未开始"的导入，出问题时无从追查。
+	runID, err := startArchiveRun(ctx, pool, source)
+	if err != nil {
+		return stats, err
+	}
+
+	// 解析失败时不写任何漏洞数据（避免半截数据），但运行记录要收尾。
+	records, skipped, err := cnnvdrec.ParseXMLWithStats(r)
+	if err != nil {
+		// 用 WithoutCancel：ctx 已取消时也要把这条记录收尾，
+		// 否则它会永远停在 running。
+		failCtx := context.WithoutCancel(ctx)
+		if failErr := failArchiveRun(failCtx, pool, runID, err); failErr != nil {
+			return stats, errors.Join(err, failErr)
+		}
+		return stats, err
+	}
+	stats.Total = len(records) + skipped
+	stats.Failed = skipped
+
+	// 已入库的来源记录（用于区分首次入库与幂等更新）。
+	existing, err := loadArchiveSourceIDs(ctx, pool, source)
+	if err != nil {
+		return stats, err
+	}
+
+	var failures []string
+	if skipped > 0 {
+		failures = append(failures, fmt.Sprintf("有 %d 条记录缺少编号，已跳过", skipped))
+	}
+	for _, rec := range records {
+		rec = withSource(rec, source)
+		if err := upsertRecord(ctx, pool, rec); err != nil {
+			stats.Failed++
+			failures = append(failures, fmt.Sprintf("%s：入库失败：%v", rec.SourceID, err))
+			continue
+		}
+		if existing[rec.SourceID] {
+			stats.Updated++
+		} else {
+			stats.Inserted++
+			existing[rec.SourceID] = true
+		}
+	}
+	if err := finishArchiveRun(ctx, pool, runID, stats, failures); err != nil {
+		return stats, err
+	}
+	return stats, nil
+}
+
+// importXMLSources 是允许走 XML 手工导入通道的来源白名单。
+var importXMLSources = map[string]bool{
+	cnnvdrec.Source: true,
+}
+
+// withSource 把记录及其受影响产品统一到给定来源。
+//
+// 解析器固定产出 cnnvd 来源；这里的重写让调用方传入的 source 生效
+// （记账与入库口径必须一致，否则 sync_runs 与 vulnerability_sources 会分家）。
+func withSource(rec domain.SourceRecord, source string) domain.SourceRecord {
+	rec.Source = source
+	for i := range rec.Affected {
+		rec.Affected[i].Source = source
+	}
+	return rec
 }
 
 // walkArchive 遍历归档里的 CVE 记录，对每条记录回调一次。
@@ -323,6 +428,25 @@ func startArchiveRun(ctx context.Context, pool *pgxpool.Pool, source string) (in
 		return 0, fmt.Errorf("登记归档导入失败：%w", err)
 	}
 	return runID, nil
+}
+
+// failArchiveRun 把归档导入记为失败（整包解析失败、读包失败等）。
+//
+// 与 finishArchiveRun 的区别只在 status：失败也要有 finished_at 与原因，
+// 否则运行记录会一直停在 running。
+func failArchiveRun(ctx context.Context, pool *pgxpool.Pool, runID int64, cause error) error {
+	msg := cause.Error()
+	if len(msg) > maxFailureMessage {
+		msg = msg[:maxFailureMessage] + "…（截断）"
+	}
+	const q = `
+		UPDATE sync_runs
+		SET finished_at = NOW(), status = 'failed', error = $2
+		WHERE id = $1`
+	if _, err := pool.Exec(ctx, q, runID, msg); err != nil {
+		return fmt.Errorf("登记归档导入失败结果失败：%w", err)
+	}
+	return nil
 }
 
 // finishArchiveRun 登记归档导入结果。

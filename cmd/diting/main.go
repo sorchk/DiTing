@@ -12,116 +12,32 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/diting/diting/internal/api"
-	"github.com/diting/diting/internal/audit"
-	"github.com/diting/diting/internal/auth"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/diting/diting/internal/config"
 	"github.com/diting/diting/internal/etl"
-	"github.com/diting/diting/internal/mcp"
-	"github.com/diting/diting/internal/search"
 	"github.com/diting/diting/internal/store"
-)
-
-// appName 与 appVersion 是对外暴露的服务标识（写进 MCP serverInfo）。
-const (
-	appName    = "diting"
-	appVersion = "0.1.0"
 )
 
 const usageText = `谛听 diting —— 本地漏洞情报站
 
 用法：
-  diting serve [--allow-remote]
-                    启动 HTTP 服务
-                    目标为远程数据库时必须显式加 --allow-remote
+  diting serve     启动 HTTP 服务（尚未实现）
   diting migrate   执行数据库迁移
                    目标为远程数据库时必须显式加 --allow-remote
   diting import cvelistv5 [--archive <路径> | --url <资产地址>]
                     从 cvelistV5 全量归档导入 CVE 记录
-  diting seed aliases   写入内置的人工产品别名种子
-  diting setup-token [--generate]
-                     打印初始化令牌（bootstrap token）
-  diting admin reset-password <用户名>
-                     本机破窗：重置指定用户密码
+  diting import cnnvd <文件或目录>
+                    从 CNNVD 官方 XML 包导入漏洞记录（手工通道）
 
 配置全部来自环境变量，参见 .env.example 与设计文档 §13。
 `
-
-// seedUsageText 是 seed 子命令的用法说明。
-const seedUsageText = `用法：
-  diting seed aliases [--allow-remote]
-
-把内置的人工产品别名种子写入 product_aliases 表。
-
-参数：
-  --allow-remote   允许写入非本机数据库（必须显式确认目标库）
-
-幂等：重复执行不会产生重复行（按 (alias_norm, vendor, product) 唯一键）。
-`
-
-// runSeed 分发 seed 子命令。
-func runSeed(args []string) error {
-	if len(args) == 0 {
-		fmt.Print(seedUsageText)
-		return errors.New("seed 缺少目标参数（当前支持 aliases）")
-	}
-	switch args[0] {
-	case "aliases":
-		return runSeedAliases(args[1:])
-	case "help", "-h", "--help":
-		fmt.Print(seedUsageText)
-		return nil
-	default:
-		fmt.Print(seedUsageText)
-		return fmt.Errorf("未知的 seed 目标 %q", args[0])
-	}
-}
-
-// runSeedAliases 写入内置的产品别名种子。
-func runSeedAliases(args []string) error {
-	fs := flag.NewFlagSet("seed aliases", flag.ContinueOnError)
-	fs.Usage = func() { fmt.Fprint(fs.Output(), seedUsageText) }
-	allowRemote := fs.Bool("allow-remote", false, "允许写入非本机数据库（必须显式确认目标库）")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-
-	dsn, err := config.DatabaseURL(os.Getenv)
-	if err != nil {
-		return fmt.Errorf("读取数据库连接串失败：%w", err)
-	}
-	target, err := describeDatabaseTarget(dsn)
-	if err != nil {
-		return err
-	}
-	if !target.local && !*allowRemote {
-		return fmt.Errorf("拒绝写入远程数据库 %s：如确认目标库无误，请显式加 --allow-remote", target.display())
-	}
-	fmt.Printf("目标数据库：%s\n", target.display())
-
-	aliases, err := etl.SeedAliases()
-	if err != nil {
-		return fmt.Errorf("读取内置别名种子失败：%w", err)
-	}
-
-	ctx := context.Background()
-	pool, err := store.Open(ctx, dsn)
-	if err != nil {
-		return fmt.Errorf("连接数据库失败：%w", err)
-	}
-	defer pool.Close()
-
-	written, err := etl.UpsertAliases(ctx, pool, aliases)
-	if err != nil {
-		return fmt.Errorf("写入别名种子失败：%w", err)
-	}
-	fmt.Printf("已写入 %d 条别名（共 %d 条）\n", written, len(aliases))
-	return nil
-}
 
 // importUsageText 是 import 子命令的用法说明。
 //
@@ -129,6 +45,7 @@ func runSeedAliases(args []string) error {
 // 约 35 万条 CVE 记录；导入耗时取决于机器与数据库写入速度。
 const importUsageText = `用法：
   diting import cvelistv5 [--archive <路径> | --url <资产地址>]
+  diting import cnnvd <文件或目录>
 
 从 cvelistV5（CVEProject/cvelistV5）全量归档导入 CVE 记录。
 
@@ -144,6 +61,15 @@ const importUsageText = `用法：
 代价提示：全量资产约 685 MB（下载解压后约 1.4 GB，约 35 万条 CVE 记录），
 导入是**可重入**的（重复导入不会产生重复行），可以随时 Ctrl-C 中断，
 中断后重新执行会跳过已入库的记录。
+
+从 CNNVD 官方 XML 包导入漏洞记录（手工通道）。
+
+参数：
+  <文件或目录>       XML 包文件路径；给目录时按目录内的 *.xml 逐个导入
+
+说明：CNNVD 的数据接口需要前端签名，项目不做逆向抓取，
+XML 包由管理员从官方渠道获取后手工导入（见 docs/etl/cnnvd.md）。
+导入是**可重入**的：重复导入同一份 XML 包不会产生重复行。
 
 注意：本命令不会执行数据库迁移，请先运行 diting migrate。
 `
@@ -166,11 +92,10 @@ func run(args []string) error {
 	case "serve":
 		fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 		fs.Usage = func() { fmt.Fprint(fs.Output(), usageText) }
-		allowRemote := fs.Bool("allow-remote", false, "允许对非本机数据库执行迁移并启动服务（必须显式确认目标库）")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		return runServe(*allowRemote)
+		return runServe()
 	case "migrate":
 		fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
 		fs.Usage = func() { fmt.Fprint(fs.Output(), usageText) }
@@ -179,13 +104,6 @@ func run(args []string) error {
 			return err
 		}
 		return runMigrate(*allowRemote)
-	case "seed":
-		fs := flag.NewFlagSet("seed", flag.ContinueOnError)
-		fs.Usage = func() { fmt.Fprint(fs.Output(), seedUsageText) }
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		return runSeed(fs.Args())
 	case "import":
 		fs := flag.NewFlagSet("import", flag.ContinueOnError)
 		fs.Usage = func() { fmt.Fprint(fs.Output(), usageText) }
@@ -193,15 +111,6 @@ func run(args []string) error {
 			return err
 		}
 		return runImport(fs.Args())
-	case "admin":
-		fs := flag.NewFlagSet("admin", flag.ContinueOnError)
-		fs.Usage = func() { fmt.Fprint(fs.Output(), adminUsageText) }
-		if err := fs.Parse(args[1:]); err != nil {
-			return err
-		}
-		return runAdmin(fs.Args())
-	case "setup-token":
-		return runSetupToken(args[1:])
 	case "help", "-h", "--help":
 		fmt.Print(usageText)
 		return nil
@@ -211,12 +120,8 @@ func run(args []string) error {
 	}
 }
 
-// runServe 启动 HTTP 服务。
-//
-// 启动顺序：加载配置 → 连接数据库 → 执行迁移 → 装配路由 → 监听。
-// 迁移会改动目标库表结构，因此目标不是本机数据库时必须显式加 --allow-remote，
-// 与 `diting migrate` 的防护保持一致。
-func runServe(allowRemote bool) error {
+// runServe 打印将要使用的配置摘要。HTTP 服务在后续任务实现。
+func runServe() error {
 	cfg, err := config.Load()
 	if err != nil {
 		return fmt.Errorf("配置校验失败：%w", err)
@@ -225,103 +130,7 @@ func runServe(allowRemote bool) error {
 	fmt.Println("将使用以下配置启动谛听：")
 	printSummary(cfg)
 	fmt.Println()
-
-	target, err := describeDatabaseTarget(cfg.DatabaseURL)
-	if err != nil {
-		return err
-	}
-	if !target.local && !allowRemote {
-		return fmt.Errorf("拒绝在远程数据库 %s 上启动服务：如确认目标库无误，请显式加 --allow-remote", target.display())
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	pool, err := store.Open(ctx, cfg.DatabaseURL)
-	if err != nil {
-		return fmt.Errorf("连接数据库失败：%w", err)
-	}
-	defer pool.Close()
-
-	applied, err := store.MigrateWithCount(ctx, pool)
-	if err != nil {
-		return fmt.Errorf("执行迁移失败：%w", err)
-	}
-	fmt.Printf("已应用 %d 个迁移\n", applied)
-
-	sessions := auth.NewSessionManager(pool, cfg.SessionTTL)
-	recorder := audit.New(pool)
-
-	// MCP 端点：独立端点 POST /mcp，用 Bearer Token 认证。
-	// 令牌由数据库管理（明文只显示一次，库里只存 SHA-256）。
-	mcpHandler := mcp.NewHandler(mcp.Deps{
-		Search:         search.New(pool),
-		Tokens:         mcp.NewDBTokenVerifier(pool),
-		Audit:          mcp.NewAuditSink(recorder),
-		ServerName:     appName,
-		ServerVersion:  appVersion,
-		AllowedOrigins: cfg.MCPAllowedOrigins,
-	})
-
-	// 初始化令牌：环境变量优先；未配置时回落到系统设置表里的 auth.setup_token
-	// （由 `diting setup-token --generate` 写入）。
-	//
-	// 设计文档 §7:518：环境变量与设置表都没有时，首次启动随机生成并打印到启动日志。
-	if cfg.SetupToken == "" {
-		token, err := loadSetupToken(ctx, pool)
-		if err != nil {
-			return err
-		}
-		if token == "" {
-			token, err = generateSetupToken(ctx, pool)
-			if err != nil {
-				return err
-			}
-			fmt.Printf("已生成初始化令牌（bootstrap token）：%s\n", token)
-			fmt.Println("请妥善保存；之后可用 `diting setup-token` 重新打印。")
-		}
-		cfg.SetupToken = token
-	}
-
-	router := api.NewRouter(api.Deps{
-		Pool:       pool,
-		Cfg:        cfg,
-		Sessions:   sessions,
-		Audit:      recorder,
-		MCPHandler: mcpHandler,
-	})
-
-	srv := &http.Server{
-		Addr:              cfg.BindAddr,
-		Handler:           router,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-
-	errCh := make(chan error, 1)
-	go func() {
-		fmt.Printf("谛听已启动：http://%s\n", cfg.BindAddr)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-		}
-		close(errCh)
-	}()
-
-	select {
-	case err := <-errCh:
-		if err != nil {
-			return fmt.Errorf("HTTP 服务异常退出：%w", err)
-		}
-		return nil
-	case <-ctx.Done():
-		fmt.Println("收到退出信号，正在优雅关闭……")
-	}
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("关闭 HTTP 服务失败：%w", err)
-	}
-	fmt.Println("已安全退出")
+	fmt.Println("serve: not implemented yet")
 	return nil
 }
 
@@ -406,11 +215,13 @@ func isLocalHost(host string) bool {
 func runImport(args []string) error {
 	if len(args) == 0 {
 		fmt.Print(importUsageText)
-		return errors.New("import 缺少来源参数（当前支持 cvelistv5）")
+		return errors.New("import 缺少来源参数（当前支持 cvelistv5、cnnvd）")
 	}
 	switch args[0] {
 	case "cvelistv5":
 		return runImportCVElistV5(args[1:])
+	case "cnnvd":
+		return runImportCNNVD(args[1:])
 	case "help", "-h", "--help":
 		fmt.Print(importUsageText)
 		return nil
@@ -418,6 +229,154 @@ func runImport(args []string) error {
 		fmt.Print(importUsageText)
 		return fmt.Errorf("未知的 import 来源 %q", args[0])
 	}
+}
+
+// runImportCNNVD 从 CNNVD 官方 XML 包导入漏洞记录。
+//
+// CNNVD 的数据接口需要前端签名（POST /cnnvdweb/tourist/sign + X-Appid /
+// X-Timestamp 头），官方 XML 包下载入口同属签名 + 权限体系，
+// 项目决定不做逆向抓取（见 docs/etl/cnnvd.md）：XML 包由管理员人工获取，
+// 通过本命令导入。
+//
+// 入库通道与增量管线一致（etl.ImportXML → upsertRecord），因此可重入：
+// 重复导入同一份 XML 包不会产生重复行。
+func runImportCNNVD(args []string) error {
+	fs := flag.NewFlagSet("import cnnvd", flag.ContinueOnError)
+	fs.Usage = func() { fmt.Fprint(fs.Output(), importUsageText) }
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	rest := fs.Args()
+	if len(rest) == 0 {
+		fmt.Print(importUsageText)
+		return errors.New("import cnnvd 缺少 XML 包路径")
+	}
+	if len(rest) > 1 {
+		return errors.New("import cnnvd 只接受一个文件或目录")
+	}
+	if etlImportDisabled() {
+		return errors.New("导入已通过 ETL_IMPORT_ENABLED 关闭，命令被拒绝")
+	}
+
+	files, err := cnnvdXMLFiles(rest[0])
+	if err != nil {
+		return err
+	}
+	if len(files) == 0 {
+		return fmt.Errorf("目录 %s 里没有 XML 文件", rest[0])
+	}
+
+	dsn, err := config.DatabaseURL(os.Getenv)
+	if err != nil {
+		return fmt.Errorf("读取数据库连接串失败：%w", err)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := store.Open(ctx, dsn)
+	if err != nil {
+		return fmt.Errorf("连接数据库失败：%w", err)
+	}
+	defer pool.Close()
+
+	var (
+		total    etl.ImportStats
+		failures []string
+	)
+	for _, path := range files {
+		// 中断（Ctrl-C）后不再继续下一个文件：用户意图就是停下来。
+		if err := ctx.Err(); err != nil {
+			failures = append(failures, fmt.Sprintf("%s：导入被中断", path))
+			break
+		}
+		// 单个文件失败不中断整批：年度包之间相互独立，
+		// 一个坏包不该让其它年份的数据也导不进来；最后统一以非 0 退出码报告。
+		if err := importCNNVDFile(ctx, pool, path, &total); err != nil {
+			failures = append(failures, err.Error())
+			fmt.Printf("导入失败：%s（原因：%v）\n", path, err)
+		}
+	}
+	fmt.Printf("导入完成：共 %d 条（新增 %d / 更新 %d / 失败 %d）\n",
+		total.Total, total.Inserted, total.Updated, total.Failed)
+	if len(failures) > 0 {
+		return fmt.Errorf("有 %d 个 XML 包导入失败：%s", len(failures), strings.Join(failures, "；"))
+	}
+	return nil
+}
+
+// importCNNVDFile 导入单个 XML 包，并把统计累加进 total。
+func importCNNVDFile(ctx context.Context, pool *pgxpool.Pool, path string, total *etl.ImportStats) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("打开 XML 包失败：%w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	stats, err := etl.ImportXML(ctx, pool, cnnvdSource, f)
+	if err != nil {
+		fmt.Printf("导入中断：%s 已处理 %d 条（新增 %d / 更新 %d / 失败 %d）\n",
+			path, stats.Total, stats.Inserted, stats.Updated, stats.Failed)
+		return err
+	}
+	total.Total += stats.Total
+	total.Inserted += stats.Inserted
+	total.Updated += stats.Updated
+	total.Failed += stats.Failed
+	fmt.Printf("已导入 %s：共 %d 条（新增 %d / 更新 %d / 失败 %d）\n",
+		path, stats.Total, stats.Inserted, stats.Updated, stats.Failed)
+	return nil
+}
+
+// cnnvdSource 是 CNNVD 的来源标识（与解析器保持一致）。
+const cnnvdSource = "cnnvd"
+
+// etlImportDisabled 判断手工导入开关是否显式关闭。
+//
+// 开关名刻意与自动同步的 etl.enabled 区分开：手工导入是管理员的一次性动作，
+// 不该因为关掉定时抓取而一并失效。
+// 只有显式关闭（0 / false / off / no）才算关闭；未设置时默认允许导入。
+func etlImportDisabled() bool {
+	raw := strings.TrimSpace(os.Getenv("ETL_IMPORT_ENABLED"))
+	if raw == "" {
+		return false
+	}
+	switch strings.ToLower(raw) {
+	case "0", "false", "off", "no":
+		return true
+	default:
+		return false
+	}
+}
+
+// cnnvdXMLFiles 列出要导入的 XML 包：给文件时返回它自己，给目录时返回目录下的 *.xml。
+func cnnvdXMLFiles(path string) ([]string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("读取路径失败：%w", err)
+	}
+	if !info.IsDir() {
+		if !strings.EqualFold(filepath.Ext(path), ".xml") {
+			return nil, fmt.Errorf("不是 XML 文件：%s（请给 .xml 文件或包含 .xml 的目录）", path)
+		}
+		return []string{path}, nil
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return nil, fmt.Errorf("读取目录失败：%w", err)
+	}
+	var files []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if !strings.EqualFold(filepath.Ext(e.Name()), ".xml") {
+			continue
+		}
+		files = append(files, filepath.Join(path, e.Name()))
+	}
+	sort.Strings(files)
+	return files, nil
 }
 
 // assetDownloadTimeout 是全量资产下载的超时（资产约 685 MB，按需给足时间）。
