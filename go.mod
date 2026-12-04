@@ -2,7 +2,10 @@ module github.com/diting/diting
 
 go 1.27.4
 
-require github.com/jackc/pgx/v5 v5.9.2
+require (
+	github.com/jackc/pgx/v5 v5.9.2
+	golang.org/x/mod v0.43.0
+)
 
 require (
 	github.com/jackc/pgpassfile v1.0.0 // indirect
