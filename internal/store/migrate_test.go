@@ -770,6 +770,7 @@ func TestDocsDbScripts_MatchMigrations(t *testing.T) {
 		"../../docs/db/2026-12-04-v0.1.0-init-schema.sql",
 		"../../docs/db/2026-12-04-v0.1.0-vulnerabilities.sql",
 		"../../docs/db/2026-12-04-v0.1.0-etl-settings.sql",
+		"../../docs/db/2026-12-04-v0.1.0-vuln-sources-normalized.sql",
 	}
 	for _, path := range scripts {
 		body := docsScriptBody(t, path)
@@ -866,6 +867,7 @@ func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
 		"../../docs/db/2026-12-04-v0.1.0-init-schema.sql",
 		"../../docs/db/2026-12-04-v0.1.0-vulnerabilities.sql",
 		"../../docs/db/2026-12-04-v0.1.0-etl-settings.sql",
+		"../../docs/db/2026-12-04-v0.1.0-vuln-sources-normalized.sql",
 	}
 	for _, path := range scripts {
 		if _, err := pool.Exec(ctx, docsScriptBody(t, path)); err != nil {
@@ -888,13 +890,17 @@ func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
 		}
 	}
 
-	// 迁移记录应已被补记。
+	// 迁移记录应已被补记（数量与迁移文件数一致）。
 	var applied int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&applied); err != nil {
 		t.Fatalf("统计 schema_migrations 失败：%v", err)
 	}
-	if applied != 3 {
-		t.Errorf("schema_migrations 应有 3 条记录，实际 %d", applied)
+	migrations, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("加载迁移文件失败：%v", err)
+	}
+	if applied != len(migrations) {
+		t.Errorf("schema_migrations 应有 %d 条记录，实际 %d", len(migrations), applied)
 	}
 }
 
