@@ -146,6 +146,15 @@ func (p *Pipeline) failRun(ctx context.Context, runID int64, source string, caus
 }
 
 // finishRun 记录同步结果：写 sync_runs、更新 sync_state（游标与累计条数）。
+//
+// sync_runs.status 口径（M-7）：
+//   - status='ok'：同步流程正常完成。**可能包含个别记录入库失败**——
+//     失败条数记在 failed 列，失败原因记在 error 列；
+//   - status='failed'：只有抓取/流程级异常（适配器报错、游标读取失败、
+//     结果登记失败等）才记该状态，详见 failRun。
+//
+// 因此判断"某次同步是否健康"要同时看 status 与 failed 两列，
+// 不能只看 status='ok' 就认为全部记录都入库了。
 func (p *Pipeline) finishRun(ctx context.Context, runID int64, source string, next Cursor,
 	res Result, failures []string) error {
 	errMsg := ""

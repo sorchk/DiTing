@@ -112,7 +112,9 @@ func newSnapshot(rec domain.SourceRecord) sourceSnapshot {
 		SourceID: strings.TrimSpace(rec.SourceID),
 		Status:   normalizeStatusValue(rec.EffectiveStatus()),
 		Vulnerability: snapshotVulnerability{
-			PrimaryID:      strings.TrimSpace(v.PrimaryID),
+			// 快照里的规范 ID 与库中落库值同口径（domain.NormalizePrimaryID），
+			// 后续从快照重建记录时不会因大小写差异产生第二个候选。
+			PrimaryID:      domain.NormalizePrimaryID(v.PrimaryID),
 			VulnType:       strings.TrimSpace(v.VulnType),
 			CWEIDs:         trimNonEmpty(v.CWEIDs),
 			Title:          strings.TrimSpace(v.Title),
@@ -258,34 +260,73 @@ var idInTextPattern = regexp.MustCompile(`(?i)(CVE|CNNVD|CNVD|GHSA|OSV|AVD)-[A-Z
 
 // identityCandidates 拆分来源记录的身份候选：
 //
-//   - direct：记录自身的规范 ID 与源内 ID，可直接匹配任意漏洞行；
+//   - primary：记录自身声明的规范 ID（vulnerability.primary_id），
+//     是全局身份，可匹配任意来源的漏洞行；
+//   - sourceID：源内 ID（vulnerability_sources.source_id），
+//     只允许匹配**同一 source** 的行——短 source_id（如 "12345"）
+//     参与全局 primary_id 匹配会造成无关漏洞被错误合并；
 //   - referenced：从参考链接中解析出的其它公开 ID，只能匹配
 //     非 CVE 主键的行——CVE 之间的关联必须由记录自身声明，
 //     否则一条漏洞的"相关链接"会把两个不相关的 CVE 错误合并。
-func identityCandidates(rec domain.SourceRecord) (direct, referenced []string) {
-	direct = appendNonEmpty(direct, strings.TrimSpace(rec.Vulnerability.PrimaryID))
-	direct = appendNonEmpty(direct, strings.TrimSpace(rec.SourceID))
+//     referenced 是唯一的跨来源合并通道。
+//
+// 归一口径：三个候选一律经 domain.NormalizePrimaryID 归一，
+// 与写入路径（upsertRecordTx）共用同一个函数。
+// 查、写两侧口径一致是幂等入库的前提：只写不查时，小写候选命中不了
+// 库里已存在的大写主键，会走 INSERT 并在写入时被归一成大写，
+// 直接撞上 vulnerabilities_primary_id_key 唯一约束，整条记录回滚丢失。
+//
+// 大小写口径（M-5）：只有 CVE- / CNNVD- / CNVD- 前缀统一大写；
+// GHSA- / OSV- / AVD- 等是大小写敏感的不透明标识，保持来源原样，
+// 因此"同一个 GHSA 的两种大小写落库两行"属于预期行为。
+func identityCandidates(rec domain.SourceRecord) (primary, sourceID, referenced []string) {
+	primary = appendNonEmpty(primary, domain.NormalizePrimaryID(rec.Vulnerability.PrimaryID))
+	sourceID = appendNonEmpty(sourceID, domain.NormalizePrimaryID(rec.SourceID))
 	for _, u := range rec.Vulnerability.RefURLs {
 		for _, m := range idInTextPattern.FindAllString(u, -1) {
-			referenced = appendNonEmpty(referenced, normalizeCandidateID(m))
+			referenced = appendNonEmpty(referenced, domain.NormalizePrimaryID(m))
 		}
 	}
-	return direct, referenced
+	return primary, sourceID, referenced
 }
 
-// normalizeCandidateID 归一化候选标识：CVE / CNNVD / CNVD / GHSA 前缀统一大写，
-// 与 domain.ChoosePrimaryID 的口径保持一致；其它前缀保持原样。
-func normalizeCandidateID(id string) string {
-	id = strings.TrimSpace(id)
-	upper := strings.ToUpper(id)
+// legacyUpperID 给出 CVE 家族编号的"整串大写"旧形态（非空表示该编号属于
+// CVE / CNNVD / CNVD 家族）。
+//
+// 背景：domain.ChoosePrimaryID 现行实现是整串大写（"cve-2024-abc" →
+// "CVE-2024-ABC"），而 domain.NormalizePrimaryID 只大写前缀
+// （→ "CVE-2024-abc"）。控制器会在合并阶段把 ChoosePrimaryID 改为复用
+// NormalizePrimaryID。在此之前，查询侧同时带上两种形态，
+// 保证"查到的行"与"写入的行"始终是同一行，不会因口径差异再次出现
+// INSERT 撞 UNIQUE、整条记录丢失。
+func legacyUpperID(id string) string {
 	switch {
 	case domain.HasCVEID(id), domain.HasCNNVDID(id), domain.HasCNVDID(id):
-		return upper
-	case strings.HasPrefix(upper, "GHSA-"):
-		return upper
+		return strings.ToUpper(strings.TrimSpace(id))
 	default:
-		return id
+		return ""
 	}
+}
+
+// lookupKeys 返回候选的查询键集合：归一形态为主，
+// CVE 家族编号额外附带"整串大写"旧形态（见 legacyUpperID）。
+func lookupKeys(candidates []string) []string {
+	out := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		out = appendNonEmpty(out, c)
+		if legacy := legacyUpperID(c); legacy != "" {
+			out = appendNonEmpty(out, legacy)
+		}
+	}
+	return out
+}
+
+// orEmpty 把 nil 切片换成空切片，避免向 pgx 传 nil 数组。
+func orEmpty(list []string) []string {
+	if list == nil {
+		return []string{}
+	}
+	return list
 }
 
 // appendNonEmpty 追加非空候选并去重。
@@ -353,10 +394,10 @@ func upsertRecordTx(ctx context.Context, tx pgx.Tx, rec domain.SourceRecord) err
 		raw = json.RawMessage("{}")
 	}
 
-	direct, referenced := identityCandidates(rec)
+	primary, sourceIDCand, referenced := identityCandidates(rec)
 
-	// 1) 找出与本记录身份相关的漏洞行。
-	matched, err := findCandidateVulns(ctx, tx, direct, referenced)
+	// 1) 找出与本记录身份相关的漏洞行（候选已按 domain.NormalizePrimaryID 归一）。
+	matched, err := findCandidateVulns(ctx, tx, source, primary, sourceIDCand, referenced)
 	if err != nil {
 		return err
 	}
@@ -371,11 +412,17 @@ func upsertRecordTx(ctx context.Context, tx pgx.Tx, rec domain.SourceRecord) err
 	var keeper vulnRow
 	created := false
 	if len(matched) == 0 {
-		primary := domain.ChoosePrimaryID([]string{rec.Vulnerability.PrimaryID, rec.SourceID})
-		if primary == "" {
+		// 写入路径与查询路径共用同一个归一函数：写入值必须与查询键逐字一致，
+		// 否则会因唯一键冲突把整条记录回滚丢失。
+		newPrimary := domain.NormalizePrimaryID(domain.ChoosePrimaryID([]string{
+			domain.NormalizePrimaryID(rec.Vulnerability.PrimaryID),
+			domain.NormalizePrimaryID(rec.SourceID),
+		}))
+		if newPrimary == "" {
 			return ErrEmptyPrimaryID
 		}
-		keeper, err = insertVulnerability(ctx, tx, primary)
+		primaryID := newPrimary
+		keeper, err = insertVulnerability(ctx, tx, primaryID)
 		if err != nil {
 			return err
 		}
@@ -451,25 +498,33 @@ func appendMatched(rows []vulnRow, r vulnRow) []vulnRow {
 
 // findCandidateVulns 查询与身份候选相关的漏洞行。
 //
-// direct 候选可匹配任意行；referenced 候选只匹配非 CVE 主键的行，
-// 避免"参考链接里提到的 CVE"造成错误合并。
-func findCandidateVulns(ctx context.Context, tx pgx.Tx, direct, referenced []string) ([]vulnRow, error) {
-	if len(direct) == 0 && len(referenced) == 0 {
+// 匹配规则：
+//   - primary 候选可匹配任意来源的行（规范 ID 是全局身份）；
+//   - sourceID 候选只匹配同一 source 的行（M-2）：
+//     "同一来源"通过该行的 vulnerability_sources.source 判定
+//     （vulnerabilities 表本身没有 source 列）；
+//   - referenced 候选只匹配非 CVE 主键的行，避免"参考链接里提到的 CVE"
+//     造成错误合并；跨来源合并只允许走这一条通道。
+//
+// 三组候选的取值都已由 domain.NormalizePrimaryID 归一，与写入路径同口径。
+func findCandidateVulns(ctx context.Context, tx pgx.Tx, source string,
+	primary, sourceID, referenced []string) ([]vulnRow, error) {
+	primary = lookupKeys(primary)
+	sourceID = lookupKeys(sourceID)
+	referenced = lookupKeys(referenced)
+	if len(primary) == 0 && len(sourceID) == 0 && len(referenced) == 0 {
 		return nil, nil
 	}
-	if direct == nil {
-		direct = []string{}
-	}
-	if referenced == nil {
-		referenced = []string{}
-	}
 	const q = `
-		SELECT id::text, primary_id
-		FROM vulnerabilities
-		WHERE primary_id = ANY($1::text[])
-		   OR (primary_id = ANY($2::text[]) AND primary_id NOT LIKE 'CVE-%')
-		ORDER BY primary_id`
-	rows, err := tx.Query(ctx, q, direct, referenced)
+		SELECT v.id::text, v.primary_id
+		FROM vulnerabilities v
+		WHERE v.primary_id = ANY($1::text[])
+		   OR (v.primary_id = ANY($2::text[])
+		       AND EXISTS (SELECT 1 FROM vulnerability_sources s
+		                   WHERE s.vulnerability_id = v.id AND s.source = $3))
+		   OR (v.primary_id = ANY($4::text[]) AND v.primary_id NOT LIKE 'CVE-%')
+		ORDER BY v.primary_id`
+	rows, err := tx.Query(ctx, q, orEmpty(primary), orEmpty(sourceID), source, orEmpty(referenced))
 	if err != nil {
 		return nil, fmt.Errorf("查询候选漏洞行失败：%w", err)
 	}
@@ -920,6 +975,12 @@ func stateFromMerged(v domain.Vulnerability) vulnState {
 // writeVulnerability 把合并结果写入 vulnerabilities，返回内容是否发生变化。
 //
 // 终态保护：库中已是 withdrawn/rejected 的漏洞不会被新来的 active 改回。
+//
+// updated_at 语义（M-1）：只在漏洞内容**实际变化**时才刷新。
+// 每次同步都无条件刷新 updated_at 会让"最后变更时间"退化成"最后同步时间"，
+// 失去语义。变更检测比较归一后的关键字段
+// （title / description / severity / status / CVSS 四列 / cwe_ids / ref_urls /
+// modified_at，另含 vuln_type / published_at / is_domestic_only / primary_id）。
 func writeVulnerability(ctx context.Context, tx pgx.Tx, keeper vulnRow, merged domain.Vulnerability) (bool, error) {
 	current, err := loadVulnState(ctx, tx, keeper.ID)
 	if err != nil {
@@ -942,7 +1003,8 @@ func writeVulnerability(ctx context.Context, tx pgx.Tx, keeper vulnRow, merged d
 			vuln_type=$2, title=$3, description=$4, severity=$5,
 			cvss_v3_score=$6, cvss_v3_vector=$7, cvss_v4_score=$8, cvss_v4_vector=$9,
 			published_at=$10, modified_at=$11, is_domestic_only=$12, status=$13,
-			cwe_ids=$14, ref_urls=$15, updated_at=NOW()
+			cwe_ids=$14, ref_urls=$15,
+			updated_at = CASE WHEN $16 THEN NOW() ELSE vulnerabilities.updated_at END
 		WHERE id=$1`
 	if _, err := tx.Exec(ctx, q,
 		keeper.ID,
@@ -960,6 +1022,7 @@ func writeVulnerability(ctx context.Context, tx pgx.Tx, keeper vulnRow, merged d
 		next.Status.String,
 		nullIfEmptySlice(next.CWEIDs),
 		nullIfEmptySlice(next.RefURLs),
+		changed,
 	); err != nil {
 		return false, fmt.Errorf("更新漏洞行失败：%w", err)
 	}
@@ -967,6 +1030,10 @@ func writeVulnerability(ctx context.Context, tx pgx.Tx, keeper vulnRow, merged d
 }
 
 // vulnStateEqual 比较两行状态是否一致。
+//
+// 时间列用 Equal 比较而不是结构体相等：time.Time 的 == 比较的是内部
+// 表示（秒/纳秒/时区指针），同一个时刻在不同时区表示下不相等，
+// 会把"内容没变"误判成"内容变了"，进而错误地刷新 updated_at。
 func vulnStateEqual(a, b vulnState) bool {
 	return a.PrimaryID == b.PrimaryID &&
 		a.VulnType == b.VulnType &&
@@ -977,12 +1044,23 @@ func vulnStateEqual(a, b vulnState) bool {
 		a.CVSSv3Vector == b.CVSSv3Vector &&
 		a.CVSSv4Score == b.CVSSv4Score &&
 		a.CVSSv4Vector == b.CVSSv4Vector &&
-		a.PublishedAt == b.PublishedAt &&
-		a.ModifiedAt == b.ModifiedAt &&
+		equalNullTime(a.PublishedAt, b.PublishedAt) &&
+		equalNullTime(a.ModifiedAt, b.ModifiedAt) &&
 		a.IsDomesticOnly == b.IsDomesticOnly &&
 		a.Status == b.Status &&
 		equalStrings(a.CWEIDs, b.CWEIDs) &&
 		equalStrings(a.RefURLs, b.RefURLs)
+}
+
+// equalNullTime 比较两个可空时间：都为空视为相等，否则按时刻比较。
+func equalNullTime(a, b sql.NullTime) bool {
+	if a.Valid != b.Valid {
+		return false
+	}
+	if !a.Valid {
+		return true
+	}
+	return a.Time.Equal(b.Time)
 }
 
 // equalStrings 比较两个字符串切片（顺序敏感）。
