@@ -50,14 +50,30 @@
 
 供 Task 7/8/9/10 的适配器实现直接对照，避免猜字段。以下均为真实响应抽样（CVE-2024-0001 / GHSA-jfh8-c2jp-5v3q）。
 
-**A.1 cvelistV5（`https://cveawg.mitre.org/api/cve/{cveId}`）**
+**A.1 cvelistV5 —— CVE 记录本体（`https://cveawg.mitre.org/api/cve/{cveId}`；GitHub 原始文件见 A.1.1）**
 - 顶层：`dataType` / `dataVersion` / `cveMetadata` / `containers`。
 - `cveMetadata`：`cveId`、`state`（`PUBLISHED` / `REJECTED`）、`datePublished`、`dateUpdated`、`assignerShortName`、`dateReserved`。
-- `containers.cna`：`affected` / `descriptions` / `metrics` / `problemTypes` / `references` / `solutions` / `providerMetadata`。
-- `containers.cna.metrics[]`：形如 `{"cvssV3_1": {"baseScore": 10, "baseSeverity": "CRITICAL", "vectorString": "CVSS:3.1/AV:N/...", "version": "3.1"}, "format": "CVSS"}` —— **baseSeverity 是大写**（Task 4 归一化缺陷的实证）；也可能有 `cvssV4_0`。
-- `containers.cna.affected[]`：`product`、`vendor`、`platforms`、`defaultStatus`、`versions[]`（`version` / `lessThan` / `lessThanOrEqual` / `status` / `versionType`；`versionType` 可能是 `custom`）。
-- `containers.cna.descriptions[]`：`lang` / `value`（HTML 文本）。
+- `containers.cna`：`affected` / `descriptions` / `metrics` / `problemTypes` / `references` / `solutions` / `providerMetadata`；`containers.adp[]` 为第三方容器（结构是 cna 的子集）。
+- `containers.cna.metrics[]`：形如 `{"cvssV3_1": {"baseScore": 10, "baseSeverity": "CRITICAL", "vectorString": "CVSS:3.1/AV:N/...", "version": "3.1"}, "format": "CVSS"}` —— **baseSeverity 是大写**（Task 4 归一化缺陷的实证）；也可能有 `cvssV4_0`（**v4 同样必须写 severity**）。
+- `containers.cna.affected[]`：`product`、`vendor`、`platforms`、`defaultStatus`（`affected` / `unaffected`）、`versions[]`（`version` / `lessThan` / `lessThanOrEqual` / `status` / `versionType`；`versionType` 可能是 `custom`；**`version` 里可能带比较前缀**（实测 `">= 8.0.0, < 8.10.2"` 7 例）；**`lessThan` 可能是 `"*"`**（实测 22 例，含义是"无上界"））。
+- `containers.cna.descriptions[]`：`lang` / `value` —— **value 是纯文本**（HTML 在 `supportingMedia[].value`）。**2026-12-04 订正**：此前计划误写为 HTML。
 - `containers.cna.problemTypes[]`：`descriptions[].description`（形如 `CWE-1188`）。
+
+**A.1.1 cvelistV5 增量清单（`https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/deltaLog.json`）—— 2026-12-04 实测**
+- 真实路径是 **`cves/deltaLog.json`**；`/deltaLog.json` 与 `/deltaLog_prev.json` 实测均 **404** —— **上游不存在"上一周期清单"文件**，差集模型在真实上游不成立。
+- 顶层是 **JSON 数组**（实测 3694 个批次），不是 `{deltaLog:{items:…}}`。
+- 批次元素：`{"fetchTime":"2026-12-04T08:36:03.580Z","numberOfChanges":19,"new":[…],"updated":[…],"error":[]}`（`error` 实测恒为 `[]`）。
+- 条目元素：`{"cveId":"CVE-2026-120376","cveOrgLink":"https://www.cve.org/CVERecord?id=CVE-2026-120376","githubLink":"https://raw.githubusercontent.com/CVEProject/cvelistV5/main/cves/2026/120xxx/CVE-2026-120376.json","dateUpdated":"2026-12-04T08:28:44.538Z"}` —— **每条都带 `githubLink` 与 `dateUpdated`**（实测 82270 条目中 **0** 条缺 `githubLink`）→ **直接用 `githubLink` 取记录，不要自行拼路径**。
+- 记录文件目录规则（仅供交叉校验，**不得据此拼 URL**）：`cves/<年份>/<编号去掉末 3 位>xxx/<CVE-ID>.json` —— `CVE-2026-120376` → `2026/120xxx/`；`CVE-2024-0001` → `2024/0xxx/`。**不是**"年份 + 末 4 位"（按末 4 位拼出来的路径实测全 404）。
+- 窗口：实测 `dateUpdated` 最小 `2026-11-04`、最大 `2026-12-04` → **上游只保留约 30 天滚动窗口**，历史 CVE 不在其中。
+
+**A.1.2 cvelistV5 全量归档（GitHub Releases）—— 2026-12-04 实测**
+- 每日一个 release（tag 形如 `cve_2026-12-04_0800Z`），两个资产：
+  - `YYYY-MM-DD_all_CVEs_at_midnight.zip.zip` —— **全量快照，实测 684.5 MB**（约 35 万条 CVE）；注意文件名是**双 `.zip`**。
+  - `YYYY-MM-DD_delta_CVEs_at_0800Z.zip` —— 当日变更包，实测 0.7 MB。
+- 资产 URL 形如 `https://github.com/CVEProject/cvelistV5/releases/download/cve_2026-12-04_0800Z/2026-12-04_all_CVEs_at_midnight.zip.zip`；用 `GET /repos/CVEProject/cvelistV5/releases?per_page=1` 可取最新资产的 `browser_download_url` 与 `size`。
+- GitHub `git/trees?recursive=1` 实测 **truncated=true**（77310 条目，不完整）→ **不能**用它枚举全量 CVE。
+- 结论：**全量回填以 release 归档 zip 为唯一可靠来源**（下载后解压逐条导入），不自行遍历 GitHub 目录。
 
 **A.2 NVD API 2.0（`https://services.nvd.nist.gov/rest/json/cves/2.0`）**
 - 顶层：`resultsPerPage` / `startIndex` / `totalResults` / `vulnerabilities[]`；每条 `vulnerabilities[].cve`。
@@ -715,66 +731,94 @@ Expected: 提交成功。
 
 ---
 
-### Task 7: cvelistV5 适配器
+### Task 7: cvelistV5 适配器（增量 deltaLog + 全量归档导入）
+
+> **2026-12-04 实测订正（本节整体重写）**：原计划写的三条上游路径（`deltaLog.json` / `deltaLog_prev.json` / `cves/<year>/<4位编号>/`）**在真实上游全部不存在**（404）；真实增量清单是 `cves/deltaLog.json`、顶层是 **JSON 数组**、条目自带 `githubLink`。详见附录 A.1 / A.1.1 / A.1.2。评审 C1 即由此产生。
 
 **Files:**
-- Create: `internal/etl/adapters/cvelistv5/adapter.go`, `internal/etl/adapters/cvelistv5/adapter_test.go`
-- Create: `internal/etl/adapters/cvelistv5/testdata/cve-2024-0001.json`, `testdata/deltaLog.json`
+- Create: `internal/etl/adapters/cvelistv5/adapter.go`, `internal/etl/adapters/cvelistv5/parse.go`, `internal/etl/adapters/cvelistv5/adapter_test.go`
+- Create: `internal/etl/adapters/cvelistv5/testdata/deltaLog.json`（**真实形状**：顶层数组，条目含 `githubLink` / `dateUpdated`）、`testdata/cve-2024-0001.json`
+- Create: `internal/etl/importer.go`（`ImportStats` + 通用导入通道 + `ImportCVEArchive`）、`internal/etl/importer_test.go`
+- Modify: `cmd/diting/main.go`（新增 `diting import cvelistv5 [--archive <路径> | --url <资产地址>]` 子命令）
 
 **Interfaces:**
-- Consumes: `etl.Adapter`、`domain.SourceRecord`
+- Consumes: `etl.Adapter`、`domain.SourceRecord`、`domain.NormalizeVendor`
 - Produces:
   ```go
   package cvelistv5
-  type Adapter struct { BaseURL string; HTTP *http.Client; UA string }
+  type Adapter struct { BaseURL string; HTTP *http.Client; UA string; Concurrency int; MaxFailRatio float64 }
   func New(baseURL string, hc *http.Client, ua string) *Adapter
   func (a *Adapter) Name() string { return "cvelistv5" }
   func (a *Adapter) Fetch(ctx context.Context, cur etl.Cursor) (etl.Batch, error)
+
+  package etl
+  type ImportStats struct { Total, Inserted, Updated, Failed int }
+  // ImportCVEArchive 把 cvelistV5 全量归档 zip 里的 CVE JSON 逐条写入漏洞库（复用 Task 5 入库管线），并记账到 sync_runs。
+  func ImportCVEArchive(ctx context.Context, pool *pgxpool.Pool, r io.Reader) (ImportStats, error)
   ```
-  `BaseURL` 默认 `https://raw.githubusercontent.com/CVEProject/cvelistV5/main`；`Fetch` 先取 `<BaseURL>/deltaLog.json` 与 `<BaseURL>/deltaLog_prev.json`，diff 出变更的 CVE ID，再逐个取 `<BaseURL>/cves/<year>/<4位编号>/<CVE-ID>.json`。
+  `BaseURL` 默认 `https://raw.githubusercontent.com/CVEProject/cvelistV5/main`；增量清单固定为 `<BaseURL>/cves/deltaLog.json`。
+
+**强制约束（2026-12-04 实测 + 评审 C1/C2/C3、I1~I8，逐条可验证）**
+1. 增量清单路径固定 `<BaseURL>/cves/deltaLog.json`；**不得**请求 `deltaLog.json` / `deltaLog_prev.json`（上游不存在，404）。
+2. 顶层按 **JSON 数组**解析：`[]deltaBatch{FetchTime, NumberOfChanges, New []deltaEntry, Updated []deltaEntry, Error []any}`；`deltaEntry{CVEID, CVEOrgLink, GitHubLink, DateUpdated}`。**必须有 fixture 契约测试**：fixture 取自真实上游形状，防止再把猜测当规格。
+3. 取记录 URL **直接用条目的 `githubLink`**（实测每条都有）；不得自行拼 `cves/<year>/<4位>/` 路径。
+4. **水位线语义**：游标 `LastModified` 存已处理条目的最大 `dateUpdated`；选取条件 **`dateUpdated >= cur.LastModified`**（**含等号** —— 同毫秒并列时间戳成片，必须防漏抓）；**零水位线（首次）⇒ 取窗口内全部条目**，禁止"差集"模型（上游没有 prev 文件）。
+   - 水位线推进 = 本轮所选条目的 `dateUpdated` 最大值（**不得**抬到 max+ε，抬高等于跳过边界条目）。
+   - 重复选取的条目由入库层幂等吸收。
+5. **失败隔离（防毒丸死锁）**：单条记录获取失败或解析失败 → **跳过该条**，不中断整批；失败 ID 写入 `Next.Extra["failed_ids"]`（JSON 数组），下轮重试；本轮失败率超阈值（默认 20%，可配）才返回整批错误；跳过条数通过 `Next.Extra["skipped_count"]` 传给入库层记入 `sync_runs.failed`。
+6. **HTTP 纪律**：客户端必须设 `Timeout`（默认 60s；`http.DefaultClient` 无超时，禁止直接用）；记录级并发上限（默认 8，可配）；单条失败重试 3 次（指数退避）。
+7. **条件请求**：优先 `ETag` + `If-None-Match`；无 ETag 时用 `Last-Modified` + `If-Modified-Since`；**不得**把 GitHub blob SHA 当 `sha256:` 校验值（格式不匹配，兜底形同虚设）。命中 304 时**必须保留**上一轮的变更 ID 集合 —— `Next.Extra` 只能**合并**，不得整体覆盖清空（否则稳态每轮重复抓上一轮全部 ID）。
+8. **CVSS**：`cvssV3_1` > `cvssV3_0` > `cvssV4_0`；**v4 也必须写 severity**（只出 v4 的记录曾整批 severity=unknown）。severity 取 `baseSeverity`，交 domain 归一。
+9. **`affected[].defaultStatus` 语义必须落地**：`default=affected` 且 `versions[]` 里没有对应条目 → **仍要产出一条受影响行**（版本未知，`range_kind=unknown`、`version_exact` 留空，`version_range_raw` 由 domain 兜底）；`default=unaffected` → **不产出**受影响行（除非 `versions[]` 里有 `status=affected` 条目）；`defaultStatus` 缺失 → 保守按 unaffected 处理。
+10. **`versions[].version` 内的比较前缀必须解析**：形如 `">= 8.0.0, < 8.10.2"`（实测存在）→ 拆成 start/end 与 inclusive 标志；`lessThan="*"`（实测 22 例）→ **无上界**；不得把整串比较表达式原样写进 `version_exact` / `version_range_raw`（会污染 `affected_products` 唯一键）。
+11. **vendor 归一**：CNA 与 ADP 写法可能不同（实测 `"Pure Storage"` vs `"purestorage"`）→ 统一走 `domain.NormalizeVendor`，避免同一产品产出多行 affected（唯一键是 `version_range_raw`，vendor 不一致就会多行）。
+12. 标题回退：`cna.title` 缺失时回退 ADP 容器 title（实测约 15% 的 cna 无 title）。
+13. `descriptions[]` 取 `lang=="en"` 的**纯文本**；HTML 在 `supportingMedia[]`，不要当描述正文。
+14. **全量导入通道 `diting import cvelistv5`**：
+    - `--archive <路径>`：读取本地 `all_CVEs_at_midnight.zip.zip`（**注意双 `.zip`**）→ 解压 → 逐条 CVE JSON 解析 → 走**同一入库通道**；
+    - `--url <release 资产地址>` 或缺省：从 GitHub Releases API 取最新 release 的全量资产（实测 684.5 MB）并下载；
+    - 必须**可重入**（重复导入由入库层幂等吸收，行数不变）、可中断（Ctrl-C 后重跑不产生重复行）；
+    - 代价（约 685 MB 下载 + 解压约 1.4 GB）必须在 `--help` 与 `docs/etl/cvelistv5.md` 写明；
+    - M1 验收只要求命令可用 + 小样本可导入，**不要求**在验收窗口内跑完 35 万条全量。
 
 - [ ] **Step 1: 写失败的测试**
 
-`adapter_test.go`：
+`adapter_test.go`（httptest，零外网）+ `importer_test.go`：
 
 ```go
-func TestFetch_ReadsDeltaAndRecords(t *testing.T) {
-    // httptest.Server 提供 /deltaLog.json、/deltaLog_prev.json 与一条 CVE JSON
-    // 断言 Batch.Records 有 1 条，SourceID=="CVE-2024-0001"，PrimaryID=="CVE-2024-0001"
-    // 断言 Affected 含 vendor/product，且 VersionRangeRaw 非空
-}
-func TestFetch_DeltaDiffSkipsUnchanged(t *testing.T) {
-    // deltaLog 与 deltaLog_prev 内容相同 → 0 条记录
-}
-func TestFetch_CurCursorReusesEtag(t *testing.T) {
-    // 第二次调用带上 Cursor.Token（etag）→ 不再请求 deltaLog（用 304 模拟）
-}
-func TestFetch_ParseSeverityAndCVSS(t *testing.T) {
-    // 断言 CVSSv3Score 与 Severity 解析正确
-}
+func TestFetch_ReadsRealDeltaLogArrayShape(t *testing.T)   // 顶层数组；断言记录 URL 取自条目 githubLink
+func TestFetch_ZeroWatermarkTakesAllEntries(t *testing.T)  // 零水位线取全部（不做差集）
+func TestFetch_IncludesEqualWatermarkEntries(t *testing.T) // dateUpdated == 水位线的条目也要取
+func TestFetch_SkipsFailedRecordAndContinues(t *testing.T) // 一条 500 → 其余仍返回，失败 ID 进 failed_ids
+func TestFetch_RetriesFailedIDsNextRound(t *testing.T)     // 下一轮重试失败 ID
+func TestFetch_NotModifiedKeepsPendingIDs(t *testing.T)   // 304 不清空 pending 集合
+func TestFetch_AppliesCVSSV4Severity(t *testing.T)         // 只有 cvssV4_0 → severity 非 unknown
+func TestParse_DefaultStatusAffectedWithoutVersions(t *testing.T)
+func TestParse_DefaultStatusUnaffectedNoRow(t *testing.T)
+func TestParse_VersionComparisonPrefix(t *testing.T)       // ">= 8.0.0, < 8.10.2"
+func TestParse_LessThanStarMeansNoUpperBound(t *testing.T) // lessThan="*"
+func TestParse_VendorNormalizedAcrossCNAAndADP(t *testing.T)
+func TestParse_DescriptionIsPlainText(t *testing.T)
+func TestImport_ArchiveIsIdempotent(t *testing.T)           // 同一 zip 导入两次 → 行数不变
 ```
 
 - [ ] **Step 2: 运行测试确认失败**
 
-Run: `source .toolchain/env.sh && go test ./internal/etl/adapters/cvelistv5/`
+Run: `source .toolchain/env.sh && go test ./internal/etl/adapters/cvelistv5/ ./internal/etl/`
 Expected: FAIL —— 包不存在
 
 - [ ] **Step 3: 实现适配器**
 
-`deltaLog.json` 结构：`{"cveItems":[{"cveId":"CVE-2024-0001","datePublished":...,"dateUpdated":...}]}`；`deltaLog_prev.json` 同结构。diff = prev 的 ID 集合 ∪ current 中 `dateUpdated` 比 cursor 记录的时间新的 ID。实现时：把 cursor 的 `LastModified` 作为基准，current 中更新的全取；prev 中的 ID 若不在 current 中则跳过（已被撤回，另由状态字段处理）。
-
-CVE JSON 解析：`cveMetadata.cveId`、`cveMetadata.datePublished/dateUpdated`、`containers.cna.title/descriptions[0].value`、`containers.cna.affected[]`（`vendor`、`product`、`versions[]`（`version`/`lessThan`/`lessThanOrEqual`/`status`））、`containers.cna.metrics[].cvssV3.baseScore/baseSeverity/vectorString`、`containers.cna.problemTypes[].descriptions[].cweId`。同时解析 ADP 容器里的 `affected`（可选，尽力而为）。
-
-受影响产品映射：`versions[]` 中 `status="affected"` 且有 `version` → `version_exact`；有 `lessThan` → `range_kind="semver"`、`version_start=version`、`version_end=lessThan`、`version_end_inclusive=false`；有 `lessThanOrEqual` → `version_end_inclusive=true`。`version_range_raw` 用源原文拼接（如 `>=1.0.0 <2.0.0`）。
+按上面 14 条强制约束实现：`Fetch` = 取 `cves/deltaLog.json` → 展平 `new` + `updated` → 按 `dateUpdated >= 水位线` 过滤 → 并发取 `githubLink` → 解析 CVE JSON → `domain.SourceRecord`（含 `EnsureVersionRangeRaw`）→ 返回 `etl.Batch`。
 
 - [ ] **Step 4: 运行测试确认通过**
 
-Run: `source .toolchain/env.sh && go test ./internal/etl/adapters/cvelistv5/`
-Expected: 全部 PASS
+Run: `source .toolchain/env.sh && go test ./internal/etl/adapters/cvelistv5/ ./internal/etl/ -count=1`
+Expected: 全部 PASS、0 SKIP
 
 - [ ] **Step 5: 提交**
 
-Run: `git add -A && git commit -m "feat: cvelistV5 适配器（delta diff + CVE JSON 解析）"`
+Run: `git add -A && git commit -m "feat: cvelistV5 适配器（deltaLog 增量 + 全量归档导入通道）"`
 Expected: 提交成功。
 
 ---
@@ -904,7 +948,7 @@ Expected: 提交成功。
 
 **Files:**
 - Create: `internal/etl/adapters/cnnvd/parse.go`, `internal/etl/adapters/cnnvd/parse_test.go`
-- Create: `internal/etl/importer.go`, `internal/etl/importer_test.go`
+- Modify: `internal/etl/importer.go`（**Task 7 已建**：`ImportStats` + 导入通道；本任务在其上新增 `ImportXML`）、`internal/etl/importer_test.go`
 - Modify: `cmd/diting/main.go`（新增 `import cnnvd <file|dir>` 子命令）
 - Create: `docs/etl/cnnvd.md`
 
