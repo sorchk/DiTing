@@ -1,3 +1,5 @@
+SET search_path = public;
+
 -- 数据库升级脚本：v0.1.0 漏洞侧表结构
 --
 -- 依据：AGENTS.md §4「数据库表结构、触发器、视图变更……都要在 docs/db 目录生成
@@ -9,12 +11,14 @@
 --
 -- 执行方式（由用户审核后手工执行）：
 --   psql "postgres://diting:<口令>@127.0.0.1:5436/diting" \
---        -f docs/db/26-12-04-v0.1.0-vulnerabilities.sql
+--        -f docs/db/2026-12-04-v0.1.0-vulnerabilities.sql
 --
 -- 说明：
---   - 本脚本面向应用库（public schema）；执行前确认 search_path 指向 public。
---   - 脚本本身可重复执行：建表/建索引均写成 CREATE ... IF NOT EXISTS，
---     与 Go 迁移文件（裸 CREATE）唯一的差别就是这层幂等包装，产出的表结构完全一致。
+--   - 首行的 SET search_path = public 显式指定目标 schema：
+--     应用表必须落在 public，避免 search_path 被改写时落错位置。
+--   - 本脚本可重复执行：建表/建索引均写成 CREATE ... IF NOT EXISTS。
+--   - 本脚本与 `diting migrate` 可共存——手工执行后迁移器会重放同一份 DDL，
+--     但因幂等写法不会报错，最终由迁移器补记 schema_migrations。
 --   - 依赖 pg_trgm 扩展（迁移 0001 已创建），GIN 模糊索引需要它。
 --   - schema_migrations 由迁移器自行维护（internal/store/migrate.go），本脚本不写。
 --   - 向量三列（embedding / embedding_model / embedded_at）M1 不建，由 M2 迁移
@@ -48,6 +52,10 @@ CREATE INDEX IF NOT EXISTS idx_vuln_sort_cvss ON vulnerabilities (cvss_v3_score 
 CREATE INDEX IF NOT EXISTS idx_vuln_sort_published ON vulnerabilities (published_at DESC);
 CREATE INDEX IF NOT EXISTS idx_vuln_type ON vulnerabilities (vuln_type);
 CREATE INDEX IF NOT EXISTS idx_vuln_status ON vulnerabilities (status);
+-- idx_vuln_text_trgm 是表达式 GIN 索引：检索查询必须使用与索引定义完全一致的
+-- 表达式（coalesce(title,'') || ' ' || coalesce(description,'')）才能命中该索引；
+-- 自然写法 title LIKE ... OR description LIKE ... 会退化成 Seq Scan。
+-- Task 12 实现检索时须复用同一表达式。
 CREATE INDEX IF NOT EXISTS idx_vuln_text_trgm ON vulnerabilities USING GIN ((coalesce(title,'') || ' ' || coalesce(description,'')) gin_trgm_ops);
 
 CREATE TABLE IF NOT EXISTS vulnerability_sources (

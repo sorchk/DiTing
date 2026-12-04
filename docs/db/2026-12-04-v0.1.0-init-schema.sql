@@ -1,3 +1,5 @@
+SET search_path = public;
+
 -- 数据库升级脚本：v0.1.0 初始表结构（认证与审计）
 --
 -- 依据：AGENTS.md §4「数据库表结构、触发器、视图变更……都要在 docs/db 目录生成
@@ -5,21 +7,23 @@
 --
 -- 本文件与 Go 迁移 internal/store/migrations/0001_auth.sql 的 DDL 保持一致：
 -- 两者必须同步修改，已发布的迁移文件不得改动（迁移器按校验和校验）。
--- 后续迁移已拆成同前缀的独立文件（Task 3 完成）：
---   - 0002 漏洞侧：26-12-04-v0.1.0-vulnerabilities.sql
---   - 0003 ETL 状态 / 队列 / 设置 / 导出模板：26-12-04-v0.1.0-etl-settings.sql
--- 三个文件按上述顺序执行即可得到与 Go 迁移完全一致的表结构。
+-- 同一版本的其他升级脚本（同目录、同前缀）：
+--   - 漏洞侧表结构：2026-12-04-v0.1.0-vulnerabilities.sql
+--   - ETL 状态 / 队列 / 设置 / 导出模板：2026-12-04-v0.1.0-etl-settings.sql
+-- 按「初始表结构 → 漏洞侧 → ETL 与设置」的顺序执行三个文件，
+-- 即可得到与 Go 迁移完全一致的表结构。
 --
 -- 执行方式（由用户审核后手工执行）：
 --   psql "postgres://diting:<口令>@127.0.0.1:5436/diting" \
---        -f docs/db/26-12-04-v0.1.0-init-schema.sql
+--        -f docs/db/2026-12-04-v0.1.0-init-schema.sql
 --
 -- 说明：
---   - 本脚本面向应用库（public schema）；执行前确认 search_path 指向 public。
---   - 脚本本身可重复执行：建表/建索引均写成 CREATE ... IF NOT EXISTS，
---     与 Go 迁移文件（裸 CREATE）唯一的差别就是这层幂等包装，
---     产出的表结构完全一致。
---   - schema_migrations 由迁移器自行创建（internal/store/migrate.go），
+--   - 首行的 SET search_path = public 显式指定目标 schema：
+--     扩展对象与应用表都必须落在 public，避免 search_path 被改写时落错位置。
+--   - 本脚本可重复执行：建表/建索引均写成 CREATE ... IF NOT EXISTS。
+--   - 本脚本与 `diting migrate` 可共存——手工执行后迁移器会重放同一份 DDL，
+--     但因幂等写法不会报错，最终由迁移器补记 schema_migrations。
+--   - schema_migrations 由迁移器自行维护（internal/store/migrate.go），
 --     这里一并列出，方便手工查看已应用版本。
 --   - vector 扩展在 M2 迁移启用，M1 不建；届时同样使用 WITH SCHEMA public。
 

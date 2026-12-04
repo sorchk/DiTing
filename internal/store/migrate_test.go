@@ -132,6 +132,17 @@ func TestMigrate_CreatesVulnerabilityTables(t *testing.T) {
 		t.Error("vulnerability_sources 缺少 (source, source_id) 唯一约束")
 	}
 
+	// 受影响产品的去重键：同一漏洞 + 同一来源 + 同一产品 + 同一版本区间只留一条。
+	if !hasUniqueConstraint(t, pool, "affected_products",
+		"vulnerability_id", "source", "vendor", "product", "version_range_raw") {
+		t.Error("affected_products 缺少 (vulnerability_id, source, vendor, product, version_range_raw) 唯一约束")
+	}
+
+	// 别名去重键：同一归一化别名在同一厂商产品下只留一条。
+	if !hasUniqueConstraint(t, pool, "product_aliases", "alias_norm", "vendor", "product") {
+		t.Error("product_aliases 缺少 (alias_norm, vendor, product) 唯一约束")
+	}
+
 	// 模糊检索与产品名检索依赖的两个 GIN 索引（§6.2）。
 	for _, name := range []string{"idx_vuln_text_trgm", "idx_affected_product_trgm"} {
 		if !hasIndex(t, pool, name) {
@@ -161,6 +172,38 @@ func TestMigrate_CreatesEtlAndSettingsTables(t *testing.T) {
 	// 同一漏洞只保留一个待办任务（§6.3）。
 	if !hasUniqueConstraint(t, pool, "embedding_jobs", "vulnerability_id") {
 		t.Error("embedding_jobs 缺少 vulnerability_id 唯一约束")
+	}
+}
+
+// TestMigrate_CheckConstraints 断言枚举型字段的 CHECK 约束都已建立。
+//
+// 覆盖的 6 条 CHECK：users.role、vulnerabilities.severity、vulnerabilities.status、
+// affected_products.range_kind、embedding_jobs.status、export_templates.format。
+// 约束定义里会带上被约束的列名与允许值，因此按列名关键字匹配即可定位到对应约束。
+func TestMigrate_CheckConstraints(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate 返回错误：%v", err)
+	}
+
+	schema := currentSchema(t, pool)
+	cases := []struct {
+		table  string
+		column string
+	}{
+		{"users", "role"},
+		{"vulnerabilities", "severity"},
+		{"vulnerabilities", "status"},
+		{"affected_products", "range_kind"},
+		{"embedding_jobs", "status"},
+		{"export_templates", "format"},
+	}
+	for _, c := range cases {
+		if !hasCheckConstraint(t, pool, schema, c.table, c.column) {
+			t.Errorf("表 %s 缺少针对列 %s 的 CHECK 约束", c.table, c.column)
+		}
 	}
 }
 
@@ -433,57 +476,199 @@ func hasIndex(t *testing.T, pool *pgxpool.Pool, name string) bool {
 	return exists
 }
 
-// TestDocsDbScripts_CreateSameTables 断言 docs/db 下的升级脚本可以独立、幂等地
-// 建出与 Go 迁移相同的表结构（AGENTS.md §4 要求两处 DDL 保持一致）。
+// indexNames 返回当前 schema 下的全部索引名（含唯一约束与主键自动生成的索引）。
+func indexNames(t *testing.T, pool *pgxpool.Pool) map[string]bool {
+	t.Helper()
+	rows, err := pool.Query(context.Background(),
+		`SELECT indexname FROM pg_indexes WHERE schemaname = current_schema()`)
+	if err != nil {
+		t.Fatalf("查询索引名失败：%v", err)
+	}
+	defer rows.Close()
+
+	names := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("扫描索引名失败：%v", err)
+		}
+		names[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历索引名失败：%v", err)
+	}
+	return names
+}
+
+// currentSchema 返回测试连接池当前使用的 schema 名。
+func currentSchema(t *testing.T, pool *pgxpool.Pool) string {
+	t.Helper()
+	var schema string
+	if err := pool.QueryRow(context.Background(), `SELECT current_schema()`).Scan(&schema); err != nil {
+		t.Fatalf("查询当前 schema 失败：%v", err)
+	}
+	return schema
+}
+
+// hasCheckConstraint 判断指定 schema 的指定表上，是否存在定义中包含关键字的 CHECK 约束。
 //
-// 脚本在测试 schema 内执行（测试连接池的 search_path 指向测试 schema），
-// 不会触碰应用库的 public schema。
-func TestDocsDbScripts_CreateSameTables(t *testing.T) {
-	pool := testsupport.NewTestDB(t)
+// 约束定义取自 pg_get_constraintdef，形如
+// CHECK ((status = ANY (ARRAY['pending'::text, ...])))，因此按被约束的列名匹配即可定位。
+func hasCheckConstraint(t *testing.T, pool *pgxpool.Pool, schema, table, contains string) bool {
+	t.Helper()
 	ctx := context.Background()
 
+	rows, err := pool.Query(ctx, `
+		SELECT pg_get_constraintdef(c.oid)
+		FROM pg_constraint c
+		JOIN pg_class r ON r.oid = c.conrelid
+		JOIN pg_namespace n ON n.oid = r.relnamespace
+		WHERE c.contype = 'c' AND n.nspname = $1 AND r.relname = $2`, schema, table)
+	if err != nil {
+		t.Fatalf("查询 CHECK 约束失败：%v", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var def string
+		if err := rows.Scan(&def); err != nil {
+			t.Fatalf("扫描 CHECK 约束定义失败：%v", err)
+		}
+		if strings.Contains(def, contains) {
+			return true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历 CHECK 约束失败：%v", err)
+	}
+	return false
+}
+
+// TestDocsDbScripts_MatchMigrations 断言 docs/db 下的升级脚本与 Go 迁移
+// 建出的对象集合完全一致（AGENTS.md §4 要求两处 DDL 保持一致）。
+//
+// 比对方式是「对象集合」：分别用两套独立测试 schema，一套跑 Go 迁移，
+// 一套跑 docs/db 脚本，然后比对两边的表名集合与索引名集合。
+// 覆盖面：全部 17 张表 + 全部显式/隐式索引，而不是抽样几列。
+// 抽样断言（4 列 + 2 个唯一约束）见本文件其它用例。
+//
+// 脚本在测试 schema 内执行（测试连接池的 search_path 指向测试 schema），
+// 不会触碰应用库的 public schema：脚本首行的 SET search_path 语句会被剥离。
+func TestDocsDbScripts_MatchMigrations(t *testing.T) {
+	ctx := context.Background()
+
+	// 一套库走 Go 迁移。
+	migPool := testsupport.NewTestDB(t)
+	if err := Migrate(ctx, migPool); err != nil {
+		t.Fatalf("Migrate 返回错误：%v", err)
+	}
+
+	// 另一套库走 docs/db 升级脚本。
+	docsPool := testsupport.NewTestDB(t)
 	scripts := []string{
-		"../../docs/db/26-12-04-v0.1.0-init-schema.sql",
-		"../../docs/db/26-12-04-v0.1.0-vulnerabilities.sql",
-		"../../docs/db/26-12-04-v0.1.0-etl-settings.sql",
+		"../../docs/db/2026-12-04-v0.1.0-init-schema.sql",
+		"../../docs/db/2026-12-04-v0.1.0-vulnerabilities.sql",
+		"../../docs/db/2026-12-04-v0.1.0-etl-settings.sql",
 	}
 	for _, path := range scripts {
-		body, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("读取升级脚本 %s 失败：%v", path, err)
-		}
-		if _, err := pool.Exec(ctx, string(body)); err != nil {
+		body := docsScriptBody(t, path)
+		if _, err := docsPool.Exec(ctx, body); err != nil {
 			t.Fatalf("执行升级脚本 %s 失败：%v", path, err)
 		}
 		// 幂等：重复执行同一脚本不应报错。
-		if _, err := pool.Exec(ctx, string(body)); err != nil {
+		if _, err := docsPool.Exec(ctx, body); err != nil {
 			t.Fatalf("重复执行升级脚本 %s 失败：%v", path, err)
 		}
 	}
 
-	want := []string{
-		"users", "sessions", "auth_challenges", "user_passkeys", "user_recovery_codes",
-		"mcp_tokens", "audit_logs", "schema_migrations",
-		"vulnerabilities", "vulnerability_sources", "affected_products", "product_aliases",
-		"sync_state", "sync_runs", "embedding_jobs", "system_settings", "export_templates",
+	migTables := tableNames(t, migPool)
+	docsTables := tableNames(t, docsPool)
+	for name := range migTables {
+		if !docsTables[name] {
+			t.Errorf("升级脚本缺少 Go 迁移中的表 %s", name)
+		}
 	}
-	got := tableNames(t, pool)
-	for _, name := range want {
-		if !got[name] {
-			t.Errorf("升级脚本执行后缺少表 %s", name)
+	for name := range docsTables {
+		if !migTables[name] {
+			t.Errorf("升级脚本多出 Go 迁移中没有的表 %s", name)
 		}
 	}
 
-	cols := columnNames(t, pool, "vulnerabilities")
-	for _, c := range []string{"primary_id", "status", "is_domestic_only", "cvss_v3_score"} {
-		if !cols[c] {
-			t.Errorf("vulnerabilities 缺少列 %s", c)
+	migIndexes := indexNames(t, migPool)
+	docsIndexes := indexNames(t, docsPool)
+	for name := range migIndexes {
+		if !docsIndexes[name] {
+			t.Errorf("升级脚本缺少 Go 迁移中的索引 %s", name)
 		}
 	}
-	if !hasUniqueConstraint(t, pool, "vulnerability_sources", "source", "source_id") {
-		t.Error("vulnerability_sources 缺少 (source, source_id) 唯一约束")
+	for name := range docsIndexes {
+		if !migIndexes[name] {
+			t.Errorf("升级脚本多出 Go 迁移中没有的索引 %s", name)
+		}
 	}
-	if !hasUniqueConstraint(t, pool, "embedding_jobs", "vulnerability_id") {
-		t.Error("embedding_jobs 缺少 vulnerability_id 唯一约束")
+}
+
+// TestMigrate_CoexistsWithDocsScripts 断言「先手工执行 docs/db 升级脚本，
+// 再运行 diting migrate」这条路径不会报错。
+//
+// 这是两条路径共存的前提：升级脚本可能被 DBA 手工执行过，
+// 此时 schema_migrations 里没有记录，迁移器会重放同一份 DDL；
+// 因为迁移文件里的建表/建索引都是 IF NOT EXISTS，重放不会撞上
+// relation already exists，迁移器随后补记 schema_migrations。
+func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	scripts := []string{
+		"../../docs/db/2026-12-04-v0.1.0-init-schema.sql",
+		"../../docs/db/2026-12-04-v0.1.0-vulnerabilities.sql",
+		"../../docs/db/2026-12-04-v0.1.0-etl-settings.sql",
 	}
+	for _, path := range scripts {
+		if _, err := pool.Exec(ctx, docsScriptBody(t, path)); err != nil {
+			t.Fatalf("执行升级脚本 %s 失败：%v", path, err)
+		}
+	}
+
+	// 手工执行后迁移器重放 DDL，必须成功。
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("升级脚本执行后再运行 Migrate 应成功，实际：%v", err)
+	}
+
+	// 重放之后表结构依旧完整。
+	for _, name := range []string{
+		"users", "vulnerabilities", "vulnerability_sources", "affected_products", "product_aliases",
+		"sync_state", "sync_runs", "embedding_jobs", "system_settings", "export_templates",
+	} {
+		if !tableNames(t, pool)[name] {
+			t.Errorf("升级脚本 + 迁移之后缺少表 %s", name)
+		}
+	}
+
+	// 迁移记录应已被补记。
+	var applied int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&applied); err != nil {
+		t.Fatalf("统计 schema_migrations 失败：%v", err)
+	}
+	if applied != 3 {
+		t.Errorf("schema_migrations 应有 3 条记录，实际 %d", applied)
+	}
+}
+
+// docsScriptBody 读取升级脚本并剥掉首行的 SET search_path 语句。
+//
+// 脚本首行的 SET search_path = public; 是给手工执行场景用的，
+// 在测试里必须剥掉，否则会在应用库的 public schema 建表。
+func docsScriptBody(t *testing.T, path string) string {
+	t.Helper()
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读取升级脚本 %s 失败：%v", path, err)
+	}
+	lines := strings.Split(string(raw), "\n")
+	if len(lines) == 0 || !strings.HasPrefix(strings.TrimSpace(lines[0]), "SET search_path") {
+		t.Fatalf("升级脚本 %s 的首行应为 SET search_path = public;", path)
+	}
+	return strings.Join(lines[1:], "\n")
 }
