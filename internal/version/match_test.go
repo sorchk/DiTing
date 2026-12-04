@@ -199,6 +199,28 @@ func TestCompare_PointSegments(t *testing.T) {
 	}
 }
 
+// TestCompare_NonNumericSegments 非数值段按字典序比较（点分段比较的回退分支）。
+func TestCompare_NonNumericSegments(t *testing.T) {
+	cases := []struct {
+		a    string
+		b    string
+		want int
+	}{
+		{"1.0.a", "1.0.b", -1},
+		{"1.0.b", "1.0.a", 1},
+		{"1.0.a", "1.0.a", 0},
+		{"1.0.rc1", "1.0.rc2", -1},
+		{"1.0.1", "1.0.rc1", -1}, // 数值段与非数值段混合 → 字典序
+	}
+
+	for _, c := range cases {
+		got := Compare(c.a, c.b)
+		if got != c.want {
+			t.Fatalf("Compare(%q, %q) = %d，期望 %d", c.a, c.b, got, c.want)
+		}
+	}
+}
+
 // TestMatch_EmptyBounds 端点为空表示该侧无界。
 func TestMatch_EmptyBounds(t *testing.T) {
 	noBounds := domain.AffectedProduct{RangeKind: "semver"}
@@ -288,6 +310,191 @@ func TestMatch_ExactAndRangeBothPresent(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			gotK, gotHit := Match(c.query, p)
+			if gotK != c.wantK || gotHit != c.wantHit {
+				t.Fatalf("Match(%q) = (%q, %v)，期望 (%q, %v)", c.query, gotK, gotHit, c.wantK, c.wantHit)
+			}
+		})
+	}
+}
+
+// TestMatch_UnparseableQuery 查询版本不可解析时必须返回 unknown（不过滤），
+// 而不是"明确不命中"——否则会把实际受影响的产品错误过滤掉（Review Focus 第 2 条）。
+func TestMatch_UnparseableQuery(t *testing.T) {
+	semverRange := domain.AffectedProduct{
+		RangeKind:    "semver",
+		VersionStart: "1.0.0",
+		VersionEnd:   "2.0.0",
+	}
+	cpeRange := domain.AffectedProduct{
+		RangeKind:    "cpe",
+		VersionStart: "1.2",
+		VersionEnd:   "1.10",
+	}
+	exactProduct := domain.AffectedProduct{VersionExact: "1.2.3"}
+
+	cases := []struct {
+		name    string
+		p       domain.AffectedProduct
+		query   string
+		wantK   Kind
+		wantHit bool
+	}{
+		{"首段非数字（abc123）", semverRange, "abc123", KindUnknown, false},
+		{"首段非数字（v-rc）", semverRange, "v-rc", KindUnknown, false},
+		{"含通配符段（1.x）— semver", semverRange, "1.x", KindUnknown, false},
+		{"含通配符段（1.x）— cpe", cpeRange, "1.x", KindUnknown, false},
+		{"含通配符段（1.X）— cpe", cpeRange, "1.X", KindUnknown, false},
+		{"整串通配符（*）", semverRange, "*", KindUnknown, false},
+		{"整串通配符（ANY）", semverRange, "ANY", KindUnknown, false},
+		{"空格分隔的多值写法", semverRange, "1.2 - 1.8", KindUnknown, false},
+		{"不可解析优先于精确版本不等", exactProduct, "abc", KindUnknown, false},
+		{"可解析但与精确版本不等仍为 none", exactProduct, "1.2.4", KindNone, false},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			gotK, gotHit := Match(c.query, c.p)
+			if gotK != c.wantK || gotHit != c.wantHit {
+				t.Fatalf("Match(%q) = (%q, %v)，期望 (%q, %v)", c.query, gotK, gotHit, c.wantK, c.wantHit)
+			}
+		})
+	}
+}
+
+// TestMatch_EndpointUnparseable 端点"存在但不可解析"时，整条判定降级为 unknown（不过滤），
+// 不能把不可解析的端点当作真的无界（否则会造成假阳性命中）。
+func TestMatch_EndpointUnparseable(t *testing.T) {
+	badEnd := domain.AffectedProduct{
+		RangeKind:    "semver",
+		VersionStart: "1.0.0",
+		VersionEnd:   "*",
+	}
+	badStart := domain.AffectedProduct{
+		RangeKind:    "cpe",
+		VersionStart: "x",
+		VersionEnd:   "1.10",
+	}
+	badLast := domain.AffectedProduct{
+		RangeKind:    "semver",
+		VersionStart: "1.0.0",
+		LastAffected: "n/a",
+	}
+
+	cases := []struct {
+		name    string
+		p       domain.AffectedProduct
+		query   string
+		wantK   Kind
+		wantHit bool
+	}{
+		{"上界不可解析：区间内也降级为 unknown", badEnd, "1.5.0", KindUnknown, false},
+		{"下界不可解析：降级为 unknown", badStart, "1.5", KindUnknown, false},
+		{"last_affected 不可解析：降级为 unknown", badLast, "1.5.0", KindUnknown, false},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			gotK, gotHit := Match(c.query, c.p)
+			if gotK != c.wantK || gotHit != c.wantHit {
+				t.Fatalf("Match(%q) = (%q, %v)，期望 (%q, %v)", c.query, gotK, gotHit, c.wantK, c.wantHit)
+			}
+		})
+	}
+}
+
+// TestMatch_SemverFallbackToPointSegments semver 端点不是规范 semver 时，整个区间比较
+// 退回点分段比较（整体退化，不是逐端退化）。
+func TestMatch_SemverFallbackToPointSegments(t *testing.T) {
+	nonCanonicalStart := domain.AffectedProduct{
+		RangeKind:    "semver",
+		VersionStart: "1.0", // 缺少 patch，semver.Canonical 失败
+		VersionEnd:   "2.0.0",
+	}
+	nonCanonicalEnd := domain.AffectedProduct{
+		RangeKind:    "semver",
+		VersionStart: "1.0.0",
+		VersionEnd:   "1.2.3.4", // 四段版本，semver.Canonical 失败
+	}
+	canonical := domain.AffectedProduct{
+		RangeKind:    "semver",
+		VersionStart: "1.0.0",
+		VersionEnd:   "2.0.0",
+	}
+
+	cases := []struct {
+		name    string
+		p       domain.AffectedProduct
+		query   string
+		wantK   Kind
+		wantHit bool
+	}{
+		{"非规范下界：点分段比较命中", nonCanonicalStart, "1.5", KindRange, true},
+		{"非规范下界：点分段比较不命中（低于下界）", nonCanonicalStart, "0.5", KindNone, false},
+		{"非规范下界：点分段比较不命中（等于上界）", nonCanonicalStart, "2.0.0", KindNone, false},
+		{"非规范上界：点分段比较命中", nonCanonicalEnd, "1.2.3", KindRange, true},
+		{"非规范上界：点分段比较不命中", nonCanonicalEnd, "1.2.3.5", KindNone, false},
+		{"规范端点走 semver：预发布低于正式版下界", canonical, "1.0.0-rc1", KindNone, false},
+		{"非规范上界使整个区间退化为点分段：预发布按字典序反而大于下界", nonCanonicalEnd, "1.0.0-rc1", KindRange, true},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			gotK, gotHit := Match(c.query, c.p)
+			if gotK != c.wantK || gotHit != c.wantHit {
+				t.Fatalf("Match(%q) = (%q, %v)，期望 (%q, %v)", c.query, gotK, gotHit, c.wantK, c.wantHit)
+			}
+		})
+	}
+}
+
+// TestMatch_LastAffected last_affected 视为 <= last 的含端点上界（spec §6.5）；
+// 与 VersionEnd 同时存在时，有效上界取更严格的一个。
+func TestMatch_LastAffected(t *testing.T) {
+	onlyLast := domain.AffectedProduct{
+		RangeKind:    "semver",
+		VersionStart: "1.0.0",
+		LastAffected: "1.5.0",
+	}
+	lastStricter := domain.AffectedProduct{
+		RangeKind:    "semver",
+		VersionStart: "1.0.0",
+		VersionEnd:   "2.0.0", // 不含
+		LastAffected: "1.5.0", // 含，更严格
+	}
+	lastLooser := domain.AffectedProduct{
+		RangeKind:    "semver",
+		VersionStart: "1.0.0",
+		VersionEnd:   "1.5.0", // 不含，更严格
+		LastAffected: "2.0.0", // 含，更宽松
+	}
+	cpeLast := domain.AffectedProduct{
+		RangeKind:    "cpe",
+		VersionStart: "1.2",
+		VersionEnd:   "1.10", // 不含
+		LastAffected: "1.9",  // 含，更严格
+	}
+
+	cases := []struct {
+		name    string
+		p       domain.AffectedProduct
+		query   string
+		wantK   Kind
+		wantHit bool
+	}{
+		{"仅有 last_affected：等于 last 命中（含端点）", onlyLast, "1.5.0", KindRange, true},
+		{"仅有 last_affected：超过 last 不命中", onlyLast, "1.5.1", KindNone, false},
+		{"仅有 last_affected：低于下界不命中", onlyLast, "0.9.0", KindNone, false},
+		{"last_affected 更严格：等于 last 命中", lastStricter, "1.5.0", KindRange, true},
+		{"last_affected 更严格：超过 last 不命中", lastStricter, "1.6.0", KindNone, false},
+		{"last_affected 更宽松：仍以 version_end 为准（不含端点）", lastLooser, "1.5.0", KindNone, false},
+		{"last_affected 更宽松：区间内命中", lastLooser, "1.4.0", KindRange, true},
+		{"cpe 区间同样遵守 last_affected", cpeLast, "1.9", KindRange, true},
+		{"cpe 区间超过 last_affected 不命中", cpeLast, "1.9.1", KindNone, false},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			gotK, gotHit := Match(c.query, c.p)
 			if gotK != c.wantK || gotHit != c.wantHit {
 				t.Fatalf("Match(%q) = (%q, %v)，期望 (%q, %v)", c.query, gotK, gotHit, c.wantK, c.wantHit)
 			}
