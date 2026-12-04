@@ -1,0 +1,1528 @@
+# 天枢 M1 后端底座 Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use subagent-driven-development (recommended) or executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 交付天枢 M1 后端：可运行的 Go 服务（单端口 9191），含 PostgreSQL 迁移、四个漏洞源的 ETL、归一化与合并、纯工程检索、密码认证与会话、系统设置、以及自研 MCP（2026-07-28）服务端。
+
+**Architecture:** 单进程单端口。`cmd/tianshu` 启动 Gin，`/api/v1/*` 走 REST handlers，`/mcp` 挂 `mcp.Handler`（实现 `http.Handler`，经 `gin.WrapH`），两者共用同一个 `search.Service` 与同一批 `internal/*` 领域服务。数据落 PostgreSQL 16 + pgvector，迁移为顺序 SQL 文件由进程启动时执行。
+
+**Tech Stack:** Go 1.27（arm64）、Gin v1.10、pgx v5、golang.org/x/crypto（Argon2id）、golang.org/x/mod（semver）、PostgreSQL 16 + pgvector + pg_trgm。MCP 2026-07-28 **自研**，不使用官方 SDK。
+
+**Spec:** `docs/superpowers/specs/2026-12-04-tianshu-design.md`（PRD：`docs/DiTing-PRD.md`）
+
+---
+
+## Global Constraints
+
+- 模块路径固定为 `github.com/tianshu/tianshu`。
+- Go 工具链在仓库内：`.toolchain/go`，每个 shell 先 `source .toolchain/env.sh`（提供 `PATH`、`GOPATH`、`GOMODCACHE`、`GOCACHE`）。Go 版本 1.27.4 linux/arm64。
+- 数据库：docker 容器 `tianshu-postgres`（`pgvector/pgvector:pg16`），`DATABASE_URL=postgres://tianshu:tianshu@127.0.0.1:5432/tianshu`。容器已启动并已建 `vector` + `pg_trgm` 扩展。
+- 集成测试一律用 `internal/testsupport` 在**独立 schema**（`tianshu_test_<随机>`）中跑，测试结束 drop schema；不得污染 `public` schema。
+- 依赖上限：本计划只允许 `github.com/gin-gonic/gin`、`github.com/jackc/pgx/v5`、`golang.org/x/crypto`、`golang.org/x/mod` 及其传递依赖。**禁止**引入 JWT 库（`golang-jwt/jwt/v5` 已从 PRD 移除）。
+- MCP 实现 2026-07-28 规范，**不实现** legacy `initialize` 兼容层（见 spec D3）。
+- MCP 认证用独立静态 Bearer Token（DB 管理、SHA-256 哈希），**不签发 JWT**；401 响应必须带 `WWW-Authenticate: Bearer realm="tianshu", error="invalid_token"`，且**不得**带 `resource_metadata`。
+- MCP `_meta` 降级信号键名必须带厂商前缀：`com.tianshu/enhancement-status`、`com.tianshu/degraded`、`com.tianshu/degraded-reason`、`com.tianshu/transport`；响应 `_meta` 必须含 `io.modelcontextprotocol/serverInfo`。
+- 每个任务结束必须 `git commit`；提交信息用中文 `feat:`/`test:`/`fix:` 前缀风格。
+- 代码注释与文档用中文；标识符用英文。
+- 每个任务只做它自己 `Files` 里列出的事，不顺手重构邻居。
+
+---
+
+## Review Focus
+
+以下五类输入/失败模式是 spec 蕴含但没有任务显式覆盖、最可能咬人的地方。每条都必须在**拥有该代码的任务**里补一条测试。
+
+1. **空/空白查询参数**（`software_name` / `keyword` 全空或纯空格）→ 不得 panic、不得 500，应返回参数错误（400）或空结果集。
+2. **无法解析的版本号**（`1.2.3-rc1`、`abc`、空串）→ `version_match = unknown`，**不做版本过滤**（不能把该产品整段排除），不报错。
+3. **同一源记录重复同步** → 幂等，`vulnerability_sources` 不产生重复行，主表不产生重复 `vulnerabilities` 行。
+4. **MCP 请求头缺失或不一致**（缺 `Mcp-Method`、`Mcp-Name` 与 body 不符、`MCP-Protocol-Version` 与 body `_meta` 不符）→ 400 + JSON-RPC `-32020` / `-32022`，**不是** 500。
+5. **MCP Bearer 令牌无效 / 已吊销 / 已过期** → 统一 401 + `WWW-Authenticate`，响应体与状态码不因"令牌不存在"与"令牌已吊销"而不同（不泄露令牌存在性）。
+
+---
+
+## 文件结构（本计划新建/修改的文件一览）
+
+```
+go.mod / go.sum                       模块与依赖
+Makefile                              build / test / lint / migrate / bench 目标
+.env.example                          全部配置项示例（与 spec §13 一致）
+deploy/docker-compose.yml             PostgreSQL 16 + pgvector
+cmd/tianshu/main.go                   入口：serve / migrate 子命令
+internal/config/config.go             配置加载与校验
+internal/store/store.go               pgxpool 连接
+internal/store/migrate.go             迁移执行器（embed FS + schema_migrations）
+internal/testsupport/postgres.go      集成测试的独立 schema 夹具
+internal/domain/domain.go             领域模型
+internal/domain/ids.go                primary_id 回退链
+internal/etl/adapter.go               SourceAdapter / Cursor / Batch
+internal/etl/merge.go                 字段冲突合并规则
+internal/etl/pipeline.go              抓取→归一化→合并→入库→状态更新
+internal/etl/store.go                 幂等 upsert / 重键 / 合并 / 撤回
+internal/etl/aliases.go               别名派生 + 种子
+internal/etl/seed/aliases.json        人工种子别名
+internal/etl/adapters/cvelistv5/      cvelistV5 适配器
+internal/etl/adapters/nvd/            NVD API 2.0 适配器
+internal/etl/adapters/osv/            OSV 批量包适配器
+internal/etl/adapters/cnnvd/          CNNVD XML 适配器
+internal/cvss/parse.go              CVSS v3 向量解析与基础分计算
+internal/version/match.go             版本匹配语义
+internal/search/service.go            纯工程检索
+internal/auth/password.go             Argon2id
+internal/auth/session.go              会话签发/解析/撤销
+internal/auth/ratelimit.go            账号/IP 限流
+internal/audit/recorder.go            审计写入
+internal/settings/settings.go         系统设置读写 + secret 加密 + 缓存
+internal/settings/proxy.go            代理感知的 http.Client 工厂
+internal/mcp/jsonrpc.go               JSON-RPC 核心
+internal/mcp/transport.go             HTTP 传输层（头校验/状态码）
+internal/mcp/tools.go                 tools/list 与 tools/call
+internal/mcp/auth.go                  Bearer Token 校验
+internal/api/router.go                Gin 路由装配
+internal/api/handlers_auth.go         setup / login / logout / me / users
+internal/api/handlers_search.go       检索与漏洞详情
+internal/api/middleware.go            会话鉴权 / CSRF / admin 校验
+internal/store/migrations/0001_auth.sql       扩展 + 认证与审计表
+internal/store/migrations/0002_vulnerabilities.sql  漏洞侧表
+internal/store/migrations/0003_etl_settings.sql      ETL 状态 / 向量队列 / 设置 / 导出模板
+docs/superpowers/plans/               本计划
+```
+
+---
+
+### Task 1: 工程底座——模块、配置、Makefile、compose
+
+**Files:**
+- Create: `go.mod`, `Makefile`, `.env.example`, `deploy/docker-compose.yml`, `.gitignore` 追加
+- Create: `internal/config/config.go`, `internal/config/config_test.go`
+- Create: `cmd/tianshu/main.go`
+
+**Interfaces:**
+- Consumes: spec §13 配置清单
+- Produces:
+  ```go
+  package config
+  type Config struct {
+      BindAddr string; PublicOrigin string; LogLevel string
+      SessionCookieSecure bool; SessionTTL time.Duration
+      WebAuthnRPID string; WebAuthnRPOrigin string; WebAuthnRPName string
+      DatabaseURL string; OTPEncryptionKey []byte; SetupToken string
+      MCPAllowedOrigins []string
+      EmbeddingBaseURL, EmbeddingAPIKey, EmbeddingModel string
+      EmbeddingDim int; EmbeddingTimeout time.Duration
+      RerankBaseURL, RerankAPIKey, RerankModel string; RerankTimeout time.Duration
+      AIProxy string
+      ETLSources, ETLOsvEcosystems []string
+      ETLSyncInterval time.Duration; ETLNVDAPIKey string
+      ETLHTTPTimeout time.Duration; ETLUserAgent string; ETLProxy string
+      ETLAVDEnabled bool; ETLAVDCrawlInterval time.Duration
+  }
+  func LoadFromEnv(getenv func(string) string) (*Config, error)  // 解析 + 校验
+  func Load() (*Config, error)                                    // os.Getenv
+  func (c *Config) Validate() error
+  ```
+  `Config.ETLOsvEcosystems` 默认 `[]string{"npm","pypi","go","maven","debian","alpine"}`；`Config.ETLSources` 默认 `[]string{"cvelistv5","nvd","osv","cnnvd"}`；`Config.EmbeddingDim` 默认 1024。
+
+- [ ] **Step 1: 写失败的测试**
+
+`internal/config/config_test.go`：
+
+```go
+func TestLoadFromEnv_Defaults(t *testing.T) {
+    c, err := LoadFromEnv(func(string) string { return "" })
+    // 断言：BIND_ADDR 默认 "127.0.0.1:9191"；ETLSources 四源；
+    // ETLOsvEcosystems 六生态；EmbeddingDim == 1024；SessionTTL == 168h
+}
+func TestLoadFromEnv_MissingDatabaseURL(t *testing.T) {
+    _, err := LoadFromEnv(func(string) string { return "" })
+    // 断言 err != nil 且错误信息含 "DATABASE_URL"
+}
+func TestLoadFromEnv_OTPKeyMustBe32Bytes(t *testing.T) {
+    _, err := LoadFromEnv(func(k string) string {
+        switch k {
+        case "DATABASE_URL": return "postgres://x/y"
+        case "OTP_ENCRYPTION_KEY": return "short"
+        }
+        return ""
+    })
+    // 断言 err != nil 且错误信息含 "OTP_ENCRYPTION_KEY"
+}
+func TestLoadFromEnv_PublicOriginMustBeAbsoluteURL(t *testing.T) {
+    // PUBLIC_ORIGIN="not-a-url" → err != nil，含 "PUBLIC_ORIGIN"
+}
+func TestLoadFromEnv_Overrides(t *testing.T) {
+    // BIND_ADDR=0.0.0.0:8080、ETL_SYNC_INTERVAL=6h、EMBEDDING_DIM=768
+    // → 断言解析正确
+}
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `source .toolchain/env.sh && go test ./internal/config/`
+Expected: FAIL —— `undefined: LoadFromEnv`
+
+- [ ] **Step 3: 实现 `internal/config/config.go`**
+
+要点：只从环境变量读取（系统设置的 DB 覆盖属于 Task 14）；`BIND_ADDR` 默认 `127.0.0.1:9191`；`PUBLIC_ORIGIN` 默认 `http://localhost:9191`；`WEBAUTHN_RP_ID` 默认 `localhost`、`WEBAUTHN_RP_ORIGIN` 默认同 `PUBLIC_ORIGIN`、`WEBAUTHN_RP_NAME` 默认 `天枢`；`SESSION_TTL` 默认 `168h`；`MCP_ALLOWED_ORIGINS` 默认等于 `PUBLIC_ORIGIN`（逗号分隔多值）；`OTL...` 等时长用 `time.ParseDuration`；`OTP_ENCRYPTION_KEY` 支持 64 位 hex 或 32 字节明文，必须恰好 32 字节；校验失败的错误信息必须包含缺失/非法的变量名。
+
+- [ ] **Step 4: 实现 `cmd/tianshu/main.go` 骨架**
+
+`main()` 目前只支持两个子命令：`serve`（打印将要使用的配置摘要后退出，标注 "not implemented yet"）与 `migrate`（调用 `store.Migrate`，Task 2 补）。参数解析用标准库 `flag`。`serve` 打印时**不得**打印 `OTP_ENCRYPTION_KEY` / `EMBEDDING_API_KEY` / `RERANK_API_KEY` 的值（只打印是否已配置）。
+
+- [ ] **Step 5: 写 `Makefile` / `.env.example` / `deploy/docker-compose.yml` / `.gitignore`**
+
+`Makefile` 目标：`build`（`go build -o bin/tianshu ./cmd/tianshu`）、`test`（`go test ./...`）、`lint`（`gofmt -l .` + `go vet ./...`）、`migrate`（`go run ./cmd/tianshu migrate`）、`bench`（`go test ./internal/search -run TestSearchP95 -bench=. -benchtime=1x`）。
+
+`.env.example` 与 spec §13 的配置清单逐项对应（键名完全一致），每项带注释。
+
+`deploy/docker-compose.yml`：`services.pg` = `pgvector/pgvector:pg16`，端口 `5432:5432`，环境变量 `POSTGRES_USER/PASSWORD/DB=tianshu`，`volumes: [pgdata:/var/lib/postgresql/data]`，`healthcheck` 用 `pg_isready`。
+
+`.gitignore` 追加：`.env`、`bin/`、`dist/`、`web/out/`、`web/.next/`、`web/node_modules/`、`*.log`。
+
+- [ ] **Step 6: 运行测试确认通过**
+
+Run: `source .toolchain/env.sh && go test ./internal/config/ && go build ./... && gofmt -l .`
+Expected: 测试 PASS；`gofmt -l` 无输出。
+
+- [ ] **Step 7: 初始化 Go 模块并提交**
+
+Run: `source .toolchain/env.sh && go mod init github.com/tianshu/tianshu && go mod tidy && git add -A && git commit -m "feat: 工程底座——模块、配置加载与校验、Makefile 与 compose"`
+Expected: 提交成功。
+
+---
+
+### Task 2: 数据库连接与迁移执行器 + 迁移 0001（认证与审计表）
+
+**Files:**
+- Create: `internal/store/store.go`, `internal/store/migrate.go`, `internal/store/migrate_test.go`
+- Create: `internal/testsupport/postgres.go`
+- Create: `internal/store/migrations/0001_auth.sql`
+- Create: `cmd/tianshu/main.go`（补 `migrate` 子命令真正实现）
+
+**Interfaces:**
+- Consumes: `config.Config.DatabaseURL`；spec §6.1 DDL
+- Produces:
+  ```go
+  package store
+  func Open(ctx context.Context, dsn string) (*pgxpool.Pool, error)
+  func Migrate(ctx context.Context, pool *pgxpool.Pool) error   // 使用 embed.FS 中的 migrations/*.sql
+  ```
+  ```go
+  package testsupport
+  func NewTestDB(t *testing.T) *pgxpool.Pool  // 建独立 schema 并设为 search_path，测试结束自动 drop
+  ```
+  迁移记录表：`schema_migrations(version TEXT PRIMARY KEY, checksum TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`。
+
+- [ ] **Step 1: 写失败的测试**
+
+`internal/store/migrate_test.go`：
+
+```go
+func TestMigrate_CreatesAuthTables(t *testing.T) {
+    pool := testsupport.NewTestDB(t)
+    if err := Migrate(context.Background(), pool); err != nil { t.Fatal(err) }
+    // 断言 information_schema.tables 中存在 users, sessions, auth_challenges,
+    // user_passkeys, user_recovery_codes, mcp_tokens, audit_logs, schema_migrations
+}
+func TestMigrate_Idempotent(t *testing.T) {
+    // 连续调用 Migrate 两次不得报错，且 schema_migrations 行数不变
+}
+func TestMigrate_ChecksumMismatchFails(t *testing.T) {
+    // 改写某个已应用版本的 checksum → Migrate 返回错误，错误信息含 "checksum"
+}
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `source .toolchain/env.sh && go test ./internal/store/`
+Expected: FAIL —— `undefined: testsupport.NewTestDB` / `undefined: Migrate`
+
+- [ ] **Step 3: 实现 `internal/testsupport/postgres.go`**
+
+`NewTestDB` 行为：从环境变量 `DATABASE_URL` 读取（缺省 `postgres://tianshu:tianshu@127.0.0.1:5432/tianshu`）；若不可连接则 `t.Skip("需要 PostgreSQL")`；连接后 `CREATE SCHEMA tianshu_test_<pid>_<unixnano>`；把该 schema 放进连接的 `search_path`（`pgxpool` 的 `AfterConnect` 里执行 `SET search_path TO <schema>, public`）；`t.Cleanup` 里 `DROP SCHEMA ... CASCADE` 并关闭 pool。
+
+**注意**：`schema_migrations`、`vector`、`pg_trgm` 扩展安装在 `public` schema 下（扩展是全库级的），因此 `search_path` 里必须保留 `public`。
+
+- [ ] **Step 4: 实现 `internal/store/store.go` 与 `internal/store/migrate.go`**
+
+`Open`：pgxpool，连接池默认 `MaxConns = 10`，`ping` 一次确认连通。
+
+`Migrate`：
+1. `//go:embed ../../migrations/*.sql` —— 注意 embed 不能用 `..`，因此迁移文件必须放在**可被 embed 的目录内**。**做法**：把 SQL 放在 `internal/store/migrations/*.sql`，并保留 `migrations/` 顶层目录作为**人读副本**不是好方案。**最终决定**：迁移文件只放 `internal/store/migrations/NNNN_*.sql`，仓库顶层不保留 `migrations/` 目录；`Makefile` 的 migrate 目标调用 `go run ./cmd/tianshu migrate`。
+2. 读取全部 `*.sql`，按文件名（`0001_auth.sql` → 版本 `0001_auth`）升序。
+3. 对每个未应用版本：单事务执行 → 校验和（SHA-256 of 文件内容）写入 `schema_migrations` → commit。
+4. 已应用版本若校验和与记录不符 → 返回错误，错误信息含 `checksum` 与版本名。
+5. 整个过程用 `pgxpool` 的 `Acquire`，不要在事务里用 pool（避免死锁）。
+
+- [ ] **Step 5: 写 `internal/store/migrations/0001_auth.sql`**
+
+内容照抄 spec §6.1 的 DDL（`users`、`sessions`、`auth_challenges`、`user_passkeys`、`user_recovery_codes`、`mcp_tokens`、`audit_logs` + 索引），并在文件开头加：
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+-- vector 扩展在 M2 迁移启用，M1 不建
+```
+
+`users` 必须包含 `role`、`is_active`、`failed_login_attempts`、`locked_until`、`must_change_password`、`last_login_at`；`audit_logs` 必须包含 `mcp_token_id`、`ip` 与三个索引。
+
+- [ ] **Step 6: 补 `cmd/tianshu/main.go` 的 `migrate` 子命令**
+
+`migrate`：读配置 → `store.Open` → `store.Migrate` → 打印"已应用 N 个迁移" → 退出码 0；失败打印错误并退出码 1。
+
+- [ ] **Step 7: 运行测试确认通过**
+
+Run: `source .toolchain/env.sh && go test ./internal/store/ && go run ./cmd/tianshu migrate && go run ./cmd/tianshu migrate`
+Expected: 测试 PASS；两次 migrate 分别输出"已应用 1 个迁移"与"已应用 0 个迁移"。
+
+- [ ] **Step 8: 提交**
+
+Run: `git add -A && git commit -m "feat: 数据库连接、迁移执行器与认证审计表迁移"`
+Expected: 提交成功。
+
+---
+
+### Task 3: 迁移 0002（漏洞侧）与 0003（ETL 状态 / 队列 / 设置 / 导出模板）
+
+**Files:**
+- Create: `internal/store/migrations/0002_vulnerabilities.sql`, `internal/store/migrations/0003_etl_settings.sql`
+- Modify: `internal/store/migrate_test.go`
+
+**Interfaces:**
+- Consumes: spec §6.2 / §6.3 / §6.7 / §6.8 DDL
+- Produces: 数据库结构（供 Task 5/12/14 使用）
+
+- [ ] **Step 1: 写失败的测试**
+
+在 `internal/store/migrate_test.go` 追加：
+
+```go
+func TestMigrate_CreatesVulnerabilityTables(t *testing.T) {
+    // 断言表存在：vulnerabilities, vulnerability_sources, affected_products, product_aliases
+    // 断言 vulnerabilities 有列 primary_id(unique), status, is_domestic_only, cvss_v3_score
+    // 断言 vulnerability_sources 上存在唯一约束 (source, source_id)
+}
+func TestMigrate_CreatesEtlAndSettingsTables(t *testing.T) {
+    // 断言表存在：sync_state, sync_runs, embedding_jobs, system_settings, export_templates
+    // 断言 embedding_jobs 有 UNIQUE(vulnerability_id)
+}
+func TestMigrate_NoVectorColumnYet(t *testing.T) {
+    // 断言 vulnerabilities 没有 embedding 列（M2 才建）
+}
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `source .toolchain/env.sh && go test ./internal/store/ -run TestMigrate_CreatesVulnerabilityTables`
+Expected: FAIL —— 表不存在
+
+- [ ] **Step 3: 实现两个迁移文件**
+
+`0002_vulnerabilities.sql` 照抄 spec §6.2 的四张表与索引（含 `idx_vuln_text_trgm`、`idx_affected_product_trgm` 等）。
+
+`0003_etl_settings.sql` 照抄 spec §6.3 的 `sync_state`、`sync_runs`、`embedding_jobs`，spec §6.7 的 `export_templates`，spec §6.8 的 `system_settings`。
+
+**不要**建 `embedding` / `embedding_model` / `embedded_at` 三列（M2 才建）。
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `source .toolchain/env.sh && go test ./internal/store/`
+Expected: 全部 PASS
+
+- [ ] **Step 5: 提交**
+
+Run: `git add -A && git commit -m "feat: 漏洞侧与 ETL/设置表迁移"`
+Expected: 提交成功。
+
+---
+
+### Task 4: 领域模型、primary_id 回退链与字段冲突合并
+
+**Files:**
+- Create: `internal/domain/domain.go`, `internal/domain/ids.go`, `internal/domain/ids_test.go`
+- Create: `internal/etl/merge.go`, `internal/etl/merge_test.go`
+
+**Interfaces:**
+- Consumes: spec §6.4 归一化与合并规则
+- Produces:
+  ```go
+  package domain
+  type Severity string; const (SeverityCritical, SeverityHigh, SeverityMedium, SeverityLow, SeverityUnknown Severity = "critical","high","medium","low","unknown")
+  type Status string;    const (StatusActive, StatusWithdrawn, StatusRejected Status = "active","withdrawn","rejected")
+  type Vulnerability struct {
+      ID string; PrimaryID string; VulnType string; CWEIDs []string
+      Title, Description string; Severity Severity
+      CVSSv3Score *float64; CVSSv3Vector string
+      CVSSv4Score *float64; CVSSv4Vector string
+      PublishedAt, ModifiedAt *time.Time
+      IsDomesticOnly bool; Status Status; RefURLs []string
+  }
+  type AffectedProduct struct {
+      Source, Vendor, Product, ProductDisplay, Ecosystem, CPE string
+      RangeKind string; VersionStart string; VersionStartExclusive bool
+      VersionEnd string; VersionEndInclusive bool; VersionExact string; VersionRangeRaw string
+  }
+  type SourceRecord struct {
+      Source, SourceID string; Raw json.RawMessage
+      Vulnerability Vulnerability; Affected []AffectedProduct; Status Status
+  }
+  func ChoosePrimaryID(candidates []string) string
+  ```
+  ```go
+  package etl
+  func MergeVulnerability(sources []domain.SourceRecord) domain.Vulnerability
+  func MergeAffected(existing, incoming []domain.AffectedProduct) []domain.AffectedProduct
+  ```
+
+- [ ] **Step 1: 写失败的测试**
+
+`internal/domain/ids_test.go`：
+
+```go
+func TestChoosePrimaryID_Priority(t *testing.T) {
+    // {"GHSA-xxxx","CVE-2024-1234"} → "CVE-2024-1234"
+    // {"CNNVD-2024-001","CNVD-2024-002"} → "CNNVD-2024-001"（国内源优先级：CNNVD > CNVD）
+    // {"OSV-2024-1"} → "OSV-2024-1"
+    // {} → ""
+}
+func TestChoosePrimaryID_Empty(t *testing.T) { /* []string{} → "" */ }
+```
+
+`internal/etl/merge_test.go`：
+
+```go
+func TestMergeVulnerability_TitlePriority(t *testing.T) {
+    // existing.Title="旧标题"，incoming.Title="" → 结果保留 "旧标题"
+    // existing.Title=""，incoming.Title="新标题" → 结果 "新标题"
+}
+func TestMergeVulnerability_CVSSPrefersNVD(t *testing.T) {
+    // 两次合并，NVD 来源的分数胜出；来源顺序由字段 SourcePriority 决定
+}
+func TestMergeVulnerability_PublishedMinModifiedMax(t *testing.T) {
+    // published_at 取最早、modified_at 取最晚
+}
+func TestMergeVulnerability_KeepsStrongerSeverity(t *testing.T) {
+    // severity 取更严重的一个（critical > high > medium > low > unknown）
+}
+func TestMergeAffected_DedupByRange(t *testing.T) {
+    // 相同 (source, vendor, product, version_range_raw) 只保留一条
+}
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `source .toolchain/env.sh && go test ./internal/domain/ ./internal/etl/`
+Expected: FAIL —— `undefined: ChoosePrimaryID`
+
+- [ ] **Step 3: 实现 `internal/domain`**
+
+`domain.go` 放类型定义；`ids.go` 放 `ChoosePrimaryID`：
+
+```go
+func ChoosePrimaryID(candidates []string) string {
+    // 分三档：CVE- 前缀 > CNNVD-/CNVD- 前缀 > 其它（按候选出现顺序取第一个非空）
+}
+```
+
+- [ ] **Step 4: 实现 `internal/etl/merge.go`**
+
+字段冲突规则照抄 spec §6.4：
+- 标题与描述：按源优先级 `cvelistv5 > nvd > cnnvd > osv > avd` 取第一个非空值。`MergeVulnerability` 接收**同一漏洞的所有来源记录**（`[]domain.SourceRecord`），按上述规则合并。
+- CVSS：优先 NVD，缺失用 cvelistV5。
+- `published_at` 取最早、`modified_at` 取最晚。
+- severity 取更严重者。
+- `is_domestic_only`：来源含 cnnvd/cnvd 且无任何 CVE 关联 → true。
+- `status`：任一来源为 withdrawn/rejected 则取更"终态"者（rejected > withdrawn > active）。
+- `MergeAffected(existing, incoming)` 按 `(source, vendor, product, version_range_raw)` 去重合并；`version_range_raw` 为空时用 `version_start|version_end|version_exact` 拼一个稳定键。
+
+- [ ] **Step 5: 运行测试确认通过**
+
+Run: `source .toolchain/env.sh && go test ./internal/domain/ ./internal/etl/`
+Expected: 全部 PASS
+
+- [ ] **Step 6: 提交**
+
+Run: `git add -A && git commit -m "feat: 领域模型、primary_id 回退链与字段冲突合并规则"`
+Expected: 提交成功。
+
+---
+
+### Task 5: SourceAdapter 接口、ETL 管线、幂等入库与记录生命周期
+
+**Files:**
+- Create: `internal/etl/adapter.go`, `internal/etl/pipeline.go`, `internal/etl/store.go`, `internal/etl/pipeline_test.go`
+- Create: `internal/testsupport/postgres.go`（Task 2 已建，本任务复用）
+
+**Interfaces:**
+- Consumes: `domain.SourceRecord`（Task 4）、`search` 无关
+- Produces:
+  ```go
+  package etl
+  type Cursor struct { ETag string; LastModified time.Time; Token string; Extra map[string]string }
+  type Batch struct { Records []domain.SourceRecord; Next Cursor }
+  type Adapter interface {
+      Name() string
+      Fetch(ctx context.Context, cur Cursor) (Batch, error)
+  }
+  type Result struct { Fetched, Upserted, Failed int }
+  type Pipeline struct { /* 依赖注入 */ }
+  func NewPipeline(pool *pgxpool.Pool, adapters []Adapter) *Pipeline
+  func (p *Pipeline) Run(ctx context.Context, source string) (Result, error)
+  func (p *Pipeline) RunAll(ctx context.Context) (map[string]Result, error)
+  ```
+  `store.go` 内部：`upsertRecord(ctx, pool, rec)`，实现幂等、重键、合并、撤回。
+
+- [ ] **Step 1: 写失败的测试**
+
+`internal/etl/pipeline_test.go`：
+
+```go
+type fakeAdapter struct{ batches []Batch; err error; calls int }
+func (f *fakeAdapter) Name() string { return "fake" }
+func (f *fakeAdapter) Fetch(ctx context.Context, cur Cursor) (Batch, error) { f.calls++; ... }
+
+func TestPipeline_UpsertsRecord(t *testing.T) {
+    pool := testsupport.NewTestDB(t)
+    mustMigrate(t, pool)
+    p := etl.NewPipeline(pool, []etl.Adapter{&fakeAdapter{batches: []etl.Batch{{Records: []domain.SourceRecord{rec("fake","F-1","CVE-2024-0001")}}}}}})
+    r, err := p.Run(ctx, "fake")
+    // 断言 r.Fetched==1 && r.Upserted==1
+    // 断言 vulnerabilities 有 1 行、primary_id=="CVE-2024-0001"
+}
+
+func TestPipeline_Idempotent(t *testing.T) {
+    // 同一 adapter 连跑两次 → vulnerabilities 仍 1 行、vulnerability_sources 仍 1 行
+    // 断言 r.Upserted 第二次可为 0 或 1（内容未变不更新），但行数不变
+}
+
+func TestPipeline_RekeyToCVE(t *testing.T) {
+    // 先写 primary_id="GHSA-aaaa"，再写同一漏洞的 CVE 记录
+    // 断言最终只有 1 行 vulnerabilities，primary_id=="CVE-2024-0001"
+    // 断言两条 vulnerability_sources 都挂在这一行
+}
+
+func TestPipeline_MergeTwoRecords(t *testing.T) {
+    // 先写 GHSA-aaaa，再写 CVE-2024-0001（不同 source/source_id）
+    // 断言最终只有 1 行 vulnerabilities，且 vulnerability_sources 有 2 行
+}
+
+func TestPipeline_WithdrawnStatus(t *testing.T) {
+    // 写一条 Status=withdrawn → vulnerabilities.status=='withdrawn'
+    // 再次以 active 同步 → status 仍为 withdrawn（终态不被覆盖）
+}
+
+func TestPipeline_RecordsSyncState(t *testing.T) {
+    // 断言 sync_state 有 'fake' 行、sync_runs 有一行 status='ok' 且 fetched/upserted 正确
+}
+
+func TestPipeline_AdapterErrorDoesNotBlockOthers(t *testing.T) {
+    // 一个 adapter 返回错误，另一个仍成功；RunAll 返回部分结果且不 panic
+}
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `source .toolchain/env.sh && go test ./internal/etl/`
+Expected: FAIL —— `undefined: NewPipeline`
+
+- [ ] **Step 3: 实现 `internal/etl/adapter.go`**
+
+按 Interfaces 里的类型定义。`Cursor` 必须可 JSON 序列化（存在 `sync_state.cursor` JSONB）。
+
+- [ ] **Step 4: 实现 `internal/etl/store.go`（幂等入库）**
+
+核心流程（单条记录）：
+1. 用 `vulnerability_sources` 的 `UNIQUE (source, source_id)` 找现有明细行；存在则取其 `vulnerability_id`。
+2. 计算候选 `primary_id`：本次记录的 `SourceRecord.Vulnerability.PrimaryID` 与该漏洞已有的其它来源的 `primary_id` 候选合并，用 `domain.ChoosePrimaryID` 选。
+3. 若选出的 `primary_id` 与现有行的 `primary_id` 不同 → **重键**：更新 `vulnerabilities.primary_id`。
+4. 若重键后与**另一行**已有同 `primary_id` → **合并**：单事务内把两行的 `vulnerability_sources`、`affected_products`、`embedding_jobs` 改挂到保留行，删除被合并行。
+5. 合并字段用 `etl.MergeVulnerability([]domain.SourceRecord{...})`。
+6. upsert `vulnerability_sources`（`raw` 存 JSONB，`fetched_at` 更新）。
+7. upsert `affected_products`（`ON CONFLICT (vulnerability_id, source, vendor, product, version_range_raw) DO UPDATE`）。
+8. `status` 终态优先：若新记录是 `active` 而库中已是 `withdrawn`/`rejected`，不改回 active。
+9. 若漏洞内容发生变化（比较 `modified_at` 或 raw 哈希）→ 向 `embedding_jobs` 插入/更新待办（`ON CONFLICT (vulnerability_id) DO UPDATE SET status='pending', updated_at=NOW()`）。
+
+`status` 为 `withdrawn`/`rejected` 时同样写入 `vulnerabilities.status`。
+
+- [ ] **Step 5: 实现 `internal/etl/pipeline.go`**
+
+`Run(ctx, source)`：
+1. 找名为 source 的 adapter；找不到 → 返回错误。
+2. 从 `sync_state` 读游标 → `adapter.Fetch` → 逐条 `upsertRecord`。
+3. 更新 `sync_state`（`cursor` = `batch.Next` 的 JSON、`last_success_at`、`last_status='ok'`、`records_total` 累加）。
+4. 写 `sync_runs`（`status='running'` → 完成后 `status='ok'`、`fetched`、`upserted`、`failed`、`finished_at`）。
+5. 适配器报错 → 写 `sync_runs.status='failed'` 与 `last_error`，更新 `sync_state.last_status='failed'`，**返回错误但不 panic**。
+6. `RunAll` 逐个源执行，单源失败不影响其它源（收集结果）。
+
+- [ ] **Step 6: 运行测试确认通过**
+
+Run: `source .toolchain/env.sh && go test ./internal/etl/`
+Expected: 全部 PASS
+
+- [ ] **Step 7: 提交**
+
+Run: `git add -A && git commit -m "feat: SourceAdapter、ETL 管线与幂等入库（含重键/合并/撤回）"`
+Expected: 提交成功。
+
+---
+
+### Task 6: 版本匹配语义
+
+**Files:**
+- Create: `internal/version/match.go`, `internal/version/match_test.go`
+
+**Interfaces:**
+- Consumes: spec §6.5
+- Produces:
+  ```go
+  package version
+  type Kind string
+  const (KindExact Kind = "exact"; KindRange Kind = "range"; KindUnknown Kind = "unknown"; KindNone Kind = "none")
+  func Normalize(v string) string                 // trim、去前导 "v"/"V"
+  func Compare(a, b string) int                    // 点分段比较：数值段按数值、其余按字典序
+  func Match(query string, p domain.AffectedProduct) (Kind, bool)
+  // 返回 (kind, matched)。matched=false 表示"因版本信息不足而无法判定"，调用方应不过滤。
+  ```
+
+- [ ] **Step 1: 写失败的测试**
+
+`internal/version/match_test.go`（表驱动）：
+
+```go
+func TestMatch_Exact(t *testing.T) {
+    // p.VersionExact="1.2.3", query="1.2.3" → (KindExact, true)
+    // p.VersionExact="1.2.3", query="v1.2.3" → (KindExact, true)
+    // p.VersionExact="1.2.3", query="1.2.4" → (KindNone, false)
+}
+func TestMatch_SemverRange(t *testing.T) {
+    // start="1.0.0" end="2.0.0"（end 不含）→ query "1.5.0" 命中、"2.0.0" 不命中、"0.9.0" 不命中
+    // version_end_inclusive=true → query "2.0.0" 命中
+}
+func TestMatch_CPERange(t *testing.T) {
+    // range_kind="cpe"、start="1.2"、end="1.10" → "1.9" 命中、"1.10" 不命中（点分段数值比较）
+}
+func TestMatch_Unknown(t *testing.T) {
+    // query="abc" 或 p.RangeKind=="unknown" → (KindUnknown, false)  ← Review Focus 第 2 条
+}
+func TestNormalize(t *testing.T) {
+    // " v1.2.3 " → "1.2.3"；"1.2.3 " → "1.2.3"
+}
+func TestCompare_PointSegments(t *testing.T) {
+    // Compare("1.10","1.9") > 0；Compare("1.2","1.2.1") < 0
+}
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `source .toolchain/env.sh && go test ./internal/version/`
+Expected: FAIL —— `undefined: Match`
+
+- [ ] **Step 3: 实现 `internal/version/match.go`**
+
+`semver` 区间用 `golang.org/x/mod/semver`：比较前用 `semver.Canonical("v"+v)`；不能 canonical 的（如 `1.2`）退化为点分段比较。`cpe` 区间一律用点分段比较（spec §6.5）。`version_exact` 命中 → `KindExact`。查询版本为空或无法解析 → `KindUnknown, false`。
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `source .toolchain/env.sh && go test ./internal/version/`
+Expected: 全部 PASS
+
+- [ ] **Step 5: 提交**
+
+Run: `git add -A && git commit -m "feat: 版本匹配语义（exact/range/unknown）"`
+Expected: 提交成功。
+
+---
+
+### Task 7: cvelistV5 适配器
+
+**Files:**
+- Create: `internal/etl/adapters/cvelistv5/adapter.go`, `internal/etl/adapters/cvelistv5/adapter_test.go`
+- Create: `internal/etl/adapters/cvelistv5/testdata/cve-2024-0001.json`, `testdata/deltaLog.json`
+
+**Interfaces:**
+- Consumes: `etl.Adapter`、`domain.SourceRecord`
+- Produces:
+  ```go
+  package cvelistv5
+  type Adapter struct { BaseURL string; HTTP *http.Client; UA string }
+  func New(baseURL string, hc *http.Client, ua string) *Adapter
+  func (a *Adapter) Name() string { return "cvelistv5" }
+  func (a *Adapter) Fetch(ctx context.Context, cur etl.Cursor) (etl.Batch, error)
+  ```
+  `BaseURL` 默认 `https://raw.githubusercontent.com/CVEProject/cvelistV5/main`；`Fetch` 先取 `<BaseURL>/deltaLog.json` 与 `<BaseURL>/deltaLog_prev.json`，diff 出变更的 CVE ID，再逐个取 `<BaseURL>/cves/<year>/<4位编号>/<CVE-ID>.json`。
+
+- [ ] **Step 1: 写失败的测试**
+
+`adapter_test.go`：
+
+```go
+func TestFetch_ReadsDeltaAndRecords(t *testing.T) {
+    // httptest.Server 提供 /deltaLog.json、/deltaLog_prev.json 与一条 CVE JSON
+    // 断言 Batch.Records 有 1 条，SourceID=="CVE-2024-0001"，PrimaryID=="CVE-2024-0001"
+    // 断言 Affected 含 vendor/product，且 VersionRangeRaw 非空
+}
+func TestFetch_DeltaDiffSkipsUnchanged(t *testing.T) {
+    // deltaLog 与 deltaLog_prev 内容相同 → 0 条记录
+}
+func TestFetch_CurCursorReusesEtag(t *testing.T) {
+    // 第二次调用带上 Cursor.Token（etag）→ 不再请求 deltaLog（用 304 模拟）
+}
+func TestFetch_ParseSeverityAndCVSS(t *testing.T) {
+    // 断言 CVSSv3Score 与 Severity 解析正确
+}
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `source .toolchain/env.sh && go test ./internal/etl/adapters/cvelistv5/`
+Expected: FAIL —— 包不存在
+
+- [ ] **Step 3: 实现适配器**
+
+`deltaLog.json` 结构：`{"cveItems":[{"cveId":"CVE-2024-0001","datePublished":...,"dateUpdated":...}]}`；`deltaLog_prev.json` 同结构。diff = prev 的 ID 集合 ∪ current 中 `dateUpdated` 比 cursor 记录的时间新的 ID。实现时：把 cursor 的 `LastModified` 作为基准，current 中更新的全取；prev 中的 ID 若不在 current 中则跳过（已被撤回，另由状态字段处理）。
+
+CVE JSON 解析：`cveMetadata.cveId`、`cveMetadata.datePublished/dateUpdated`、`containers.cna.title/descriptions[0].value`、`containers.cna.affected[]`（`vendor`、`product`、`versions[]`（`version`/`lessThan`/`lessThanOrEqual`/`status`））、`containers.cna.metrics[].cvssV3.baseScore/baseSeverity/vectorString`、`containers.cna.problemTypes[].descriptions[].cweId`。同时解析 ADP 容器里的 `affected`（可选，尽力而为）。
+
+受影响产品映射：`versions[]` 中 `status="affected"` 且有 `version` → `version_exact`；有 `lessThan` → `range_kind="semver"`、`version_start=version`、`version_end=lessThan`、`version_end_inclusive=false`；有 `lessThanOrEqual` → `version_end_inclusive=true`。`version_range_raw` 用源原文拼接（如 `>=1.0.0 <2.0.0`）。
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `source .toolchain/env.sh && go test ./internal/etl/adapters/cvelistv5/`
+Expected: 全部 PASS
+
+- [ ] **Step 5: 提交**
+
+Run: `git add -A && git commit -m "feat: cvelistV5 适配器（delta diff + CVE JSON 解析）"`
+Expected: 提交成功。
+
+---
+
+### Task 8: NVD API 2.0 适配器
+
+**Files:**
+- Create: `internal/etl/adapters/nvd/adapter.go`, `internal/etl/adapters/nvd/adapter_test.go`
+
+**Interfaces:**
+- Consumes: `etl.Adapter`
+- Produces:
+  ```go
+  package nvd
+  type Adapter struct { BaseURL string; HTTP *http.Client; APIKey string; UA string }
+  func New(baseURL string, hc *http.Client, apiKey, ua string) *Adapter
+  func (a *Adapter) Name() string { return "nvd" }
+  func (a *Adapter) Fetch(ctx context.Context, cur etl.Cursor) (etl.Batch, error)
+  ```
+  `BaseURL` 默认 `https://services.nvd.nist.gov/rest/json/cves/2.0`；增量用 `lastModStartDate`/`lastModEndDate`，分页用 `startIndex`/`resultsPerPage`（默认 2000）。
+
+- [ ] **Step 1: 写失败的测试**
+
+```go
+func TestFetch_Paginates(t *testing.T) {
+    // httptest.Server 第一次返回 totalResults=3、results 2 条且 startIndex=0
+    // 第二次（startIndex=2）返回 1 条 → 断言共 3 条记录
+}
+func TestFetch_UsesAPIKeyAndUserAgent(t *testing.T) {
+    // 断言请求头含 apiKey 与 UA
+}
+func TestFetch_ParsesCVSSAndCPE(t *testing.T) {
+    // 断言 CVSSv3Score、Severity、Affected 的 vendor/product/cpe 与版本区间
+}
+func TestFetch_UsesCursorWindow(t *testing.T) {
+    // cursor.LastModified 非零 → 断言请求参数含 lastModStartDate
+}
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `source .toolchain/env.sh && go test ./internal/etl/adapters/nvd/`
+Expected: FAIL
+
+- [ ] **Step 3: 实现适配器**
+
+分页循环直到取满 `totalResults`；每条 `vulnerabilities[].cve` 解析 `id`、`published`、`lastModified`、`descriptions`（选 `lang=="en"`）、`metrics.cvssMetricV31`（取第一个有 `baseScore` 的）、`configurations[].nodes[].cpeMatch[]`（含 `criteria` 与 `versionStartIncluding/versionStartExcluding/versionEndIncluding/versionEndExcluding`）→ `range_kind="cpe"`、`cpe=criteria`。
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `source .toolchain/env.sh && go test ./internal/etl/adapters/nvd/`
+Expected: 全部 PASS
+
+- [ ] **Step 5: 提交**
+
+Run: `git add -A && git commit -m "feat: NVD API 2.0 适配器（分页、API Key、CPE 区间）"`
+Expected: 提交成功。
+
+---
+
+### Task 9: OSV 批量包适配器
+
+**Files:**
+- Create: `internal/etl/adapters/osv/adapter.go`, `internal/etl/adapters/osv/adapter_test.go`
+
+**Interfaces:**
+- Consumes: `etl.Adapter`
+- Produces:
+  ```go
+  package osv
+  type Adapter struct { BucketURL string; HTTP *http.Client; Ecosystems []string; UA string }
+  func New(bucketURL string, hc *http.Client, ecosystems []string, ua string) *Adapter
+  func (a *Adapter) Name() string { return "osv" }
+  func (a *Adapter) Fetch(ctx context.Context, cur etl.Cursor) (etl.Batch, error)
+  ```
+  `BucketURL` 默认 `https://storage.googleapis.com/osv-vulnerabilities`；每个生态取 `<BucketURL>/<ecosystem>/all.zip`；`Ecosystems` 来自 `ETL_OSV_ECOSYSTEMS`（默认六生态）。
+
+- [ ] **Step 1: 写失败的测试**
+
+```go
+func TestFetch_ReadsZipEntries(t *testing.T) {
+    // httptest.Server 返回一个内存构造的 zip，内含两个 OSV JSON
+    // 断言两条记录、SourceID 分别为两个 OSV id
+}
+func TestFetch_ParsesAliasesAndAffected(t *testing.T) {
+    // OSV JSON: aliases 含 CVE-2024-0001 → 断言 PrimaryID=="CVE-2024-0001"
+    // affected[].ranges[].events（introduced/fixed）→ 断言受影响产品区间
+}
+func TestFetch_MultipleEcosystems(t *testing.T) {
+    // 两个生态各一个 zip → 断言请求了两次且记录合计 2 条
+}
+func TestFetch_SkipsEmptyEcosystem(t *testing.T) {
+    // 某生态 404 → 跳过该生态，不影响其它生态
+}
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `source .toolchain/env.sh && go test ./internal/etl/adapters/osv/`
+Expected: FAIL
+
+- [ ] **Step 3: 实现适配器**
+
+用 `archive/zip` 读取；每个 entry 是 `{"id","aliases","affected":[{"package":{"ecosystem","name"},"ranges":[{"type":"SEMVER","events":[{"introduced":"0"},{"fixed":"1.2.3"}]}],"versions":["1.0.0"]}],"severity":[{"type":"CVSS_V3","score":"CVSS:3.1/..."}],"published","modified","summary","details","references":[{"url"}]}`。
+
+映射：`id` → SourceID；`aliases` 里的 CVE 参与 `primary_id` 回退；`affected[].package.name` → product，`ecosystem` → ecosystem；`ranges` 的 events 构造 `version_start/version_end/range_kind="semver"`；`versions[]` → `version_exact`（每个版本一条受影响产品）；`severity[].score` 是向量串，需实现 CVSS 向量解析出 baseScore——**做法**：实现一个最小 CVSS v3 向量计算器（`internal/cvss`），基数为 0 的项不参与。
+
+- [ ] **Step 4: 实现 `internal/cvss/parse.go` + 测试**
+
+`func ParseV3Vector(vector string) (score float64, severity string, err error)`：解析 `CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H`，按标准公式计算 base score，映射 severity 字符串（`NONE`→`low`，`LOW`→`medium`，`HIGH`→`high`，`CRITICAL`→`critical`）。测试至少覆盖：全 HIGH 的经典向量 → 9.8；`AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N` → 0.0 且 severity `none`。
+
+- [ ] **Step 5: 运行测试确认通过**
+
+Run: `source .toolchain/env.sh && go test ./internal/cvss/ ./internal/etl/adapters/osv/`
+Expected: 全部 PASS
+
+- [ ] **Step 6: 提交**
+
+Run: `git add -A && git commit -m "feat: OSV 批量包适配器与 CVSS v3 向量解析"`
+Expected: 提交成功。
+
+---
+
+### Task 10: CNNVD XML 适配器与前置条件结论文档
+
+**Files:**
+- Create: `internal/etl/adapters/cnnvd/adapter.go`, `internal/etl/adapters/cnnvd/adapter_test.go`
+- Create: `docs/etl/cnnvd.md`
+
+**Interfaces:**
+- Consumes: `etl.Adapter`
+- Produces:
+  ```go
+  package cnnvd
+  type Adapter struct { BaseURL string; HTTP *http.Client; UA string }
+  func New(baseURL string, hc *http.Client, ua string) *Adapter
+  func (a *Adapter) Name() string { return "cnnvd" }
+  func (a *Adapter) Fetch(ctx context.Context, cur etl.Cursor) (etl.Batch, error)
+  ```
+
+- [ ] **Step 1: 写失败的测试**
+
+```go
+func TestFetch_ParsesXML(t *testing.T) {
+    // httptest.Server 返回一段 CNNVD 风格 XML
+    // 断言 SourceID 为 CNNVD 编号、PrimaryID 走 CNNVD 前缀、Affected 有产品名
+}
+func TestFetch_RecordsDomesticOnly(t *testing.T) {
+    // 无 CVE 关联的 CNNVD 记录 → is_domestic_only 判定由 Task 5 合并逻辑处理；
+    // 本测试只断言记录里没有 CVE 别名
+}
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `source .toolchain/env.sh && go test ./internal/etl/adapters/cnnvd/`
+Expected: FAIL
+
+- [ ] **Step 3: 实现适配器**
+
+用 `encoding/xml` 流式解码，元素名不敏感（用 `xml:"any"` 收集键值）。字段映射：编号 → `CNNVD-YYYY-NNNN`（源原文保留在 `version_range_raw` 同级的 raw 里）；标题、危害等级、影响产品列表（产品名 + 版本）→ 受影响产品（`range_kind="unknown"`、`version_range_raw` 存原文版本串）。
+
+- [ ] **Step 4: 写 `docs/etl/cnnvd.md`**
+
+内容必须包含（这是 PRD 要求的 M1 调研任务）：
+- CNNVD 公开数据的获取方式与**是否需要人工申请/密钥**的结论；
+- 若不可自动获取，明确降级方案（半自动导入：管理员上传 XML 文件，CLI `tianshu import cnnvd <file>`）；
+- 字段映射表（源字段 → 天枢字段）。
+
+- [ ] **Step 5: 运行测试确认通过**
+
+Run: `source .toolchain/env.sh && go test ./internal/etl/adapters/cnnvd/`
+Expected: 全部 PASS
+
+- [ ] **Step 6: 提交**
+
+Run: `git add -A && git commit -m "feat: CNNVD XML 适配器与数据获取前置条件结论文档"`
+Expected: 提交成功。
+
+---
+
+### Task 11: 别名映射（派生 + 人工种子）
+
+**Files:**
+- Create: `internal/etl/aliases.go`, `internal/etl/aliases_test.go`
+- Create: `internal/etl/seed/aliases.json`
+
+**Interfaces:**
+- Consumes: `domain.AffectedProduct`
+- Produces:
+  ```go
+  package etl
+  type Alias struct { AliasNorm, Vendor, Product, AliasDisplay, Source string }
+  func NormalizeAlias(s string) string   // lower、去空白与常见分隔符（- _ . / 空格）
+  func DeriveAliases(products []domain.AffectedProduct) []Alias
+  func LoadSeedAliases(fsys fs.FS, path string) ([]Alias, error)
+  ```
+  `Source` 取值：`seed` | `curated` | `derived_cpe` | `derived_domestic`。
+
+- [ ] **Step 1: 写失败的测试**
+
+```go
+func TestNormalizeAlias(t *testing.T) {
+    // "Node.js" → "nodejs"；"Open SSL" → "openssl"；"  Django  " → "django"
+}
+func TestDeriveAliases_FromProducts(t *testing.T) {
+    // product="nginx" vendor="f5" → AliasNorm "nginx"、Source "derived_cpe"
+    // product="WordPress"（国内源）→ Source "derived_domestic"
+}
+func TestLoadSeedAliases(t *testing.T) {
+    // 从 testdata 读取，断言至少包含 ("nodejs"→"node") 这类映射
+}
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `source .toolchain/env.sh && go test ./internal/etl/ -run TestNormalizeAlias`
+Expected: FAIL
+
+- [ ] **Step 3: 实现 `internal/etl/aliases.go` 与种子文件**
+
+种子 `internal/etl/seed/aliases.json` 用 JSON 数组，至少包含这些常见映射（vendor/product 用归一化小写）：
+
+```json
+[
+  {"alias":"nodejs","vendor":"nodejs","product":"node"},
+  {"alias":"node","vendor":"nodejs","product":"node"},
+  {"alias":"openssl","vendor":"openssl","product":"openssl"},
+  {"alias":"nginx","vendor":"f5","product":"nginx"},
+  {"alias":"apache","vendor":"apache","product":"httpd"},
+  {"alias":"django","vendor":"django","product":"django"},
+  {"alias":"flask","vendor":"pallets","product":"flask"},
+  {"alias":"requests","vendor":"psf","product":"requests"},
+  {"alias":"laravel","vendor":"laravel","product":"laravel"},
+  {"alias":"spring","vendor":"vmware","product":"spring_framework"},
+  {"alias":"springboot","vendor":"vmware","product":"spring_boot"},
+  {"alias":"tomcat","vendor":"apache","product":"tomcat"},
+  {"alias":"mysql","vendor":"oracle","product":"mysql"},
+  {"alias":"postgres","vendor":"postgresql","product":"postgresql"},
+  {"alias":"redis","vendor":"redis","product":"redis"},
+  {"alias":"vue","vendor":"vuejs","product":"vue"},
+  {"alias":"react","vendor":"facebook","product":"react"}
+]
+```
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `source .toolchain/env.sh && go test ./internal/etl/`
+Expected: 全部 PASS
+
+- [ ] **Step 5: 提交**
+
+Run: `git add -A && git commit -m "feat: 产品别名归一化、派生与人工种子"`
+Expected: 提交成功。
+
+---
+
+### Task 12: 纯工程检索服务
+
+**Files:**
+- Create: `internal/search/service.go`, `internal/search/service_test.go`, `internal/search/bench_test.go`
+- Modify: `internal/etl/aliases.go`（若需导出 `Lookup` 辅助函数）
+
+**Interfaces:**
+- Consumes: `domain`、`version`、`internal/etl` 的别名表
+- Produces:
+  ```go
+  package search
+  type Query struct {
+      SoftwareName string; Version string; Keyword string
+      Sort string; Page, PageSize int; IncludeWithdrawn bool
+  }
+  type Item struct {
+      PrimaryID string; Title string; Severity string
+      CVSSV3Score *float64; PublishedAt *time.Time; Status string
+      VersionMatch string; SourceIDs []string; Description string
+  }
+  type Result struct {
+      Items []Item; Total int64; Page, PageSize int
+      EnhancementStatus string; Degraded bool; DegradedReason string
+  }
+  type Service struct{}
+  func New(pool *pgxpool.Pool) *Service
+  func (s *Service) Search(ctx context.Context, q Query) (Result, error)
+  func (s *Service) Get(ctx context.Context, id string) (Item, bool, error)
+  ```
+  排序：`cvss`（默认，`cvss_v3_score DESC NULLS LAST, published_at DESC`）、`published_desc`、`published_asc`、`type`。分页 `page` 默认 1，`page_size` 默认 20、最大 100。
+
+- [ ] **Step 1: 写失败的测试**
+
+`service_test.go`（集成测试，用 testsupport 独立 schema）：
+
+```go
+func TestSearch_BySoftwareNameAndVersion(t *testing.T) {
+    // 种子数据：nginx 1.0-1.9 受影响、nginx 2.0 不受影响
+    // 查 software_name="nginx", version="1.5" → 命中，VersionMatch=="range"
+}
+func TestSearch_UnknownVersionDoesNotFilter(t *testing.T) {
+    // version="abc" → 仍返回该产品记录，VersionMatch=="unknown"   ← Review Focus 第 2 条
+}
+func TestSearch_EmptyQueryReturnsError(t *testing.T) {
+    // software_name 与 keyword 都空 → 返回错误，不得 panic   ← Review Focus 第 1 条
+}
+func TestSearch_ExcludesWithdrawnByDefault(t *testing.T) {
+    // status=withdrawn 的记录默认不返回；IncludeWithdrawn=true 时返回且 Item.Status 标注
+}
+func TestSearch_SortsByCVSS(t *testing.T) {
+    // 三条不同分数 → 顺序按分数降序，分数为空的排最后
+}
+func TestSearch_Pagination(t *testing.T) {
+    // 30 条数据、page_size=10 → page 1/2/3 各 10 条，Total==30
+}
+func TestGet_ByPrimaryID(t *testing.T) {
+    // 存在 → 返回 Item；不存在 → (Item{}, false, nil)
+}
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `source .toolchain/env.sh && go test ./internal/search/`
+Expected: FAIL —— `undefined: New`
+
+- [ ] **Step 3: 实现 `internal/search/service.go`**
+
+检索流程（照抄 spec §11 结构化检索）：
+1. `software_name` 归一化 → 查 `product_aliases`（`alias_norm = $1` 精确，再用 `similarity(alias_norm,$1) > 0.3` trigram）得候选 `(vendor, product)`；未命中则直接对 `affected_products.product` 做 trigram 相似度（阈值 0.3）。
+2. 有候选时按 `(vendor, product)` 过滤 `affected_products`，取 `vulnerability_id` 集合。
+3. 版本过滤在**应用层**做（因为要区分 exact/range/unknown）：对每个候选漏洞的受影响产品逐条 `version.Match`；`KindNone`（明确不匹配）排除该漏洞；`KindUnknown` 保留并标注 unknown。
+4. `keyword` 走 `vulnerabilities` 的 trigram 索引：`similarity((coalesce(title,'')||' '||coalesce(description,'')), $kw) > 0.15`。
+5. `status` 过滤：默认 `status='active'`；`IncludeWithdrawn` 时不过滤。
+6. 排序 + 分页（SQL 里 `ORDER BY` + `LIMIT/OFFSET`，`Total` 另查一次 `COUNT(*)`）。
+7. 结果 `Items` 从 `vulnerabilities` + `vulnerability_sources` 聚合；`SourceIDs` 为该漏洞所有来源 ID。
+8. `EnhancementStatus` 固定 `"none"`；`Degraded=false`；`DegradedReason=""`（M2 才引入向量增强）。
+
+**版本过滤必须保证"未知版本不过滤"**：`version.Match` 返回 `(KindUnknown, false)` 时保留该漏洞。
+
+- [ ] **Step 4: 实现 `internal/search/bench_test.go`**
+
+```go
+func TestSearchP95(t *testing.T) {
+    // 需要环境变量 TIANSHU_BENCH=1 才运行（否则 Skip）
+    // 造 1000 条漏洞 + 100 个别名，循环 200 次查询，统计 P95
+    // 断言 P95 <= 500ms
+}
+```
+
+- [ ] **Step 5: 运行测试确认通过**
+
+Run: `source .toolchain/env.sh && go test ./internal/search/ && TIANSHU_BENCH=1 go test ./internal/search/ -run TestSearchP95 -v`
+Expected: 全部 PASS；P95 断言通过（若本机较慢，只允许通过调优查询或索引达成，不得放宽 500ms 阈值）。
+
+- [ ] **Step 6: 提交**
+
+Run: `git add -A && git commit -m "feat: 纯工程检索服务（别名+trgm+版本区间+排序分页）"`
+Expected: 提交成功。
+
+---
+
+### Task 13: 认证基础——密码、会话、限流、setup、用户管理、审计
+
+**Files:**
+- Create: `internal/auth/password.go`, `internal/auth/password_test.go`
+- Create: `internal/auth/session.go`, `internal/auth/session_test.go`
+- Create: `internal/auth/ratelimit.go`, `internal/auth/ratelimit_test.go`
+- Create: `internal/audit/recorder.go`, `internal/audit/recorder_test.go`
+- Create: `internal/api/middleware.go`, `internal/api/handlers_auth.go`, `internal/api/handlers_users.go`
+- Create: `internal/api/api_test.go`
+- Modify: `cmd/tianshu/main.go`（`serve` 子命令装配 router）
+
+**Interfaces:**
+- Consumes: `config.Config`、`store` 迁移、`audit`
+- Produces:
+  ```go
+  package auth
+  func HashPassword(pw string) (string, error)      // Argon2id, m=64MB, t=3, p=4，编码为 $argon2id$v=19$m=65536,t=3,p=4$<b64salt>$<b64hash>
+  func VerifyPassword(encoded, pw string) bool
+  type Session struct { ID uuid.UUID; UserID uuid.UUID; AuthLevel string; ExpiresAt time.Time }
+  type SessionManager struct{}
+  func NewSessionManager(pool *pgxpool.Pool, ttl time.Duration) *SessionManager
+  func (m *SessionManager) Create(ctx context.Context, userID uuid.UUID, level, ip, ua string) (string, error)  // 返回明文 cookie token
+  func (m *SessionManager) Resolve(ctx context.Context, token string) (*Session, error)
+  func (m *SessionManager) Revoke(ctx context.Context, id uuid.UUID) error
+  func (m *SessionManager) RevokeAllForUser(ctx context.Context, userID uuid.UUID) error
+  ```
+  ```go
+  package audit
+  type Event struct { UserID *uuid.UUID; MCPTokenID *uuid.UUID; Action string; Detail map[string]any; IP string }
+  type Recorder struct{}
+  func New(pool *pgxpool.Pool) *Recorder
+  func (r *Recorder) Write(ctx context.Context, e Event) error
+  ```
+  ```go
+  package api
+  func NewRouter(deps Deps) *gin.Engine
+  type Deps struct { Pool *pgxpool.Pool; Cfg *config.Config; Sessions *auth.SessionManager; Audit *audit.Recorder }
+  ```
+  REST 路径（照抄 spec §9）：`POST /api/v1/setup`、`POST /api/v1/auth/login`、`POST /api/v1/auth/logout`、`GET /api/v1/auth/me`、`GET /api/v1/users`、`POST /api/v1/users`、`PATCH /api/v1/users/{id}`。
+
+- [ ] **Step 1: 写失败的测试**
+
+`internal/auth/password_test.go`：
+
+```go
+func TestHashPassword_Verify(t *testing.T) {
+    h, _ := auth.HashPassword("s3cret")
+    // VerifyPassword(h,"s3cret") == true；VerifyPassword(h,"wrong") == false
+    // 断言 h 以 "$argon2id$" 开头，且两次 hash 不同（随机 salt）
+}
+```
+
+`internal/auth/ratelimit_test.go`：账号 5 次失败锁定 15 分钟；IP 维度 1 小时 20 次；成功登录清零。
+
+`internal/audit/recorder_test.go`：写入一条事件 → `audit_logs` 有对应行，`detail` 为 JSONB。
+
+`internal/api/api_test.go`（集成）：
+
+```go
+func TestSetupAndLoginFlow(t *testing.T) {
+    // POST /api/v1/setup 带正确 bootstrap token → 201，创建 admin
+    // 缺 token → 403
+    // POST /api/v1/auth/login 正确密码 → 200 + Set-Cookie tianshu_session
+    // GET /api/v1/auth/me 带 cookie → 200 且 username 正确
+    // POST /api/v1/auth/logout → 之后 /auth/me → 401
+}
+func TestLoginRateLimitLocks(t *testing.T) {
+    // 连续 5 次错误密码 → 第 6 次即使密码正确也 429/423
+}
+func TestSetupOnlyOnce(t *testing.T) {
+    // 已有用户后再 POST /setup → 409
+}
+func TestAdminOnlyForUsersAPI(t *testing.T) {
+    // 普通用户调 GET /api/v1/users → 403
+}
+func TestCSRFHeaderRequired(t *testing.T) {
+    // 带 cookie 但缺 X-TianShu-Request → 403
+}
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `source .toolchain/env.sh && go test ./internal/auth/ ./internal/audit/ ./internal/api/`
+Expected: FAIL
+
+- [ ] **Step 3: 实现 `internal/auth/password.go`**
+
+用 `golang.org/x/crypto/argon2`：`time=3, memory=64*1024, threads=4, keyLen=32, saltLen=16`。编码格式 `$argon2id$v=19$m=65536,t=3,p=4$<base64 salt>$<base64 hash>`。`VerifyPassword` 解析失败返回 false。
+
+- [ ] **Step 4: 实现 `internal/auth/session.go` 与 `internal/auth/ratelimit.go`**
+
+会话：明文 token = 32 字节随机（base64url）；库存 `SHA-256(token)` 的 hex；`expires_at = now + TTL`；`Resolve` 查未撤销且未过期行，返回 `Session`。限流：账号维度读 `users.failed_login_attempts` 与 `locked_until`；IP 维度用 `audit_logs` 里 `action='auth.login'` 且 `ip=?` 的失败记录计数（最近 1 小时）。
+
+- [ ] **Step 5: 实现 `internal/audit/recorder.go`**
+
+`Write` 插入 `audit_logs`（`user_id`、`mcp_token_id`、`action`、`detail`、`ip`）。`action` 常量在 `internal/audit` 里定义成常量（`ActionLogin = "auth.login"` 等），至少覆盖 spec §7 列出的全部取值 + `user.password_reset`、`settings.update`、`settings.test`、`etl.record_*`。
+
+- [ ] **Step 6: 实现 `internal/api`**
+
+- `middleware.go`：`SessionMiddleware`（读 `tianshu_session` cookie → `Resolve` → 注入 `*auth.Session` 与 `*domain/user`）；`RequireAdmin`；`CSRF`（写方法要求 `Origin` 或 `Referer` 等于 `cfg.PublicOrigin`，且带 `X-TianShu-Request: 1`）。
+- `handlers_auth.go`：
+  - `POST /setup`：仅当 `users` 为空；必须带 `X-Setup-Token` 头或 body 字段 `bootstrap_token`，与 `cfg.SetupToken` 比对（未配置时读环境生成或拒绝）；成功创建首个 admin（role=admin），写审计 `auth.login` 不写，写 `user.create`。
+  - `POST /auth/login`：查用户（不存在或密码错 → 统一 401 + 写审计 `auth.login` detail{failed:true}）；成功 → 写 `users.last_login_at`、清零失败计数、创建会话（`auth_level="password"`）、写 cookie `tianshu_session`（`HttpOnly`、`SameSite=Lax`、`Path=/`、`Secure` 取 `cfg.SessionCookieSecure`、`MaxAge` = TTL）、写审计 `auth.login`。
+  - `POST /auth/logout`：撤销当前会话。
+  - `GET /auth/me`：返回 `{id, username, display_name, email, role, must_change_password, otp_enabled}`。
+- `handlers_users.go`：`GET /users`（admin）、`POST /users`（admin，body `{username, password, display_name, email, role}`，密码强度 ≥8 位）、`PATCH /users/{id}`（admin，可改 `display_name`/`email`/`role`/`is_active`；禁用时撤销其全部会话）。
+- 错误体统一 `{"error":{"code":"...","message":"..."}}`。
+
+- [ ] **Step 7: 实现 `cmd/tianshu/main.go` 的 serve 装配**
+
+`serve`：`config.Load()` → `store.Open` → `store.Migrate` → 构造 `SessionManager`、`audit.Recorder` → `api.NewRouter` → `http.Server{Addr: cfg.BindAddr}` + 优雅退出（SIGINT/SIGTERM）。当前 `/api/v1/vulnerabilities/search` 可返回 501（Task 14 再接）。
+
+- [ ] **Step 8: 运行测试确认通过**
+
+Run: `source .toolchain/env.sh && go test ./internal/auth/ ./internal/audit/ ./internal/api/ && go build ./...`
+Expected: 全部 PASS
+
+- [ ] **Step 9: 提交**
+
+Run: `git add -A && git commit -m "feat: 认证基础——Argon2id 密码、会话、限流、setup 与用户管理"`
+Expected: 提交成功。
+
+---
+
+### Task 14: 系统设置服务（secret 加密、缓存、代理客户端工厂）
+
+**Files:**
+- Create: `internal/settings/settings.go`, `internal/settings/settings_test.go`
+- Create: `internal/settings/proxy.go`, `internal/settings/proxy_test.go`
+
+**Interfaces:**
+- Consumes: `system_settings` 表（Task 3）
+- Produces:
+  ```go
+  package settings
+  const (
+      KeyEmbeddingBaseURL = "embedding.base_url"
+      KeyEmbeddingAPIKey  = "embedding.api_key"
+      KeyEmbeddingModel   = "embedding.model"
+      KeyEmbeddingDim     = "embedding.dim"
+      KeyEmbeddingTimeout = "embedding.timeout"
+      KeyRerankBaseURL = "rerank.base_url"
+      KeyRerankAPIKey  = "rerank.api_key"
+      KeyRerankModel   = "rerank.model"
+      KeyRerankTimeout = "rerank.timeout"
+      KeyAIProxy = "ai.proxy"
+      KeyETLSyncInterval = "etl.sync_interval"
+      KeyETLUserAgent = "etl.user_agent"
+      KeyETLProxy = "etl.proxy"
+      KeyETLAVDEnabled = "etl.avd_enabled"
+      KeyETLAVDCrawlInterval = "etl.avd_crawl_interval"
+  )
+  type Service struct{}
+  func New(pool *pgxpool.Pool, encKey []byte) *Service
+  func (s *Service) Get(ctx context.Context, key string) (any, bool, error)   // 返回值 + 是否存在
+  func (s *Service) Set(ctx context.Context, key string, val any, secret bool, by *uuid.UUID) error
+  func (s *Service) All(ctx context.Context) (map[string]any, error)            // secret 只回 configured/hint
+  func (s *Service) Invalidate()
+  func (s *Service) Effective(ctx context.Context, key string, envDefault string) (string, error) // 设置优先，回落环境变量
+  ```
+  ```go
+  package settings
+  func NewHTTPClient(proxyURL string, timeout time.Duration) (*http.Client, error)
+  ```
+  `NewHTTPClient` 支持 `http/https/socks5/socks5h` 代理 scheme（`http.Transport.Proxy`），proxyURL 为空返回直连 client；非法 scheme 返回错误。
+
+- [ ] **Step 1: 写失败的测试**
+
+```go
+func TestSetGet_SecretEncrypted(t *testing.T) {
+    // Set(KeyEmbeddingAPIKey,"sk-abc",secret=true) → 库中 value 不是明文 "sk-abc"
+    // Get 返回 "sk-abc"；All 返回 map 里该键为 {"configured":true,"hint":"...abc"}
+}
+func TestSetGet_PlainValue(t *testing.T) {
+    // embedding.model → 库中明文 JSON，Get 返回 "bge-m3"
+}
+func TestEffective_FallsBackToEnvDefault(t *testing.T) {
+    // 无设置 → 返回 envDefault；有设置 → 返回设置值
+}
+func TestInvalidate_ForcesReread(t *testing.T) {
+    // 直接改库后不 Invalidate → Get 仍返回缓存值；Invalidate 后返回新值
+}
+func TestNewHTTPClient_ProxySchemes(t *testing.T) {
+    // "socks5://127.0.0.1:1080" → 无错误；"ftp://x" → 错误；"" → 无错误且直连
+}
+func TestNewHTTPClient_UsesProxy(t *testing.T) {
+    // 起一个 httptest.Server 作为"代理"，断言请求经过它（Transport.Proxy 返回非 nil）
+}
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `source .toolchain/env.sh && go test ./internal/settings/`
+Expected: FAIL
+
+- [ ] **Step 3: 实现 `internal/settings/settings.go`**
+
+secret 加密用 AES-GCM（复用 `OTP_ENCRYPTION_KEY`，32 字节）；密文存 `{"enc":true,"data":"<base64>"}`。`Set` 写 `updated_by`、`updated_at`，并 `Invalidate()`。缓存：进程内 `map[string]cachedValue` + 30s TTL。
+
+- [ ] **Step 4: 实现 `internal/settings/proxy.go`**
+
+```go
+func NewHTTPClient(proxyURL string, timeout time.Duration) (*http.Client, error) {
+    tr := http.DefaultTransport.(*http.Transport).Clone()
+    if proxyURL != "" {
+        u, err := url.Parse(proxyURL)
+        if err != nil { return nil, err }
+        switch u.Scheme {
+        case "http", "https", "socks5", "socks5h":
+            tr.Proxy = http.ProxyURL(u)
+        default:
+            return nil, fmt.Errorf("不支持的代理协议 %q", u.Scheme)
+        }
+    }
+    return &http.Client{Transport: tr, Timeout: timeout}, nil
+}
+```
+
+- [ ] **Step 5: 运行测试确认通过**
+
+Run: `source .toolchain/env.sh && go test ./internal/settings/`
+Expected: 全部 PASS
+
+- [ ] **Step 6: 提交**
+
+Run: `git add -A && git commit -m "feat: 系统设置服务（secret 加密、缓存）与代理感知 HTTP 客户端"`
+Expected: 提交成功。
+
+---
+
+### Task 15: MCP 服务——JSON-RPC 核心、HTTP 传输、discover、tools、Bearer 认证
+
+**Files:**
+- Create: `internal/mcp/jsonrpc.go`, `internal/mcp/jsonrpc_test.go`
+- Create: `internal/mcp/transport.go`, `internal/mcp/transport_test.go`
+- Create: `internal/mcp/auth.go`, `internal/mcp/auth_test.go`
+- Create: `internal/mcp/tools.go`, `internal/mcp/tools_test.go`
+- Create: `internal/mcp/meta.go`
+- Create: `internal/api/handlers_search.go`（REST 检索，复用 `search.Service`）
+- Modify: `cmd/tianshu/main.go`（挂 `/mcp`）
+
+**Interfaces:**
+- Consumes: `search.Service`、`audit.Recorder`、`mcp_tokens` 表
+- Produces:
+  ```go
+  package mcp
+  const ProtocolVersion = "2026-07-28"
+  type Request struct { JSONRPC string; ID json.RawMessage; Method string; Params json.RawMessage }
+  type RPCError struct { Code int; Message string; Data any }
+  type Response struct { JSONRPC string; ID json.RawMessage; Result any; Error *RPCError }
+  type Deps struct {
+      Search *search.Service
+      Tokens TokenVerifier
+      Audit *audit.Recorder
+      ServerName, ServerVersion string
+      AllowedOrigins []string
+  }
+  type TokenVerifier interface {
+      Verify(ctx context.Context, token string) (*TokenInfo, error)   // 错误时返回 ErrInvalidToken
+  }
+  type TokenInfo struct { ID uuid.UUID; Name string; CreatedBy uuid.UUID }
+  var ErrInvalidToken = errors.New("invalid token")
+  func HandleJSONRPC(ctx context.Context, req Request, deps Deps) (*Response, error)
+  type Handler struct{ Deps Deps }
+  func NewHandler(deps Deps) *Handler
+  func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request)
+  ```
+  错误码常量：`CodeParse=-32700`、`CodeInvalidRequest=-32600`、`CodeMethodNotFound=-32601`、`CodeInvalidParams=-32602`、`CodeInternal=-32603`、`CodeHeaderMismatch=-32020`、`CodeUnsupportedProtocolVersion=-32022`。
+
+- [ ] **Step 1: 写失败的测试**
+
+`internal/mcp/transport_test.go`（表驱动，用 `httptest`）：
+
+```go
+func TestServeHTTP_MethodNotAllowed(t *testing.T) {
+    // GET /mcp → 405，且响应头 Allow 包含 POST
+}
+func TestServeHTTP_RequiresMcpMethodHeader(t *testing.T) {
+    // POST 缺 Mcp-Method → 400，body error.code == -32600
+}
+func TestServeHTTP_HeaderMismatch(t *testing.T) {
+    // Mcp-Method 头与 body method 不一致 → 400，code == -32020，message 含 "Mcp-Method"  ← Review Focus 第 4 条
+}
+func TestServeHTTP_NameMismatchOnToolsCall(t *testing.T) {
+    // body method=tools/call 但 Mcp-Name 缺失或不等 → 400，code == -32020
+}
+func TestServeHTTP_ProtocolVersionMismatch(t *testing.T) {
+    // 头 MCP-Protocol-Version 与 body _meta.io.modelcontextprotocol/protocolVersion 不一致
+    // → 400，code == -32022，data.supported == ["2026-07-28"]
+}
+func TestServeHTTP_UnsupportedProtocolVersion(t *testing.T) {
+    // 版本 "1999-01-01" → 400，code == -32022
+}
+func TestServeHTTP_UnknownMethodReturns404(t *testing.T) {
+    // body method="foo/bar" → HTTP 404，JSON-RPC code == -32601
+}
+func TestServeHTTP_BadOrigin(t *testing.T) {
+    // Origin 头存在且不在白名单 → 403
+}
+func TestServeHTTP_NotificationReturns202(t *testing.T) {
+    // body 无 id（通知） → 202 且无 body
+}
+func TestServeHTTP_BodyTooLarge(t *testing.T) {
+    // 1 MiB+ 的 body → 413
+}
+func TestServeHTTP_Unauthorized(t *testing.T) {
+    // 缺 Authorization → 401，响应头 WWW-Authenticate == `Bearer realm="tianshu", error="invalid_token"`，且不含 resource_metadata  ← Review Focus 第 5 条
+}
+```
+
+`internal/mcp/jsonrpc_test.go`：
+
+```go
+func TestHandleJSONRPC_Discover(t *testing.T) {
+    // result.resultType == "complete"
+    // result.supportedVersions == ["2026-07-28"]
+    // result.capabilities 含 tools
+    // result._meta["io.modelcontextprotocol/serverInfo"].name == "tianshu"
+}
+func TestHandleJSONRPC_ToolsList(t *testing.T) {
+    // 两个工具：search_vulnerabilities、get_vulnerability
+    // 每个工具的 inputSchema 是非 null 的 JSON Schema object
+}
+func TestHandleJSONRPC_ToolsCall(t *testing.T) {
+    // 返回 result.resultType=="complete"、content 含一段 TextContent(JSON)、structuredContent 存在
+    // result._meta 含 com.tianshu/enhancement-status / degraded / degraded-reason / transport
+}
+func TestHandleJSONRPC_ToolsCallInvalidParams(t *testing.T) {
+    // 缺必填参数 → code == -32602
+}
+func TestHandleJSONRPC_InitializeReturnsUnsupportedVersion(t *testing.T) {
+    // method="initialize" → 错误消息里必须写明支持的协议版本 "2026-07-28"（spec 版本兼容要求）
+}
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `source .toolchain/env.sh && go test ./internal/mcp/`
+Expected: FAIL
+
+- [ ] **Step 3: 实现 `internal/mcp/jsonrpc.go`**
+
+`HandleJSONRPC` 分发：`server/discover`、`tools/list`、`tools/call`；其余方法 → `-32601`（HTTP 层再映射成 404）。所有成功结果都带 `resultType: "complete"` 与 `_meta`（含 `io.modelcontextprotocol/serverInfo` 与 `com.tianshu/*`）。请求必须带 `_meta` 的 `io.modelcontextprotocol/protocolVersion` 与 `clientCapabilities`，缺失 → `-32602` + HTTP 400。
+
+`tools/call` 的 `structuredContent` 必须符合 `outputSchema`；同时按规范在 `content` 里放一份序列化 JSON 的 TextContent。
+
+- [ ] **Step 4: 实现 `internal/mcp/meta.go`**
+
+```go
+func ServerMeta(name, version string) map[string]any   // io.modelcontextprotocol/serverInfo
+func EnhancementMeta(status string, degraded bool, reason string) map[string]any
+// com.tianshu/enhancement-status, com.tianshu/degraded, com.tianshu/degraded-reason, com.tianshu/transport="streamable_http/2026-07-28"
+```
+
+- [ ] **Step 5: 实现 `internal/mcp/transport.go`**
+
+顺序（**必须**按此顺序，否则状态码不对）：
+1. 方法不是 POST → 405 + `Allow: POST`。
+2. `Content-Length` 或读取上限超过 1 MiB → 413。
+3. 认证：解析 `Authorization: Bearer <token>`；缺失或校验失败 → 401 + `WWW-Authenticate`（不带 `resource_metadata`）。
+4. Origin 头存在且不在白名单 → 403。
+5. 解析 body 为 JSON；解析失败 → 400 + `-32700`。
+6. 校验 `Mcp-Method` 头存在且等于 body 的 `method` → 否则 400 + `-32020`（data 指明哪个头）。
+7. `tools/call`/`resources/read`/`prompts/get` 必须有 `Mcp-Name` 头且等于 body 的 `params.name` → 否则 400 + `-32020`。
+8. `MCP-Protocol-Version` 头（若存在）必须等于 body `_meta["io.modelcontextprotocol/protocolVersion"]`；不一致 → 400 + `-32022`（`data:{"supported":["2026-07-28"],"requested":...}`）。若 body 版本不受支持 → 同样 400 + `-32022`。
+9. 若是通知（无 `id`）→ 202 且无 body。
+10. 调 `HandleJSONRPC`；返回 JSON 响应。`resultType` 缺失视为 `"complete"`。
+
+**注意**：`Mcp-Method`/`Mcp-Name` 的值比较需容忍 `=?base64?...?=` 哨兵形式（先按规范解码再比较）。
+
+- [ ] **Step 6: 实现 `internal/mcp/auth.go`**
+
+`TokenVerifier` 的默认实现放 `internal/api` 或 `internal/mcp`：用 `mcp_tokens` 表查 `token_hash = SHA-256(明文)`，`revoked_at IS NULL` 且（`expires_at IS NULL OR expires_at > NOW()`）；成功后更新 `last_used_at`。查不到或已吊销/过期 → `ErrInvalidToken`（**统一错误**，不区分原因）。
+
+- [ ] **Step 7: 实现 `internal/mcp/tools.go`**
+
+两个工具的 `inputSchema`（JSON Schema 2020-12）：
+
+`search_vulnerabilities`：
+```json
+{"type":"object","additionalProperties":false,"properties":{
+  "software_name":{"type":"string"},
+  "version":{"type":"string"},
+  "keyword":{"type":"string"},
+  "sort":{"type":"string","enum":["cvss","published_desc","published_asc","type"]},
+  "page":{"type":"integer","minimum":1},
+  "page_size":{"type":"integer","minimum":1,"maximum":100},
+  "include_withdrawn":{"type":"boolean"},
+  "enable_semantic":{"type":"boolean"},
+  "enable_rerank":{"type":"boolean"}},
+ "anyOf":[{"required":["software_name"]},{"required":["keyword"]}]}
+```
+`get_vulnerability`：
+```json
+{"type":"object","additionalProperties":false,"required":["id"],"properties":{"id":{"type":"string"}}}
+```
+两者都要 `outputSchema`，`get_vulnerability` 的 outputSchema required 含 `primary_id`、`title`、`severity`、`status`、`version_match`、`source_ids`。
+
+业务错误（如 ID 不存在）用 `isError: true` 的结果返回；协议错误用 `-32602`。
+
+- [ ] **Step 8: 实现 `internal/api/handlers_search.go` 与装配 `/mcp`**
+
+`POST /api/v1/vulnerabilities/search` 请求体与工具入参一致，响应 `{items,total,page,page_size,enhancement_status,degraded,degraded_reason}`；`GET /api/v1/vulnerabilities/{id}` 返回详情。
+
+`cmd/tianshu/main.go`：`r := api.NewRouter(deps)` 后 `r.Any("/mcp", gin.WrapH(mcp.NewHandler(deps)))`。
+
+- [ ] **Step 9: 运行测试确认通过**
+
+Run: `source .toolchain/env.sh && go test ./internal/mcp/ ./internal/api/`
+Expected: 全部 PASS
+
+- [ ] **Step 10: 提交**
+
+Run: `git add -A && git commit -m "feat: MCP 服务——JSON-RPC 核心、HTTP 传输、discover、tools 与 Bearer 认证"`
+Expected: 提交成功。
+
+---
+
+### Task 16: 端到端冒烟与文档
+
+**Files:**
+- Create: `internal/api/smoke_test.go`
+- Create: `docs/README-dev.md`
+- Modify: `README.md`（新建，说明如何跑起来）
+
+**Interfaces:**
+- Consumes: 全部前序任务
+- Produces: 一条可重复的端到端验证路径（文档 + 测试）
+
+- [ ] **Step 1: 写失败的测试**
+
+`internal/api/smoke_test.go`：
+
+```go
+func TestEndToEnd_SearchThroughRESTAndMCP(t *testing.T) {
+    // 1. 建库、迁移
+    // 2. 直接用 etl.Pipeline 灌入一条 fake 源记录（nginx 1.0-1.9 受影响）
+    // 3. 启动 router + mcp handler
+    // 4. admin setup + 登录拿 cookie
+    // 5. REST 搜索 "nginx" → 命中
+    // 6. 创建 MCP token（直接插库），用 Bearer 调 tools/call search_vulnerabilities → 同样命中，且 _meta 含 com.tianshu/degraded
+}
+```
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `source .toolchain/env.sh && go test ./internal/api/ -run TestEndToEnd`
+Expected: FAIL（若前面任务未完成会 panic/失败，按报错定位修复）
+
+- [ ] **Step 3: 实现直到测试通过**
+
+只做让端到端路径贯通所需的最小改动，不新增功能。
+
+- [ ] **Step 4: 写 `README.md` 与 `docs/README-dev.md`**
+
+README.md：项目简介、架构图（抄 spec §5）、依赖（Go 1.27、PostgreSQL 16+pgvector）、快速开始（`docker compose -f deploy/docker-compose.yml up -d` → `make migrate` → `make build` → `./bin/tianshu serve`）、默认端口 9191、bootstrap token 用法。
+
+docs/README-dev.md：开发环境说明（`.toolchain/env.sh`、数据库连接串、跑测试方式、MCP Inspector 手工验证步骤）。
+
+- [ ] **Step 5: 运行全部测试确认通过**
+
+Run: `source .toolchain/env.sh && go build ./... && go vet ./... && gofmt -l . && go test ./...`
+Expected: 全部 PASS；`gofmt -l` 无输出；`go vet` 无告警。
+
+- [ ] **Step 6: 提交**
+
+Run: `git add -A && git commit -m "test: 端到端冒烟测试与开发文档"`
+Expected: 提交成功。
+
+---
+
+## 后续计划（本计划不含，另起计划）
+
+- **计划 2**：前端脚手架（Next.js App Router + shadcn base + 静态导出 + Go embed 托管）、登录页、搜索页、admin 页面（users/tokens/settings/etl/audit）。
+- **计划 3**：M1.5 多因子（TOTP + 恢复码 + Passkey + usernameless 登录 + 个人中心）。
+- **计划 4**：M2 向量增强（pgvector 迁移、Embedding 客户端、异步队列、语义检索、融合、Rerank、换维度重建）。
+- **计划 5**：M3 交付（Rerank 上线、AVD 适配器、合规导出、审计只读界面、部署文档、发布）。
