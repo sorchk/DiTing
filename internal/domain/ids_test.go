@@ -16,7 +16,7 @@ func TestChoosePrimaryID_Priority(t *testing.T) {
 		{"只有 CNVD", []string{"CNVD-2024-002"}, "CNVD-2024-002"},
 		{"源自身 ID 按出现顺序", []string{"OSV-2024-1"}, "OSV-2024-1"},
 		{"源自身 ID 取第一个非空", []string{"AVD-2024-9", "OSV-2024-1"}, "AVD-2024-9"},
-		{"大小写不敏感的 CVE 归一为大写", []string{"ghsa-x", "cve-2024-1234"}, "CVE-2024-1234"},
+		{"大小写不敏感的 CVE 前缀归一为大写", []string{"ghsa-x", "cve-2024-1234"}, "CVE-2024-1234"},
 		{"去除首尾空白", []string{"  CVE-2024-1234  "}, "CVE-2024-1234"},
 		{"国内源编号归一为大写", []string{" cnnvd-2024-0002 "}, "CNNVD-2024-0002"},
 		{"CNVD 编号归一为大写", []string{"cnvd-2024-0003"}, "CNVD-2024-0003"},
@@ -120,6 +120,8 @@ func TestChoosePrimaryID_NormalizesCase(t *testing.T) {
 	}{
 		{"小写 CVE 归一", []string{"cve-2024-0001"}, "CVE-2024-0001"},
 		{"混合大小写 CVE 归一", []string{"Cve-2024-0001"}, "CVE-2024-0001"},
+		{"只大写前缀，编号主体保持原样", []string{"cve-2024-abc"}, "CVE-2024-abc"},
+		{"只大写前缀，主体含小写字母", []string{"cve-2024-Abc"}, "CVE-2024-Abc"},
 		{"带空白的小写 CNNVD 归一", []string{" cnnvd-2024-0002 "}, "CNNVD-2024-0002"},
 		{"带空白的小写 CNVD 归一", []string{" cnvd-2024-0003 "}, "CNVD-2024-0003"},
 		{"GHSA 保持原样", []string{"GHSA-xxx"}, "GHSA-xxx"},
@@ -143,5 +145,28 @@ func TestChoosePrimaryID_NoCaseCollision(t *testing.T) {
 	other := ChoosePrimaryID([]string{"CVE-2024-0001"})
 	if got != other {
 		t.Fatalf("大小写变体应归一为同一 ID, 实际 %q 与 %q", got, other)
+	}
+}
+
+// TestChoosePrimaryID_OnlyPrefixUppercased 断言只大写已知前缀，
+// 编号主体保持来源原貌（真实 CVE 编号主体为数字，不受影响）。
+func TestChoosePrimaryID_OnlyPrefixUppercased(t *testing.T) {
+	cases := []struct {
+		name       string
+		candidates []string
+		want       string
+	}{
+		{"小写 CVE 前缀", []string{"cve-2024-abc"}, "CVE-2024-abc"},
+		{"小写 CVE 数字主体", []string{"cve-2024-0001"}, "CVE-2024-0001"},
+		{"混合大小写主体保持原样", []string{"CVE-2024-aBc"}, "CVE-2024-aBc"},
+		{"小写 CNNVD 前缀", []string{"cnnvd-2024-abc"}, "CNNVD-2024-abc"},
+		{"小写 CNVD 前缀", []string{"cnvd-2024-abc"}, "CNVD-2024-abc"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ChoosePrimaryID(tc.candidates); got != tc.want {
+				t.Fatalf("ChoosePrimaryID(%q) = %q, 期望 %q", tc.candidates, got, tc.want)
+			}
+		})
 	}
 }

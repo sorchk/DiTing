@@ -142,18 +142,24 @@ type AffectedProduct struct {
 	// LastAffected 最后一个受影响版本（OSV ranges 的 last_affected 事件）。
 	//
 	// 语义（spec §6.5）：视为 <= last 的上界，即受影响版本区间到该版本为止（含端点）。
-	// 与 VersionEnd 同时存在时，实际有效上界取两者中更严格的一个
-	// （VersionEnd 不含端点时严格，LastAffected 含端点）。
+	// 与 VersionEnd 同时存在时取更严格的一个：
+	// 有效上界 = min(VersionEnd, LastAffected)，含/不含端点由各自标志决定
+	// （VersionEnd 由 VersionEndInclusive 决定，LastAffected 恒含端点），
+	// 两者并存等价于同时满足两个约束。
 	// 对应数据库列 affected_products.last_affected。
 	LastAffected string
 	// VersionRangeRaw 源原文版本区间，用于展示与回溯。
 	//
 	// 不变量：domain 输出的受影响产品该字段恒非空——
 	// 为空时由 EnsureVersionRangeRaw 回填稳定兜底键
-	// （version_start|version_end|version_exact，三者皆空时为 unspecified），
+	// （固定 7 段：version_start|version_end|version_exact|last_affected|
+	// range_kind|start_exclusive|end_inclusive，7 段全空时为 unspecified），
 	// 使去重口径与数据库唯一键
 	// UNIQUE (vulnerability_id, source, vendor, product, version_range_raw)
 	// 完全一致，且 version_range_raw NOT NULL 约束不会失败。
+	//
+	// 落库前必须经 domain.EnsureVersionRangeRaw 或 etl.MergeAffected
+	// 保证非空：数据库列为 NOT NULL 且参与唯一键，直接写入空串会失败。
 	VersionRangeRaw string
 }
 

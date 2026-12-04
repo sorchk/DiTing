@@ -39,7 +39,7 @@
 以下五类输入/失败模式是 spec 蕴含但没有任务显式覆盖、最可能咬人的地方。每条都必须在**拥有该代码的任务**里补一条测试。
 
 1. **空/空白查询参数**（`software_name` / `keyword` 全空或纯空格）→ 不得 panic、不得 500，应返回参数错误（400）或空结果集。
-2. **无法解析的版本号**（`1.2.3-rc1`、`abc`、空串）→ `version_match = unknown`，**不做版本过滤**（不能把该产品整段排除），不报错。
+2. **无法解析的版本号**（`abc`、空串、纯空白、含通配符 `*`/`x` 的串、首段非纯数字的串）→ `version_match = unknown`，**不做版本过滤**（不能把该产品整段排除），不报错。**注意**：规范 semver 预发布（如 `1.2.3-rc1`）**不算无法解析**，按 semver 语义参与比较——spec §6.5 的精度要求优先于本条原措辞里的示例。
 3. **同一源记录重复同步** → 幂等，`vulnerability_sources` 不产生重复行，主表不产生重复 `vulnerabilities` 行。
 4. **MCP 请求头缺失或不一致**（缺 `Mcp-Method`、`Mcp-Name` 与 body 不符、`MCP-Protocol-Version` 与 body `_meta` 不符）→ 400 + JSON-RPC `-32020` / `-32022`，**不是** 500。
 5. **MCP Bearer 令牌无效 / 已吊销 / 已过期** → 统一 401 + `WWW-Authenticate`，响应体与状态码不因"令牌不存在"与"令牌已吊销"而不同（不泄露令牌存在性）。
@@ -646,10 +646,16 @@ Expected: 提交成功。
   func Normalize(v string) string                 // trim、去前导 "v"/"V"
   func Compare(a, b string) int                    // 点分段比较：数值段按数值、其余按字典序
   func Match(query string, p domain.AffectedProduct) (Kind, bool)
-  // 返回 (kind, matched)。matched=false 表示"因版本信息不足而无法判定"，调用方应不过滤。
+  // 返回 (kind, matched)。**调用方必须按 kind 分派**：exact/range 保留、none 过滤、unknown 不过滤。
+  // matched=false 同时对应 none（明确不命中，应当过滤）与 unknown（无法判定，不得过滤）。
   ```
 
 - [ ] **Step 1: 写失败的测试**
+
+> **已裁定的边界规则（Task 6 评审 2026-12-04，Task 12 必须遵守）**：
+> 1. **不可解析优先**：查询版本不可解析 → `KindUnknown`（不过滤），**优先于**「exact 不等 → `KindNone`」；
+> 2. **按 Kind 分派，不看 bool**：`Exact`/`Range` 命中；`None` 明确不命中 → **应当过滤掉**；`Unknown` 版本信息不足 → **不得过滤**。
+>    （`None` 与 `Unknown` 的 `matched` 都是 false，只看 bool 会把明确不受影响的版本留在结果里。）
 
 `internal/version/match_test.go`（表驱动）：
 

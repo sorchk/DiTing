@@ -10,3 +10,6 @@ web/out/
 dist/
 bin/
 docs/db.txt
+
+# 本地数据库探针脚本目录
+.dbcheck/
