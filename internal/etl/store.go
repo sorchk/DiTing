@@ -290,33 +290,19 @@ func identityCandidates(rec domain.SourceRecord) (primary, sourceID, referenced 
 	return primary, sourceID, referenced
 }
 
-// legacyUpperID 给出 CVE 家族编号的"整串大写"旧形态（非空表示该编号属于
-// CVE / CNNVD / CNVD 家族）。
+// lookupKeys 返回候选的查询键集合：去掉重复与空值。
 //
-// 背景：domain.ChoosePrimaryID 现行实现是整串大写（"cve-2024-abc" →
-// "CVE-2024-ABC"），而 domain.NormalizePrimaryID 只大写前缀
-// （→ "CVE-2024-abc"）。控制器会在合并阶段把 ChoosePrimaryID 改为复用
-// NormalizePrimaryID。在此之前，查询侧同时带上两种形态，
-// 保证"查到的行"与"写入的行"始终是同一行，不会因口径差异再次出现
-// INSERT 撞 UNIQUE、整条记录丢失。
-func legacyUpperID(id string) string {
-	switch {
-	case domain.HasCVEID(id), domain.HasCNNVDID(id), domain.HasCNVDID(id):
-		return strings.ToUpper(strings.TrimSpace(id))
-	default:
-		return ""
-	}
-}
-
-// lookupKeys 返回候选的查询键集合：归一形态为主，
-// CVE 家族编号额外附带"整串大写"旧形态（见 legacyUpperID）。
+// 归一化由 domain.NormalizePrimaryID 统一负责（只大写 CVE-/CNNVD-/CNVD- 前缀），
+// 查询侧与写入侧共用同一口径，保证"查到的行"就是"写入的行"。
 func lookupKeys(candidates []string) []string {
 	out := make([]string, 0, len(candidates))
+	seen := make(map[string]bool, len(candidates))
 	for _, c := range candidates {
-		out = appendNonEmpty(out, c)
-		if legacy := legacyUpperID(c); legacy != "" {
-			out = appendNonEmpty(out, legacy)
+		if c == "" || seen[c] {
+			continue
 		}
+		seen[c] = true
+		out = append(out, c)
 	}
 	return out
 }
