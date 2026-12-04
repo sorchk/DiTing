@@ -521,6 +521,8 @@ Expected: 提交成功。
 9. **别名归一化走 `domain.NormalizeAlias`**：`product_aliases.alias_norm` 的唯一键口径要求"lower + 去空白"，落库前必须调用 `domain.NormalizeAlias`，不要另写一套。
 10. **规范 ID 归一只有一处**：`domain.NormalizePrimaryID`（去首尾空白 + 只大写 `CVE-`/`CNNVD-`/`CNVD-` 前缀；GHSA/OSV/AVD 视为大小写敏感的不透明 ID）。**查、写、快照三处必须共用它**；只写不查会让小写候选命中不了库里的大写主键 → INSERT 撞唯一约束 → 整条事务回滚、记录丢失。
 11. **写入侧规范 ID 只取记录自身的 primary_id**：`newPrimary = domain.NormalizePrimaryID(rec.Vulnerability.PrimaryID)`，**为空时**才回落 `domain.NormalizePrimaryID(rec.SourceID)`。不得把 source_id 与 primary_id 一起喂给 `ChoosePrimaryID`（会让 source_id 抢走规范 ID 位置）。写入侧与查询侧的 primary 通道口径必须完全相同。
+    - **回落时必须区分 ID 家族**（防止跨源静默误合并）：若 source_id 属于**全局唯一家族**（`CVE-` / `CNNVD-` / `CNVD-` / `GHSA-` / `OSV-` / `AVD-` 等带已知前缀的编号），可直接回落为规范 ID —— 与其它来源的同名行合并是**正确**行为；若 source_id 是**源内局部编号**（无已知家族前缀，如纯数字短编号），必须**加源命名空间**：`"<source>:<source_id>"`（例如 `osv:12345`），保证跨源不撞唯一键、不静默并成一条不相干的漏洞；同源内的匹配仍由「只匹配同源」的 sourceID 通道承担。
+    - 家族判定规则应落在 domain 层（例如 `domain.GlobalIDFamily(id) string`，返回 `"CVE"` / `"GHSA"` / … 或空串表示源内局部 ID），供 ETL 与后续适配器共用，禁止各处各写一套。
 12. **INSERT 前按规范 ID 复查**：算出 `newPrimary` 后先按 `primary_id` 精确匹配查一次（**不得**用带 `id<>''` 的查询，uuid 列与空串比较会报 `invalid input syntax for type uuid`），命中则并入该行而非 INSERT —— 这是防止任何口径差异再次撞唯一约束的最后一道闸。
 13. **`source_id` 保持来源原样、大小写敏感**：明细表 `vulnerability_sources.source_id` 不做大小写归一，因此同源同漏洞用 `CVE-2024-9001` / `cve-2024-9001` 两种写法入库会产生 **2 行明细**（漏洞行仍是 1 行）—— 属预期行为，评论需写明。
 14. **同源判定用 `lower(s.source) = $3`**：写入侧 source 已由 `domain.NormalizeSource` 归一为小写，此处再兜一层，防止历史数据大小写不一致导致同源判定失效。
