@@ -45,7 +45,10 @@
 `tools/list` 与 `tools/call`（脚本 `.smoke/inspector.sh`，含审计与 `public` 未被触碰的断言）。
 严格路径行为未放松：漏带版本头仍 `-32020`，未知版本仍 `-32022`。
 
-**未完成、待用户决定的事项**：把 4 个迁移应用到远程库 `public`（需先审核 DDL 摘要，至今 public 仍是 0 表）。
+**迁移已应用到 `public`**（2026-12-05，经用户明确指示后执行）：`diting migrate --allow-remote`
+应用 4 个迁移，远程库 `public` 现有 17 张表、46 个索引、12 个外键，扩展 `pg_trgm` / `vector` /
+`plpgsql` 就位；重复执行输出「已应用 0 个迁移」，幂等。启动连通性已验证：`diting serve` 正常监听
+9191，`GET /api/v1/auth/me` 返回 401（未带凭据，符合预期）。
 
 ---
 
