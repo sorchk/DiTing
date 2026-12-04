@@ -676,8 +676,8 @@ func TestNormalizeRangeKind(t *testing.T) {
 		"verilog": "unknown",
 	}
 	for in, want := range cases {
-		if got := normalizeRangeKind(in); got != want {
-			t.Errorf("normalizeRangeKind(%q) = %q，期望 %q", in, got, want)
+		if got := domain.NormalizeRangeKind(in); got != want {
+			t.Errorf("domain.NormalizeRangeKind(%q) = %q，期望 %q", in, got, want)
 		}
 	}
 }

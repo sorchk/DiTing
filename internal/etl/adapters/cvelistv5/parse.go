@@ -295,23 +295,6 @@ func applyV4(vuln *domain.Vulnerability, raw json.RawMessage) {
 	}
 }
 
-// normalizeRangeKind 把版本区间类型收口到合法取值域：只有小写 "semver" 与 "cpe" 被承认，
-// 其余（含空串、大小写变体）一律归一为 "unknown"，与库内既有口径（etl/store.go）一致。
-//
-// 说明：基线分支的 internal/domain 尚未提供 NormalizeRangeKind（该函数在别的并行分支上），
-// 而本任务不允许改动 internal/domain/**，因此在适配器内实现等价逻辑，
-// 保证落库的 range_kind 不会因为上游写法差异而越界。
-func normalizeRangeKind(kind string) string {
-	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "semver":
-		return "semver"
-	case "cpe":
-		return "cpe"
-	default:
-		return "unknown"
-	}
-}
-
 // parseAffected 解析受影响产品（CNA 容器 + ADP 容器，尽力而为）。
 func parseAffected(doc cveDocument) []domain.AffectedProduct {
 	out := make([]domain.AffectedProduct, 0)
@@ -329,7 +312,7 @@ func parseAffected(doc cveDocument) []domain.AffectedProduct {
 				Vendor:         vendor,
 				Product:        product,
 				ProductDisplay: display,
-				RangeKind:      normalizeRangeKind("unknown"),
+				RangeKind:      domain.NormalizeRangeKind("unknown"),
 			}
 			p = domain.EnsureVersionRangeRaw(p)
 			key := p.Vendor + "|" + p.Product + "|" + p.VersionRangeRaw
@@ -397,24 +380,24 @@ func buildAffected(vendor, product, display string, v versionItem) (domain.Affec
 	}
 	switch {
 	case lessThan != "":
-		p.RangeKind = normalizeRangeKind("semver")
+		p.RangeKind = domain.NormalizeRangeKind("semver")
 		p.VersionStart = version
 		p.VersionEnd = lessThan
 		p.VersionEndInclusive = false
 		p.VersionRangeRaw = ">=" + version + " <" + lessThan
 	case lessThanOrEqual != "":
-		p.RangeKind = normalizeRangeKind("semver")
+		p.RangeKind = domain.NormalizeRangeKind("semver")
 		p.VersionStart = version
 		p.VersionEnd = lessThanOrEqual
 		p.VersionEndInclusive = true
 		p.VersionRangeRaw = ">=" + version + " <=" + lessThanOrEqual
 	case version != "":
 		// 精确版本：没有区间语义，range_kind 归一为 unknown。
-		p.RangeKind = normalizeRangeKind("unknown")
+		p.RangeKind = domain.NormalizeRangeKind("unknown")
 		p.VersionExact = version
 		p.VersionRangeRaw = "=" + version
 	default:
-		p.RangeKind = normalizeRangeKind("unknown")
+		p.RangeKind = domain.NormalizeRangeKind("unknown")
 	}
 	return p, true
 }
