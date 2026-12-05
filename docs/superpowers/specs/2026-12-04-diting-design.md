@@ -762,7 +762,7 @@ type RawRecord struct {
 |---|---|---|---|
 | cvelistV5 | GitHub 仓库 JSON | 增量包或按 `modified` 索引 | 机制待 M1 spike 确认 |
 | NVD API 2.0 | REST | `lastModStartDate`/`lastModEndDate` + 分页 | API Key 可配（`ETL_NVD_API_KEY`），无 Key 速率受限 |
-| OSV | GCS 批量包 | 各 ecosystem `all.zip` + `modified` 时间 | 生态范围由 `ETL_OSV_ECOSYSTEMS` 控制，默认 npm、pypi、go、maven、debian、alpine；**全量历史**（D11） |
+| OSV | GCS 批量包 | 各 ecosystem `all.zip` + ETag 条件请求 | **2026-12-05 实测**：官方桶不提供增量包（`modified.zip`/`modified.json`/`all.json` 均 404，`api.osv.dev` 无 `/v1/vulns/modified`），故增量为「全量快照包 + ETag/304 短路」，包未变更则整个生态跳过；生态范围由 `ETL_OSV_ECOSYSTEMS` 控制，默认 npm、pypi、go、maven、debian、alpine；**全量历史**（D11） |
 | CNNVD | XML | 管理员手工导入（`diting import cnnvd <file\|dir>`） | **2026-12-04 实测**：站点为 SPA，接口在 `/cnnvdweb/*` 且需前端签名（`/cnnvdweb/tourist/sign` + `X-Appid`/`X-Timestamp`），未签名返回 `5111 缺少必要的签名校验参数！`；官方 XML 包下载入口同属签名+权限体系 → 不做逆向自动抓取，改为手工导入通道；CNVD 备选实测 HTTP 521，暂不采用 |
 | AVD（P2/M3） | colly 网页抓取 | 列表页翻页 + 去重 | 默认关闭；失败静默跳过；仅列表页核心字段 |
 

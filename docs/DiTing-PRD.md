@@ -18,7 +18,7 @@
 2. 核心功能需求
 2.1 多源数据聚合
 功能点	优先级	描述与验收标准
-ETL 自动化同步	P0	支持每日自动拉取 cvelistV5、NVD API、OSV GCS 增量包及 CNNVD XML；数据落库成功率 ≥99%。CNNVD XML 接口的前置条件（是否需要密钥/认证）需在 M1 阶段验证并记录至部署文档。
+ETL 自动化同步	P0	支持每日自动拉取 cvelistV5、NVD API、OSV GCS 全量快照包及 CNNVD XML；数据落库成功率 ≥99%。OSV 侧经 M1 实测确认官方桶不提供增量包（modified.zip / modified.json / all.json 均不存在），增量机制为「全量快照包 + ETag 条件请求短路」，包未变更时整个生态跳过。CNNVD XML 接口的前置条件（是否需要密钥/认证）需在 M1 阶段验证并记录至部署文档。
 国内独家漏洞收录	P1	独立存储无 CVE 编号的 CNVD/CNNVD 国内独家漏洞，打上 is_domestic_only 标签。CNVD 作为人工研判补充源；若 CNNVD 认证门槛过高，降级为半自动补充源。
 向量异步生成	P1	ETL 结构化落库与 Embedding 生成解耦。新记录先落库（纯工程检索可命中），异步队列消费后生成向量并批量写入 pgvector。向量就绪前，语义检索不可见该记录，不阻塞主流程。
 ETL 源适配抽象	P1	ETL 层抽象出 SourceAdapter 接口，区分 APISourceAdapter（结构化接口源）与 HTMLSourceAdapter（网页抓取源）。两类源走同一套下游写入管线。任一适配器故障时静默跳过，不阻塞其他源。
