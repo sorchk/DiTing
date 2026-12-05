@@ -12,11 +12,11 @@
 | --- | --- | --- |
 | 多源 ETL | cvelistV5 / NVD / OSV 每日增量同步（OSV 为全量快照包 + ETag 短路）；CNNVD 走手工导入 | ✅ |
 | 漏洞检索 | 结构化模糊 + 版本区间判定 + 排序分页 | ✅ |
-| 账号与认证 | 密码登录、会话、二次因子（待 M1.5） | 密码登录 ✅，TOTP/Passkey ⏳ |
+| 账号与认证 | 单用户模式：显示名默认 DiTing，登录只需密码；会话、二次因子（待 M1.5） | 密码登录 ✅，TOTP/Passkey ⏳ |
 | MCP 服务 | 自研 Streamable HTTP MCP（2026-07-28 规范，兼带 2025-11-25 兼容层） | ✅ |
-| 管理接口 | 用户、MCP 令牌、系统设置、审计 | ✅ |
+| 管理接口 | MCP 令牌、系统设置（KV 元数据驱动）、审计 | ✅ |
 | 语义检索 / Rerank | pgvector + Embedding + Rerank | ⏳ M2 |
-| Web 前端 | Next.js 静态导出，由 Go 内嵌托管；登录、检索、用户管理可用 | ✅ |
+| Web 前端 | Next.js 静态导出，由 Go 内嵌托管；初始化、登录、检索、设置页可用 | ✅ |
 
 ## 架构
 
@@ -67,11 +67,12 @@ make build
 
 ### 首次使用
 
-1. 准备初始化令牌：配置了 `SETUP_TOKEN` 就以环境变量为准；留空时**首次启动**（库里还没有用户）
+1. 准备初始化令牌：配置了 `SETUP_TOKEN` 就以环境变量为准；留空时**首次启动**（系统还没初始化）
    会自动生成一个存进 `system_settings` 并打印到日志（只打印这一次，之后可用 `diting setup-token` 再次打印）。
    `/api/v1/setup` 认的就是这一个令牌。
-2. 打开前端（`http://127.0.0.1:9191`），用初始化令牌创建第一个管理员账号：
-   前端首页是登录页，没有账号时用初始化令牌完成引导（后端 `POST /api/v1/setup`）。
+2. 打开前端（`http://127.0.0.1:9191`），用初始化令牌完成初始化：设定显示名（默认 **DiTing**）与密码
+   （后端 `POST /api/v1/setup`）。本系统是**单用户模式**，没有用户表、没有账号列表，
+   登录时也只需要密码。
 3. 创建 MCP 令牌供外部 AI Agent 使用：`diting mcp-token create --name <名称>`（明文只显示一次）。
    管理界面的令牌页目前是占位页（后端 `/api/v1/mcp-tokens` 尚未提供），M1 阶段先用该命令。
 
@@ -85,10 +86,10 @@ make build
 | `diting import cvelistv5 [--archive <路径> \| --url <资产地址>]` | 从 cvelistV5 全量归档导入 CVE 记录 |
 | `diting import cnnvd <文件或目录>` | 从官方 XML 包手工导入 CNNVD 记录 |
 | `diting seed aliases [--allow-remote]` | 写入内置的产品别名种子 |
-| `diting mcp-token create --name <名称> [--user <用户名>]` | 创建 MCP 访问令牌（明文只显示一次） |
+| `diting mcp-token create --name <名称>` | 创建 MCP 访问令牌（明文只显示一次） |
 | `diting mcp-token list` | 列出 MCP 令牌（只显示前缀与使用情况） |
-| `diting setup-token [--generate] [--allow-remote]` | 打印初始化令牌；库里没有时可生成一个 |
-| `diting admin reset-password <用户名> [--allow-remote]` | 本机破窗：重置指定用户密码并撤销其会话 |
+| `diting setup-token [--generate] [--allow-remote]` | 打印初始化令牌；系统未初始化时可生成一个 |
+| `diting admin reset-password [--allow-remote]` | 本机破窗：重置系统唯一用户（DiTing）的密码并撤销其会话 |
 
 ## 目录结构
 
