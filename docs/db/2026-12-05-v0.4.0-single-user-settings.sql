@@ -1,0 +1,168 @@
+SET search_path TO public;
+
+-- 数据库升级脚本：v0.4.0 单用户模式 + system_settings 通用 KV 化（扩容阶段）
+--
+-- 依据：AGENTS.md §4「数据库表结构、触发器、视图变更……都要在 docs/db 目录生成
+-- 升级用 sql 文件」，文件名格式为「年-月-日-v当前版本号-功能名.sql」。
+--
+-- 本文件与 Go 迁移 internal/store/migrations/0006_single_user_settings.sql 的 DDL
+-- 保持一致：两者必须同步修改，已发布的迁移文件不得改动（迁移器按校验和校验）。
+--
+-- 背景：谛听改为单用户模式（登录只需密码），认证状态不再由 users 表承载，
+-- 而是以 auth.* 键写入 system_settings；system_settings 同时原地升级为
+-- 承载全部系统状态的通用 KV 表（带名称/说明/默认值/类型/分组等元数据）。
+--
+-- 本脚本是**扩容阶段**（对应迁移 0006）：只做加法，不删列、不删表，
+-- 旧版二进制仍可在执行后的库上正常运行。破坏性清理见
+-- docs/db/2026-12-05-v0.4.0-drop-users.sql（对应迁移 0007）。
+--
+-- 执行方式（由用户审核后手工执行）：
+--   psql "postgres://diting:<口令>@127.0.0.1:5436/diting" \
+--        -f docs/db/2026-12-05-v0.4.0-single-user-settings.sql
+--
+-- 说明：
+--   - 首行的 SET search_path TO public 显式指定目标 schema。
+--   - 本脚本可重复执行：扩列与建索引一律 IF NOT EXISTS，数据搬迁一律
+--     ON CONFLICT DO UPDATE 覆盖为同值。
+--   - 本脚本与 `diting migrate` 可共存——手工执行后迁移器会重放同一份 DDL，
+--     但因幂等写法不会报错，最终由迁移器补记 schema_migrations。
+--   - 前置依赖：users / user_passkeys / user_recovery_codes / audit_logs /
+--     system_settings 表（迁移 0001 / 0003）。
+--   - schema_migrations 由迁移器自行维护（internal/store/migrate.go），本脚本不写。
+
+-- 0006_single_user_settings.sql
+-- 单用户模式 + system_settings 通用 KV 化（扩容阶段）。
+-- 本迁移只做加法：不删列、不删表，旧版二进制仍可在迁移后的库上正常运行。
+-- 破坏性清理见 0007_drop_users.sql。
+
+-- 1) system_settings 扩列：名称、类型、默认值、说明、分组、只读、排序
+ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
+ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS value_type TEXT NOT NULL DEFAULT 'string'
+    CHECK (value_type IN ('string', 'number', 'bool', 'json'));
+ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS default_value JSONB;
+ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS description TEXT;
+ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS group_name TEXT NOT NULL DEFAULT 'system';
+ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS is_readonly BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS sort_order INT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_system_settings_group ON system_settings (group_name, sort_order, key);
+
+-- 2) 回填既有行的基础元数据。
+--    正式名称与说明由应用启动时的 settings.EnsureCatalog 覆盖（catalog.go 是元数据唯一来源）。
+UPDATE system_settings SET
+    name = key,
+    group_name = CASE
+        WHEN key LIKE 'embedding.%' THEN 'embedding'
+        WHEN key LIKE 'rerank.%'   THEN 'rerank'
+        WHEN key LIKE 'etl.%'      THEN 'etl'
+        WHEN key LIKE 'ai.%'       THEN 'ai'
+        WHEN key LIKE 'auth.%'     THEN 'auth'
+        ELSE 'system' END,
+    value_type = CASE jsonb_typeof(value)
+        WHEN 'string'  THEN 'string'
+        WHEN 'number'  THEN 'number'
+        WHEN 'boolean' THEN 'bool'
+        ELSE 'json' END
+WHERE name = '';
+
+-- 3) 搬迁 users → system_settings 的 auth.* 键。
+--    取「第一个 admin」，没有 admin 时取最早创建的用户，保证不丢凭据。
+DO $$
+DECLARE
+    v_user RECORD;
+BEGIN
+    IF to_regclass('public.users') IS NULL THEN
+        RETURN;
+    END IF;
+
+    SELECT * INTO v_user FROM users WHERE role = 'admin' AND is_active ORDER BY created_at LIMIT 1;
+    IF v_user IS NULL THEN
+        SELECT * INTO v_user FROM users ORDER BY created_at LIMIT 1;
+    END IF;
+    IF v_user IS NULL THEN
+        RETURN;
+    END IF;
+
+    INSERT INTO system_settings (key, name, value, value_type, group_name, is_secret, is_readonly, sort_order)
+    VALUES
+        ('auth.username', 'auth.username',
+         to_jsonb(COALESCE(NULLIF(v_user.display_name, ''), v_user.username)), 'string', 'auth', FALSE, TRUE, 10),
+        ('auth.user_handle', 'auth.user_handle',
+         to_jsonb(encode(decode(replace(v_user.id::text, '-', ''), 'hex'), 'base64')), 'string', 'auth', FALSE, TRUE, 20),
+        ('auth.password_hash', 'auth.password_hash',
+         to_jsonb(v_user.password_hash), 'string', 'auth', FALSE, TRUE, 30),
+        ('auth.password_updated_at', 'auth.password_updated_at',
+         to_jsonb(v_user.updated_at::text), 'string', 'auth', FALSE, TRUE, 40),
+        ('auth.must_change_password', 'auth.must_change_password',
+         to_jsonb(v_user.must_change_password), 'bool', 'auth', FALSE, TRUE, 50),
+        ('auth.failed_login_attempts', 'auth.failed_login_attempts',
+         to_jsonb(v_user.failed_login_attempts), 'number', 'auth', FALSE, TRUE, 60),
+        ('auth.locked_until', 'auth.locked_until',
+         CASE WHEN v_user.locked_until IS NULL THEN 'null'::jsonb ELSE to_jsonb(v_user.locked_until::text) END,
+         'string', 'auth', FALSE, TRUE, 70),
+        ('auth.last_login_at', 'auth.last_login_at',
+         CASE WHEN v_user.last_login_at IS NULL THEN 'null'::jsonb ELSE to_jsonb(v_user.last_login_at::text) END,
+         'string', 'auth', FALSE, TRUE, 80),
+        ('auth.otp_enabled', 'auth.otp_enabled',
+         to_jsonb(v_user.otp_enabled), 'bool', 'auth', FALSE, TRUE, 90),
+        ('auth.otp_confirmed_at', 'auth.otp_confirmed_at',
+         CASE WHEN v_user.otp_confirmed_at IS NULL THEN 'null'::jsonb ELSE to_jsonb(v_user.otp_confirmed_at::text) END,
+         'string', 'auth', FALSE, TRUE, 100),
+        ('auth.otp_secret', 'auth.otp_secret',
+         CASE WHEN v_user.otp_secret_encrypted IS NULL THEN 'null'::jsonb
+              ELSE jsonb_build_object('enc', true, 'data', encode(v_user.otp_secret_encrypted, 'base64')) END,
+         'string', 'auth', TRUE, TRUE, 110)
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();
+END $$;
+
+-- 4) 搬迁 user_passkeys → auth.passkeys（JSON 数组）
+DO $$
+BEGIN
+    IF to_regclass('public.user_passkeys') IS NULL THEN
+        RETURN;
+    END IF;
+    INSERT INTO system_settings (key, name, value, value_type, group_name, is_secret, is_readonly, sort_order)
+    VALUES ('auth.passkeys', 'auth.passkeys',
+        COALESCE((SELECT jsonb_agg(jsonb_build_object(
+            'id', p.id::text,
+            'credential_id', encode(p.credential_id, 'base64'),
+            'user_handle', encode(p.user_handle, 'base64'),
+            'public_key', encode(p.public_key, 'base64'),
+            'algorithm', p.algorithm,
+            'aaguid', p.aaguid,
+            'sign_count', p.sign_count,
+            'transports', to_jsonb(p.transports),
+            'name', p.name,
+            'created_at', p.created_at::text,
+            'last_used_at', p.last_used_at::text
+        ) ORDER BY p.created_at) FROM user_passkeys p), '[]'::jsonb),
+        'json', 'auth', FALSE, TRUE, 120)
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();
+END $$;
+
+-- 5) 搬迁 user_recovery_codes → auth.recovery_codes（JSON 数组）
+DO $$
+BEGIN
+    IF to_regclass('public.user_recovery_codes') IS NULL THEN
+        RETURN;
+    END IF;
+    INSERT INTO system_settings (key, name, value, value_type, group_name, is_secret, is_readonly, sort_order)
+    VALUES ('auth.recovery_codes', 'auth.recovery_codes',
+        COALESCE((SELECT jsonb_agg(jsonb_build_object(
+            'code_hash', r.code_hash,
+            'created_at', r.created_at::text,
+            'used_at', r.used_at::text
+        ) ORDER BY r.created_at) FROM user_recovery_codes r), '[]'::jsonb),
+        'json', 'auth', FALSE, TRUE, 130)
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();
+END $$;
+
+-- 6) audit_logs 增加 username 列并回填（user_id 列本迁移保留，0007 再删）
+ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS username TEXT NOT NULL DEFAULT 'DiTing';
+DO $$
+BEGIN
+    IF to_regclass('public.users') IS NULL THEN
+        RETURN;
+    END IF;
+    UPDATE audit_logs a SET username = COALESCE(u.username, 'DiTing') FROM users u WHERE u.id = a.user_id;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_audit_logs_username_time ON audit_logs (username, created_at DESC);

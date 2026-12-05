@@ -2,12 +2,15 @@ package store
 
 import (
 	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/testsupport"
@@ -269,6 +272,202 @@ func TestMigrate_NoVectorColumnYet(t *testing.T) {
 			t.Errorf("vulnerabilities 不应存在列 %s（该列属于 M2 迁移）", c)
 		}
 	}
+}
+
+// TestMigrate_SingleUserSettingsColumns 断言迁移 0006 的扩容结果：
+// system_settings 新增 7 个元数据列、audit_logs 新增 username 列，
+// 两个新索引都已建立，且 users 表仍然存在（0006 只做加法，删表留给 0007）。
+func TestMigrate_SingleUserSettingsColumns(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate 返回错误：%v", err)
+	}
+
+	// system_settings 扩出的 7 个元数据列。
+	cols := columnNames(t, pool, "system_settings")
+	for _, c := range []string{
+		"name", "value_type", "default_value", "description",
+		"group_name", "is_readonly", "sort_order",
+	} {
+		if !cols[c] {
+			t.Errorf("system_settings 缺少列 %s", c)
+		}
+	}
+
+	// audit_logs 新增 username 列，且必须 NOT NULL（不留空）。
+	var nullable string
+	if err := pool.QueryRow(ctx, `
+		SELECT is_nullable FROM information_schema.columns
+		WHERE table_schema = current_schema()
+		  AND table_name = 'audit_logs' AND column_name = 'username'`).Scan(&nullable); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			t.Fatal("audit_logs 缺少列 username")
+		}
+		t.Fatalf("查询 audit_logs.username 定义失败：%v", err)
+	}
+	if nullable != "NO" {
+		t.Errorf("audit_logs.username 应为 NOT NULL，实际 is_nullable = %s", nullable)
+	}
+
+	// 0006 只做加法：users 表必须仍然存在（删表在 0007）。
+	if !tableNames(t, pool)["users"] {
+		t.Error("users 表不应被 0006 删除（删表属于迁移 0007）")
+	}
+
+	// 两个新索引。
+	for _, name := range []string{"idx_system_settings_group", "idx_audit_logs_username_time"} {
+		if !hasIndex(t, pool, name) {
+			t.Errorf("缺少索引 %s", name)
+		}
+	}
+}
+
+// TestMigrate_SingleUserMovesUserData 断言迁移 0006 把 users 里的认证数据
+// 搬进了 system_settings 的 auth.* 键。
+//
+// 步骤：先只应用 0001–0005，插入一个用户，再应用 0006，然后逐项核对搬迁结果。
+// 重点口径：
+//   - 密码哈希逐字符相等（不能被重新编码）；
+//   - user_handle base64 解码后恰好 16 字节；
+//   - 未设置的时间项是 JSON null（不是空字符串）；
+//   - passkeys / recovery_codes 是 JSON 数组（空集合也应是 [] 而不是 null）。
+func TestMigrate_SingleUserMovesUserData(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	migrations, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("加载迁移文件失败：%v", err)
+	}
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("获取连接失败：%v", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, schemaMigrationsDDL); err != nil {
+		t.Fatalf("创建 schema_migrations 表失败：%v", err)
+	}
+
+	// 先应用 0001–0005（不含 0006），再准备数据。
+	target := -1
+	for i, m := range migrations {
+		if m.version == "0006_single_user_settings" {
+			target = i
+			break
+		}
+		if err := applyMigration(ctx, conn, m, checksum(m.body)); err != nil {
+			t.Fatalf("应用迁移 %s 失败：%v", m.version, err)
+		}
+	}
+	if target < 0 {
+		t.Fatal("未找到迁移 0006_single_user_settings")
+	}
+
+	const passwordHash = `$argon2id$v=19$m=65536,t=3,p=4$xxx$yyy`
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO users (username, display_name, password_hash, role, is_active,
+		                   must_change_password, failed_login_attempts, otp_enabled)
+		VALUES ('admin', '运维管理员', $1, 'admin', TRUE, TRUE, 3, FALSE)`,
+		passwordHash); err != nil {
+		t.Fatalf("插入测试用户失败：%v", err)
+	}
+
+	// 应用 0006。
+	m := migrations[target]
+	if err := applyMigration(ctx, conn, m, checksum(m.body)); err != nil {
+		t.Fatalf("应用迁移 0006 失败：%v", err)
+	}
+
+	// 字符串类：显示名与密码哈希逐字符相等。
+	var username, hash string
+	if err := pool.QueryRow(ctx,
+		`SELECT value #>> '{}' FROM system_settings WHERE key = 'auth.username'`).Scan(&username); err != nil {
+		t.Fatalf("读取 auth.username 失败：%v", err)
+	}
+	if username != "运维管理员" {
+		t.Errorf("auth.username = %q，期望 %q", username, "运维管理员")
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT value #>> '{}' FROM system_settings WHERE key = 'auth.password_hash'`).Scan(&hash); err != nil {
+		t.Fatalf("读取 auth.password_hash 失败：%v", err)
+	}
+	if hash != passwordHash {
+		t.Errorf("auth.password_hash = %q，期望逐字符等于 %q", hash, passwordHash)
+	}
+
+	// 布尔与数值类。
+	var mustChange, otpEnabled bool
+	if err := pool.QueryRow(ctx,
+		`SELECT (value #>> '{}')::boolean FROM system_settings WHERE key = 'auth.must_change_password'`).Scan(&mustChange); err != nil {
+		t.Fatalf("读取 auth.must_change_password 失败：%v", err)
+	}
+	if !mustChange {
+		t.Error("auth.must_change_password 应为 true")
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT (value #>> '{}')::boolean FROM system_settings WHERE key = 'auth.otp_enabled'`).Scan(&otpEnabled); err != nil {
+		t.Fatalf("读取 auth.otp_enabled 失败：%v", err)
+	}
+	if otpEnabled {
+		t.Error("auth.otp_enabled 应为 false")
+	}
+	var failedAttempts int
+	if err := pool.QueryRow(ctx,
+		`SELECT (value #>> '{}')::int FROM system_settings WHERE key = 'auth.failed_login_attempts'`).Scan(&failedAttempts); err != nil {
+		t.Fatalf("读取 auth.failed_login_attempts 失败：%v", err)
+	}
+	if failedAttempts != 3 {
+		t.Errorf("auth.failed_login_attempts = %d，期望 3", failedAttempts)
+	}
+
+	// user_handle：base64 解码后恰好 16 字节。
+	var handle string
+	if err := pool.QueryRow(ctx,
+		`SELECT value #>> '{}' FROM system_settings WHERE key = 'auth.user_handle'`).Scan(&handle); err != nil {
+		t.Fatalf("读取 auth.user_handle 失败：%v", err)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(handle)
+	if err != nil {
+		t.Fatalf("auth.user_handle 不是合法 base64：%v", err)
+	}
+	if len(decoded) != 16 {
+		t.Errorf("auth.user_handle 解码后 %d 字节，期望恰好 16 字节", len(decoded))
+	}
+
+	// 未设置的时间项必须是 JSON null，而不是空字符串。
+	for _, key := range []string{"auth.locked_until", "auth.last_login_at", "auth.otp_confirmed_at"} {
+		typ := settingJSONType(t, pool, key)
+		if typ != "null" {
+			t.Errorf("%s 的 jsonb_typeof = %q，期望 \"null\"", key, typ)
+		}
+	}
+
+	// 凭据数组：空集合也应是 JSON 数组。
+	for _, key := range []string{"auth.passkeys", "auth.recovery_codes"} {
+		typ := settingJSONType(t, pool, key)
+		if typ != "array" {
+			t.Errorf("%s 的 jsonb_typeof = %q，期望 \"array\"", key, typ)
+		}
+	}
+}
+
+// settingJSONType 返回某个设置项 value 的 JSON 类型名（string/number/boolean/null/array/object）。
+func settingJSONType(t *testing.T, pool *pgxpool.Pool, key string) string {
+	t.Helper()
+	var typ string
+	err := pool.QueryRow(context.Background(),
+		`SELECT jsonb_typeof(value) FROM system_settings WHERE key = $1`, key).Scan(&typ)
+	if errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("system_settings 缺少键 %s", key)
+	}
+	if err != nil {
+		t.Fatalf("查询 %s 的 JSON 类型失败：%v", key, err)
+	}
+	return typ
 }
 
 // TestMigrate_Idempotent 断言重复执行迁移不报错，且不会重复写入迁移记录。
@@ -809,6 +1008,7 @@ func TestDocsDbScripts_MatchMigrations(t *testing.T) {
 		"../../docs/db/2026-12-04-v0.1.0-etl-settings.sql",
 		"../../docs/db/2026-12-04-v0.1.0-vuln-sources-normalized.sql",
 		"../../docs/db/2026-12-05-v0.2.0-affected-products-ecosystem.sql",
+		"../../docs/db/2026-12-05-v0.4.0-single-user-settings.sql",
 	}
 	for _, path := range scripts {
 		body := docsScriptBody(t, path)
@@ -907,6 +1107,7 @@ func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
 		"../../docs/db/2026-12-04-v0.1.0-etl-settings.sql",
 		"../../docs/db/2026-12-04-v0.1.0-vuln-sources-normalized.sql",
 		"../../docs/db/2026-12-05-v0.2.0-affected-products-ecosystem.sql",
+		"../../docs/db/2026-12-05-v0.4.0-single-user-settings.sql",
 	}
 	for _, path := range scripts {
 		if _, err := pool.Exec(ctx, docsScriptBody(t, path)); err != nil {
