@@ -1,7 +1,7 @@
 BIN := bin/diting
 PKG := ./cmd/diting
 
-.PHONY: build test lint migrate bench
+.PHONY: build test lint migrate bench web-install web-build web-dev web-check
 
 ## build: 编译可执行文件到 bin/diting
 build:
@@ -31,3 +31,21 @@ migrate:
 ## bench: 运行检索性能基准（需要 internal/search 落地后才有意义）
 bench:
 	go test ./internal/search -run TestSearchP95 -bench=. -benchtime=1x
+
+## web-install: 安装前端依赖
+web-install:
+	cd web && pnpm install
+
+## web-build: 构建前端静态产物并拷贝到 internal/web/dist（供 embed.FS 打包）
+web-build:
+	cd web && pnpm build
+	@find internal/web/dist -mindepth 1 ! -name '.gitkeep' -delete
+	cp -r web/out/. internal/web/dist/
+
+## web-dev: 启动前端开发服务器（3000），/api 与 /mcp 反向代理到后端 9191
+web-dev:
+	cd web && pnpm dev
+
+## web-check: 前端静态检查（Radix 依赖检查 + ESLint + 类型检查）
+web-check:
+	cd web && pnpm check

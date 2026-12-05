@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/api"
@@ -24,10 +25,11 @@ import (
 	"github.com/diting/diting/internal/search"
 	"github.com/diting/diting/internal/settings"
 	"github.com/diting/diting/internal/store"
+	"github.com/diting/diting/internal/web"
 )
 
 // appVersion 是对外声明��服务版本（MCP serverInfo 与启动横幅共用）。
-const appVersion = "0.2.0"
+const appVersion = "0.3.0"
 
 // runServe 启动 HTTP 服务：REST + MCP 同一个端口，外加进程内 ETL 调度器。
 func runServe(allowRemote bool) error {
@@ -104,6 +106,15 @@ func runServe(allowRemote bool) error {
 		},
 		MCPHandler: mcpHandler,
 	})
+
+	// 前端静态产物（设计 §5：单进程单端口，/* 归 embed.FS 托管）。
+	// 前端没构建也不拦服务启动，只是根路径给出提示页。
+	if web.Built() {
+		fmt.Println("前端静态产物已随二进制打包")
+	} else {
+		fmt.Println("未检测到前端静态产物（执行 make web-build 后重新编译可启用前端界面）")
+	}
+	router.NoRoute(gin.WrapH(web.Handler()))
 
 	sched := etl.NewScheduler(pool, newAdapterFactory(cfg, settingsSvc), etl.SchedulerOptions{
 		Interval: func(ctx context.Context) time.Duration {

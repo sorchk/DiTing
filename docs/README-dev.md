@@ -154,3 +154,20 @@ $INSPECTOR --cli --transport http --server-url http://127.0.0.1:9191/mcp \
 ### 初始化接口的令牌怎么传
 
 `POST /api/v1/setup` 只接受 `X-Setup-Token` 请求头或请求体的 `bootstrap_token` 字段（不是 `token`）；令牌来源优先级：环境变量 `SETUP_TOKEN` > `system_settings` 里的 `auth.setup_token`。
+
+## 前端
+
+前端源码在 `web/`，技术栈与页面清单见 `docs/web-frontend.md`。
+
+```bash
+# 依赖安装与构建（Node.js 20+ / pnpm）
+make web-install
+make web-build      # 产出 web/out/ 并拷贝到 internal/web/dist（供 embed.FS 打包）
+make web-check      # Radix 检查 + ESLint + 类型检查 + 构建
+make web-dev        # 开发服务器 3000，/api 与 /mcp 代理到 127.0.0.1:9191
+```
+
+- 前端**禁止 Radix UI**：`web/scripts/check-no-radix.mjs` 扫描 `package.json` 与锁文件，`pnpm check` 里会跑。
+- `pnpm` 的 store 目录要放在仓库内（`/home` 只读）：`pnpm config set store-dir <仓库内路径>`，或写进不入库的 `web/.npmrc`。
+- 开发期联调：先 `./bin/diting serve` 起后端（9191），再 `make web-dev`；后端地址可用 `DITING_API_ORIGIN` 覆盖。
+- 构建产物不入库：`web/out/`、`internal/web/dist/`（除 `.gitkeep`）都在 `.gitignore` 里。

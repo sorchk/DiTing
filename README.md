@@ -16,7 +16,7 @@
 | MCP 服务 | 自研 Streamable HTTP MCP（2026-07-28 规范，兼带 2025-11-25 兼容层） | ✅ |
 | 管理接口 | 用户、MCP 令牌、系统设置、审计 | ✅ |
 | 语义检索 / Rerank | pgvector + Embedding + Rerank | ⏳ M2 |
-| Web 前端 | Next.js 静态导出，由 Go 托管 | ⏳ 计划 2 |
+| Web 前端 | Next.js 静态导出，由 Go 内嵌托管；登录、检索、用户管理可用 | ✅ |
 
 ## 架构
 
@@ -55,10 +55,13 @@ $EDITOR .env        # 至少填 DATABASE_URL 与 OTP_ENCRYPTION_KEY（32 字节 
 source .toolchain/env.sh
 ./bin/diting migrate --allow-remote
 
-# 3. 构建并启动
+# 3. 构建前端（静态产物内嵌进二进制）与后端
+make web-build        # 需要 Node.js 20+ 与 pnpm
 make build
 ./bin/diting serve
 ```
+
+前端没构建也能启动：根路径会给出提示页，接口层不受影响。
 
 服务默认监听 `127.0.0.1:9191`，对外访问请放在 TLS 反向代理之后。
 
@@ -67,9 +70,10 @@ make build
 1. 准备初始化令牌：配置了 `SETUP_TOKEN` 就以环境变量为准；留空时**首次启动**（库里还没有用户）
    会自动生成一个存进 `system_settings` 并打印到日志（只打印这一次，之后可用 `diting setup-token` 再次打印）。
    `/api/v1/setup` 认的就是这一个令牌。
-2. 打开前端，用 `POST /api/v1/setup` 提交该令牌创建第一个管理员账号。
-3. 创建 MCP 令牌供外部 AI Agent 使用：`diting mcp-token create --name <名称>`（明文只显示一次；
-   管理界面创建令牌随前端一起提供，M1 阶段用该命令）。
+2. 打开前端（`http://127.0.0.1:9191`），用初始化令牌创建第一个管理员账号：
+   前端首页是登录页，没有账号时用初始化令牌完成引导（后端 `POST /api/v1/setup`）。
+3. 创建 MCP 令牌供外部 AI Agent 使用：`diting mcp-token create --name <名称>`（明文只显示一次）。
+   管理界面的令牌页目前是占位页（后端 `/api/v1/mcp-tokens` 尚未提供），M1 阶段先用该命令。
 
 ## 命令一览
 
@@ -101,6 +105,8 @@ internal/mcp/          MCP 服务（JSON-RPC + HTTP 传输）
 internal/settings/     系统设置与代理客户端
 internal/version/      版本区间匹配
 internal/cvss/         CVSS 向量解析
+internal/web/          前端静态产物的 embed 托管
+web/                   前端源码（Next.js App Router，静态导出）
 docs/                  设计与计划文档、数据库升级脚本
 ```
 
@@ -109,6 +115,7 @@ docs/                  设计与计划文档、数据库升级脚本
 - 设计文档：`docs/superpowers/specs/2026-12-04-diting-design.md`
 - 实施计划：`docs/superpowers/plans/2026-12-04-diting-m1-backend.md`
 - 开发说明：`docs/README-dev.md`
+- 前端说明：`docs/web-frontend.md`
 - 数据来源说明：`docs/etl/`
 - 变更日志：`CHANGELOG.md`
 

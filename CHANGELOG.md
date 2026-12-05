@@ -1,5 +1,29 @@
 # 变更日志
 
+### v0.3.0  2026-12-05
+
+补齐 M1 的前端部分：谛听现在有可用的 Web 界面（登录、漏洞检索、用户管理、个人中心改密），前端以静态产物内嵌进 Go 二进制，部署仍然只有一个可执行文件。
+
+1. 添加了什么功能
+   - **前端脚手架**：`web/` 下从零搭起 Next.js 16（App Router）+ Tailwind v4 + shadcn/ui（Base UI 预设，`@base-ui/react`，不引入任何 Radix 包），`output: 'export'` 纯静态导出，产物由 Go 的 `embed.FS` 打包进二进制。
+   - **静态托管**（设计文档 §5）：新增 `internal/web` 包，把前端产物挂到 `/*`；目录式路由命中各自的 `index.html`，`/_next/static/**` 长缓存、HTML 入口不缓存，未命中路径回落到 `404.html`；`/api/**` 与 `/mcp` 前缀的未命中路径仍返回 JSON 错误体。前端没构建时服务照常启动，根路径给出构建提示页。
+   - **登录页**：密码登录已接 `POST /api/v1/auth/login`，`must_change_password` 的账号会被引导去改密；OTP / Passkey / 恢复码三种方式先给出版面骨架，等后端接口就绪后接入。
+   - **检索页**：软件名 / 版本 / 关键词 / 排序 / 每页条数 / 含已撤回记录的查询面板，结果表格展示编号、标题、等级、状态、版本匹配、CVSS 与发布时间，点行看详情，支持分页；`degraded` 时给出降级横幅，`enhancement_status` 以徽标呈现。
+   - **用户管理页**：用户列表、创建、编辑、启用/停用、重置密码（临时密码只显示一次，可复制）。
+   - **个人中心**：账号信息与自助改密（`POST /api/v1/profile/password`）；OTP 二维码、Passkey 管理、恢复码重新生成为占位。
+   - **工程配套**：`web/scripts/check-no-radix.mjs` 扫描依赖与锁文件里的 `@radix-ui/*`（`pnpm check` 与 `make web-check` 都会跑）；`make web-install / web-build / web-dev / web-check` 四个前端目标；新增 `docs/web-frontend.md` 说明技术栈、目录、命令、接口对应关系与未就绪清单。
+
+2. 修复了什么问题
+   - 修复前端构建期 Tailwind 指令未生效的问题：Next 16 需要在 `next.config.ts` 里配置 Turbopack 的 `@tailwindcss/turbopack` loader，缺了它 `@theme` / `@apply` 会被当成未知规则，构建出来的页面没有样式。
+   - 修复 `tw-animate-css` 无法被 Turbopack 解析的问题：该包只声明了 `style` 条件，裸包名导入报 `Module not found`，改为直指包内文件路径。
+   - 修复登录页被 TypeScript 拒绝的问题：App Router 的页面文件只能默认导出，命名导出会报 `TS2344: Type 'typeof import(".../app/login/page")' does not satisfy the constraint 'AppPageConfig<"/login">'`。
+
+3. 修改或优化了那些东西
+   - 前端字体改用系统字体栈（含 PingFang SC / 微软雅黑 / Noto Sans CJK SC），不再依赖构建期联网拉取 Google 字体。
+   - 未命中的接口路径统一返回与其它接口一致的 `{"error":{"code","message"}}` 错误体，避免浏览器拿到 HTML 误判接口故障。
+   - 静态响应补上 `X-Content-Type-Options`、`Referrer-Policy`、`X-Frame-Options` 与区分产物/入口的缓存策略。
+   - 服务版本号统一升到 0.3.0（`cmd/diting/serve.go` 的 `appVersion` 与 MCP 兜底版本）。
+
 ### v0.2.0  2026-12-05
 
 在 M1 后端底座（v0.1.0）之上补齐 OSV 增量同步链路：修复窗口续传与生态跳过两个导致数据不完整的缺陷，新增一次性手动触发同步的命令，并按实测把 OSV 的口径与限制写进文档。
