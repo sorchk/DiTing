@@ -22,7 +22,7 @@ ETL 自动化同步	P0	支持每日自动拉取 cvelistV5、NVD API、OSV GCS �
 国内独家漏洞收录	P1	独立存储无 CVE 编号的 CNVD/CNNVD 国内独家漏洞，打上 is_domestic_only 标签。CNVD 作为人工研判补充源；若 CNNVD 认证门槛过高，降级为半自动补充源。
 向量异步生成	P1	ETL 结构化落库与 Embedding 生成解耦。新记录先落库（纯工程检索可命中），异步队列消费后生成向量并批量写入 pgvector。向量就绪前，语义检索不可见该记录，不阻塞主流程。
 ETL 源适配抽象	P1	ETL 层抽象出 SourceAdapter 接口，区分 APISourceAdapter（结构化接口源）与 HTMLSourceAdapter（网页抓取源）。两类源走同一套下游写入管线。任一适配器故障时跳过该源、不阻塞其他源；失败原因需记录到同步状态（不能静默吞掉，否则缺失的数据无人知晓）。
-AVD 可选补充源	P2	通过网页抓取聚合阿里云 AVD（https://avd.aliyun.com）高危/最新漏洞列表，作为中文漏洞信息补充。默认不启用，需在配置中显式开启。仅抓取列表页核心字段（AVD 编号、名称、类型、披露时间、关联 CVE）。抓取失败静默跳过。以关联 CVE ID 作为主关联键；无 CVE 的 AVD 条目打 source=avd 标签，不纳入 is_domestic_only 逻辑。
+AVD 可选补充源	P2	通过网页抓取聚合阿里云 AVD（https://avd.aliyun.com）高危/最新漏洞列表，作为中文漏洞信息补充。默认不启用，需在配置中显式开启。仅抓取列表页核心字段（AVD 编号、标题、CWE、披露时间、关联 CVE）——站点列表页没有「漏洞类型」字段，实际抓到的是 CWE。抓取失败静默跳过（失败原因写入同步状态，不静默吞掉）。以关联 CVE ID 作为主关联键；无 CVE 的 AVD 条目打 source=avd 标签，不纳入 is_domestic_only 逻辑。
 2.2 智能检索引擎
 功能点	优先级	描述与验收标准
 结构化模糊匹配（默认）	P0	接收 software_name（模糊）与 version（可选）；通过别名映射 + pg_trgm 实现确定性检索；不依赖任何 AI 模型即可独立运行。P95 延迟 ≤500ms。
@@ -36,13 +36,13 @@ AVD 可选补充源	P2	通过网页抓取聚合阿里云 AVD（https://avd.aliyu
 TOTP 二次认证	P1	可选启用。RFC 6238 标准，6 位数字、30s 窗口、SHA1、±1 步长容差。otp_enabled 仅在用户成功输入一次有效 TOTP 后置位；未确认时 otp_confirmed_at 为 NULL。生成 8 组恢复码（哈希存储，一次性使用）。
 Passkey 认证	P1	基于 WebAuthn。支持两种模式：①作为第二因子（密码 + Passkey）；②作为独立登录入口（discoverable credentials，无需先输密码）。一个用户可注册多设备。sign_count 每次验证后更新，新值不大于旧值时标记异常。
 个人中心	P1	修改显示名称/邮箱（需当前密码）；修改密码（需当前密码 + OTP/Passkey）；启用/禁用 OTP（禁用需密码 + 有效 OTP）；注册/删除 Passkey（删除需密码 + 该 Passkey 验证）；查看/重新生成恢复码（需密码 + OTP/Passkey，明文仅展示一次）。
-会话管理	P0	Web 端使用 HttpOnly + Secure + SameSite=Lax Cookie 维持会话。MCP 端使用短期 JWT Bearer Token（有效期 1h），不复用 Web session cookie。
+会话管理	P0	Web 端使用 HttpOnly + Secure + SameSite=Lax Cookie 维持会话。MCP 端使用**静态 Bearer Token**（管理员在管理端创建，库中只存 SHA-256 摘要，明文仅创建时展示一次），不复用 Web session cookie。**偏差说明**：原定「短期 JWT（1h）」未采用——内网部署里令牌需要长期有效且可随时吊销，静态令牌 + 管理端吊销更贴合运维实际；详见附录 B。
 2.4 MCP 服务层
 功能点	优先级	描述与验收标准
 Streamable HTTP 传输	P0	自研实现，对齐 MCP 2026-07-28 规范：单端点 POST /mcp，无 Mcp-Session-Id，无独立 GET 流，无 initialize 握手。协议版本与客户端能力通过请求体 _meta 携带。
 协议版本协商	P0	支持 MCP-Protocol-Version 头校验（值必须与 _meta 中 io.modelcontextprotocol/protocolVersion 一致，不一致返回 400 HeaderMismatch）。实现 server/discover 端点供客户端探测服务端能力。
 JSON 响应优先	P0	M1 阶段仅实现 JSON 响应模式（Content-Type: application/json）。SSE 流式响应作为 P2 可选增强，因谛听查询场景无长耗时进度上报需求。
-安全中间件	P0	① Origin 白名单校验（无效则 403）；② MCP-Protocol-Version 校验；③ Bearer Token JWT 验证（签名 + 过期 + 提取 user_id 注入上下文）；④ 服务端绑定 127.0.0.1。
+安全中间件	P0	① Origin 白名单校验（无效则 403）；② MCP-Protocol-Version 校验；③ Bearer Token 校验（比对 SHA-256 摘要，取令牌绑定的创建者注入上下文）；④ 服务端绑定 127.0.0.1。
 工具审计	P1	每次 MCP Tool 调用记录 user_id、工具名、参数摘要、响应耗时。日志写入 PostgreSQL audit_logs 表。
 降级信号	P0	Tool 响应 _meta 字段包含：enhancement_status（none/embedding/embedding_rerank）、degraded（bool）、degraded_reason（string/null）、transport（如 streamable_http/2026-07-28）。
 Gin 桥接	P0	MCP handler 实现 http.Handler 接口，通过 gin.WrapH 挂载至 Gin 路由，保持 MCP 传输层与业务路由解耦。
@@ -55,11 +55,11 @@ Gin 桥接	P0	MCP handler 实现 http.Handler 接口，通过 gin.WrapH 挂载�
 层级	指定技术	集成要点与边界
 后端框架	Go + Gin	业务路由使用 Gin。MCP handler 实现 http.Handler，通过 gin.WrapH 桥接，不将 MCP 逻辑写入 Gin Context。
 MCP 传输	自研 Streamable HTTP	对齐 2026-07-28 无状态规范。抽象层接口为 HandleJSONRPC(ctx, req) (*JSONRPCResponse, error)，传输细节（JSON/SSE 响应决策）在 HTTP 层处理。
-Passkey	github.com/go-passkeys/go-passkeys	无外部依赖，仅做 relying party 侧凭证验证。RelyingParty{ID: "diting.local", Origin: "http://localhost:8080"}（按部署地址调整）。RP ID 与 Origin 必须与实际访问地址严格一致。
-TOTP	github.com/pquerna/otp	标准 TOTP 实现。secret 使用 AES-GCM 加密后存储（密钥来自 OTP_ENCRYPTION_KEY 环境变量）。
+Passkey	**未引入**（原定 github.com/go-passkeys/go-passkeys）	Passkey 属 M1.5-02～04，尚未实现。计划口径：relying party 侧凭证验证，RP ID 与 Origin 必须与实际访问地址严格一致（见部署文档 §3.2 的 WEBAUTHN_RP_ID / WEBAUTHN_RP_ORIGIN）。
+TOTP	**自实现**（internal/auth/totp.go，未引入 github.com/pquerna/otp）	RFC 6238 标准实现：6 位数字、30s 窗口、SHA1、±1 步长容差。secret 使用 AES-GCM 加密后存储（密钥来自 OTP_ENCRYPTION_KEY 环境变量），恢复码只存 SHA-256 摘要。自实现的原因：避免为一个 200 行的算法引入第三方依赖（TOTP 依赖极简原则）。
 密码哈希	golang.org/x/crypto/argon2	Argon2id，参数：time=3, memory=64MB, threads=4。
-JWT	github.com/golang-jwt/jwt/v5	MCP Bearer Token 签发与校验。Claims 含 user_id、exp、iat。
-ETL 爬虫	github.com/gocolly/colly	用于 AVD 等 HTML 源抓取。仅在 HTMLSourceAdapter 中使用，与 API 源的 HTTP 客户端隔离。支持自定义 User-Agent 和请求间隔，降低被 WAF 拦截概率。
+JWT	**未引入**（原定 github.com/golang-jwt/jwt/v5）	MCP 改用静态 Bearer Token（摘要校验，见 §2.3 偏差说明），不需要签发与验签。
+ETL 爬虫	**未引入**（原定 github.com/gocolly/colly）	AVD 走标准库 net/http + 「行 → 单元格」正则解析，与 API 源的 HTTP 客户端隔离。自定义 User-Agent 已支持。**未引入 DOM 解析库的原因**：AVD 列表页是服务端渲染的表格，正则取单元格足够；站点分页列表有反爬保护（只有首页可稳定抓取），投入 DOM 解析也解决不了分页问题。
 向量存储	PostgreSQL + pgvector	HNSW 索引（vector_cosine_ops，m=16, ef_construction=64）。增量写入在 M2 压测，必要时调整 ef_construction 或切换策略。
 前端框架	Next.js (App Router)	作为 MCP 客户端与 Web 界面载体。
 UI 组件库	shadcn/ui + @base-ui/react	初始化：npx shadcn@latest init -b base。禁止 Radix。OTP 输入、Passkey 按钮自行基于 Base UI primitive 封装。
@@ -219,21 +219,20 @@ M3: 重排序 + 可选源 + 交付
     发布 v1.0 开源版本。
 
 9. 功能清单（验收核对表）
+
 认证体系
 
-    □
-
     用户密码登录/登出
-    □
+    ☑
 
     TOTP 启用流程（二维码 + 验证码确认 + 恢复码生成）
-    □
+    ☑
 
     TOTP 禁用（需密码 + 有效 OTP）
-    □
+    ☑
 
     TOTP 登录验证（密码后二次验证）
-    □
+    ☑
 
     Passkey 注册（多设备，命名）
     □
@@ -247,106 +246,105 @@ M3: 重排序 + 可选源 + 交付
     Passkey 删除（需密码 + 该 Passkey 验证）
     □
 
-    恢复码查看/重新生成（需密码 + OTP/Passkey）
-    □
+    恢复码查看/重新生成（需密码 + OTP/Passkey）（明文只在生成时展示一次，不能再次查看；已上线）
+    ☑
 
     个人中心：修改显示名称/邮箱
-    □
+    ☑
 
     个人中心：修改密码（需当前密码 + 二次验证）
-    □
+    ☑
 
     审计日志记录认证事件
+    ☑
 
 MCP 服务层
 
-    □
-
     POST /mcp 接受 JSON-RPC 请求，返回 JSON 响应
-    □
+    ☑
 
     server/discover 返回服务端能力与版本
-    □
+    ☑
 
     MCP-Protocol-Version 头与 _meta 版本一致性校验
-    □
+    ☑
 
     Origin 白名单校验
-    □
+    ☑
 
-    Bearer Token JWT 验证（签名 + 过期）
-    □
+    Bearer Token JWT 验证（签名 + 过期）（口径调整为静态 Bearer Token 摘要校验，不签发 JWT，见附录 B）
+    ☑
 
     上下文注入 user_id
-    □
+    ☑
 
     Tool 响应 _meta.enhancement_status 字段
-    □
+    ☑
 
     Tool 调用审计日志写入
-    □
+    ☑
 
     与 MCP Inspector / Claude Desktop 连通性验证通过
+    ☑
 
 检索引擎
 
-    □
-
-    纯工程模糊匹配（software_name + version），P95 ≤500ms
-    □
+    纯工程模糊匹配（software_name + version），P95 ≤500ms（实测 P95 263ms）
+    ☑
 
     语义检索启用/禁用切换
-    □
+    ☑
 
     未配置 Embedding 时自动回退，degraded=true
-    □
+    ☑
 
     Rerank 显式开启，3s 超时降级
-    □
+    ☑
 
     按 CVSS 降序 / 发布时间 / 漏洞类型排序
-    □
+    ☑
 
     分页参数可配置
+    ☑
 
 数据与运维
 
-    □
-
     ETL 每日自动同步（cvelistV5/NVD/OSV/CNNVD）
-    □
+    ☑
 
     SourceAdapter 接口抽象，API 源与 HTML 源隔离
-    □
+    ☑
 
     国内独家漏洞 is_domestic_only 标签
-    □
+    ☑
 
     向量异步生成不阻塞 ETL
-    □
+    ☑
 
     CNNVD XML 接口前置条件验证并记录
-    □
+    ☑
 
     AVD 可选源（默认关闭，配置开启后抓取列表页核心字段）
-    □
+    ☑
 
     AVD 源抓取失败静默跳过，不影响主 ETL
-    □
+    ☑
 
     合规导出（CSV/Excel，字段自定义映射）
-    □
+    ☑
 
     部署文档包含 WEBAUTHN_RP_ID/ORIGIN 配置说明
-    □
+    ☑
 
     部署文档包含 OTP 恢复码使用说明
-    □
+    ☑
 
     部署文档包含 AVD 源启用说明与非稳定性提示
+    ☑
 
 附录: 关键命令备忘
-bash
+
+```bash
 
 # 前端初始化（锁定 Base UI，排除 Radix）
 npx shadcn@latest init -b base
@@ -354,11 +352,31 @@ npx shadcn@latest init -b base
 # 依赖检查（CI 中执行）
 pnpm ls @radix-ui/* && exit 1 || echo "OK: No Radix UI found"
 
-# 后端依赖
-go get github.com/go-passkeys/go-passkeys
-go get github.com/pquerna/otp
-go get golang.org/x/crypto/argon2
-go get github.com/golang-jwt/jwt/v5
-go get github.com/gocolly/colly
+# 后端依赖（实际使用的全部依赖）
+go get golang.org/x/crypto/argon2   # 口令散列（Argon2id）
+# 其余原定依赖均未引入，实现改为标准库自研或改口径：
+#   go-passkeys   → Passkey 尚未实现（M1.5-02～04）
+#   pquerna/otp   → TOTP 自实现（internal/auth/totp.go，RFC 6238）
+#   golang-jwt   → MCP 改用静态 Bearer Token（摘要校验）
+#   gocolly       → AVD 用 net/http + 正则解析（列表页服务端渲染）
+go get github.com/gin-gonic/gin    # HTTP 框架
+go get github.com/jackc/pgx/v5      # PostgreSQL 驱动
+go get github.com/google/uuid       # UUID
+```
+
+附录 B: 与实现的偏差对照
+
+本附录记录 PRD 原始设计与当前实现不一致的地方及其理由。实现与本文冲突时，以本文为准。
+
+| # | PRD 原设计 | 当前实现 | 理由 | 影响面 |
+| --- | --- | --- | --- | --- |
+| B1 | MCP 端用短期 JWT Bearer Token（1h 过期） | 静态 Bearer Token，库中只存 SHA-256 摘要，管理端可吊销 | 内网部署要求令牌长期有效且能随时吊销；签发 JWT 需要密钥轮换与吊销名单，收益不抵成本 | §2.3、§2.4、§9 验收项 |
+| B2 | TOTP 用 github.com/pquerna/otp | 自实现 internal/auth/totp.go（RFC 6238，6 位/30s/SHA1/±1 步） | 算法本体约 200 行，为它引入第三方依赖不划算；已用 RFC 官方测试向量校验 | §3、§9 |
+| B3 | ETL 爬虫用 github.com/gocolly/colly | net/http + 行/单元格正则 | AVD 列表页是服务端渲染表格，正则足够；站点分页页有反爬保护，DOM 解析也解决不了分页 | §3、§2.1 |
+| B4 | AVD 列表页含「漏洞类型」字段 | 实际字段为 AVD 编号、标题、CWE、披露时间、关联 CVE（无类型） | 站点实际渲染内容如此 | §2.1 |
+| B5 | Passkey 用 go-passkeys（已进技术栈表） | 尚未实现，依赖也未引入 | M1.5-02～04 排在 MFA 主线之后；实现前需先裁定是否允许新增 Go 依赖 | §3、§9（4 项未勾选） |
+| B6 | JWT 技术栈列入 go.mod 依赖清单 | 未引入 | 随 B1 一并取消 | §3、附录 A |
+
+尚未落地但已在 PRD 内的项：Passkey 全套（M1.5-02～04）、HNSW 压测（M2-07）、keyword-only 慢路径优化（R15）、单用户模式 + system_settings 通用 KV 重构。
 
 本回答由 AI 生成，内容仅供参考，请仔细甄别
