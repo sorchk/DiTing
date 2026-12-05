@@ -18,7 +18,9 @@ import (
 	"github.com/diting/diting/internal/testsupport"
 )
 
-// TestMigrate_CreatesAuthTables 断言迁移 0001 建出了认证与审计相关的全部表。
+// TestMigrate_CreatesAuthTables 断言认证与审计相关表在迁移全部应用后处于预期状态：
+// 单用户模式下 users / user_passkeys / user_recovery_codes 已被收尾迁移 0008 删除，
+// 其余表（会话、挑战、MCP 令牌、审计、迁移记录）仍然存在。
 func TestMigrate_CreatesAuthTables(t *testing.T) {
 	pool := testsupport.NewTestDB(t)
 	ctx := context.Background()
@@ -28,8 +30,8 @@ func TestMigrate_CreatesAuthTables(t *testing.T) {
 	}
 
 	want := []string{
-		"users", "sessions", "auth_challenges", "user_passkeys",
-		"user_recovery_codes", "mcp_tokens", "audit_logs", "schema_migrations",
+		"sessions", "auth_challenges",
+		"mcp_tokens", "audit_logs", "schema_migrations",
 	}
 	got := tableNames(t, pool)
 
@@ -38,9 +40,17 @@ func TestMigrate_CreatesAuthTables(t *testing.T) {
 			t.Errorf("迁移后缺少表 %s", name)
 		}
 	}
+
+	// 单用户模式：用户相关三表必须已被删除。
+	for _, name := range []string{"users", "user_passkeys", "user_recovery_codes"} {
+		if got[name] {
+			t.Errorf("迁移后仍存在表 %s（单用户模式应收尾迁移 0008 删除）", name)
+		}
+	}
 }
 
-// TestMigrate_AuthTableColumns 断言关键列存在（设计文档 §6.1 的硬性要求）。
+// TestMigrate_AuthTableColumns 断言关键列存在（设计文档 §6.1 的硬性要求），
+// 且用户外键列已随收尾迁移 0008 全部删除。
 func TestMigrate_AuthTableColumns(t *testing.T) {
 	pool := testsupport.NewTestDB(t)
 	ctx := context.Background()
@@ -53,9 +63,8 @@ func TestMigrate_AuthTableColumns(t *testing.T) {
 		table string
 		cols  []string
 	}{
-		{"users", []string{"role", "is_active", "failed_login_attempts", "locked_until", "must_change_password", "last_login_at"}},
-		{"audit_logs", []string{"user_id", "mcp_token_id", "action", "detail", "ip", "created_at"}},
-		{"mcp_tokens", []string{"token_prefix", "token_hash", "created_by", "revoked_at"}},
+		{"audit_logs", []string{"username", "mcp_token_id", "action", "detail", "ip", "created_at"}},
+		{"mcp_tokens", []string{"token_prefix", "token_hash", "revoked_at"}},
 	}
 	for _, c := range cases {
 		cols := columnNames(t, pool, c.table)
@@ -63,6 +72,48 @@ func TestMigrate_AuthTableColumns(t *testing.T) {
 			if !cols[col] {
 				t.Errorf("表 %s 缺少列 %s", c.table, col)
 			}
+		}
+	}
+
+	// 用户外键列必须已删除。
+	// 注意：sessions.user_id 与 audit_logs.user_id **保留**（只摘掉指向 users 的外键约束），
+	// 因为历史迁移 0001 在这两列上建了索引，而 0001 已发布、按校验和校验不可修改；
+	// 删列会让「先执行升级脚本、再运行 diting migrate」时迁移器重放 0001 失败。
+	for _, c := range []struct {
+		table string
+		col   string
+	}{
+		{"auth_challenges", "user_id"},
+		{"mcp_tokens", "created_by"},
+		{"export_templates", "created_by"},
+		{"system_settings", "updated_by"},
+	} {
+		if columnNames(t, pool, c.table)[c.col] {
+			t.Errorf("表 %s 仍存在列 %s（收尾迁移 0008 应删除）", c.table, c.col)
+		}
+	}
+
+	// 保留的两列必须还在，但指向 users 的外键约束必须已经摘掉。
+	for _, c := range []struct {
+		table string
+		col   string
+	}{
+		{"sessions", "user_id"},
+		{"audit_logs", "user_id"},
+	} {
+		if !columnNames(t, pool, c.table)[c.col] {
+			t.Errorf("表 %s 缺少保留列 %s", c.table, c.col)
+		}
+	}
+	for _, c := range []struct {
+		table string
+		col   string
+	}{
+		{"sessions", "user_id"},
+		{"audit_logs", "user_id"},
+	} {
+		if hasForeignKey(t, pool, c.table, c.col) {
+			t.Errorf("表 %s.%s 仍存在指向 users 的外键约束（收尾迁移 0008 应摘除）", c.table, c.col)
 		}
 	}
 }
@@ -76,7 +127,9 @@ func TestMigrate_AppliesAuditLogIndexes(t *testing.T) {
 		t.Fatalf("Migrate 返回错误：%v", err)
 	}
 
-	want := []string{"idx_audit_logs_user_time", "idx_audit_logs_token_time", "idx_audit_logs_time"}
+	// idx_audit_logs_user_time 建在保留列 user_id 上，因此该索引依然存在；
+	// username 列由 0007 建立对应的 idx_audit_logs_username_time。
+	want := []string{"idx_audit_logs_user_time", "idx_audit_logs_username_time", "idx_audit_logs_token_time", "idx_audit_logs_time"}
 	rows, err := pool.Query(ctx, `
 		SELECT indexname FROM pg_indexes
 		WHERE schemaname = current_schema() AND tablename = 'audit_logs'`)
@@ -243,7 +296,6 @@ func TestMigrate_CheckConstraints(t *testing.T) {
 		column string
 		want   []string
 	}{
-		{"users", "role", []string{"admin", "user"}},
 		{"vulnerabilities", "severity", []string{"critical", "high", "medium", "low", "unknown"}},
 		{"vulnerabilities", "status", []string{"active", "withdrawn", "rejected"}},
 		{"affected_products", "range_kind", []string{"semver", "cpe", "unknown"}},
@@ -283,16 +335,25 @@ func TestMigrate_NoVectorColumnYet(t *testing.T) {
 // sessions.user_id 与 mcp_tokens.created_by 的 NOT NULL 约束放宽为可空。
 //
 // 背景：这两列在 0001 里是 `NOT NULL REFERENCES users(id)`。单用户模式下
-// 应用不再往这两列写值（用户维度被去掉），但列本身要到收尾迁移 0007 才删。
+// 应用不再往这两列写值（用户维度被去掉），但列本身要到收尾迁移 0008 才删。
 // 若 0006 不先放宽约束，改造后的应用插入 session / mcp_token 会直接撞
 // NOT NULL 违例——这是一个「库结构没删干净就崩」的空档期故障。
+//
+// 本用例只应用到 0007（收尾迁移 0008 之前），因为它断言的正是「列还在、
+// 但约束已放宽」这个中间态；全部迁移应用后这两列已被删除。
 func TestMigrate_SingleUserRelaxesUserForeignKeyNotNull(t *testing.T) {
 	pool := testsupport.NewTestDB(t)
 	ctx := context.Background()
 
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatalf("Migrate 返回错误：%v", err)
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("获取连接失败：%v", err)
 	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, schemaMigrationsDDL); err != nil {
+		t.Fatalf("创建 schema_migrations 表失败：%v", err)
+	}
+	applyMigrationsUpTo(t, conn, "0008_drop_users")
 
 	for _, c := range []struct {
 		table  string
@@ -319,12 +380,12 @@ func TestMigrate_SingleUserRelaxesUserForeignKeyNotNull(t *testing.T) {
 		}
 	}
 
-	// 约束放宽不等于删列：外键与列都要留到 0007 再处理。
+	// 约束放宽不等于删列：外键与列都要留到 0008 再处理。
 	if !tableNames(t, pool)["users"] {
-		t.Error("users 表不应被 0006 删除（删表属于迁移 0007）")
+		t.Error("users 表不应被 0007 删除（删表属于收尾迁移 0008）")
 	}
 	if !columnNames(t, pool, "sessions")["user_id"] {
-		t.Error("sessions.user_id 不应被 0006 删除（删列属于迁移 0007）")
+		t.Error("sessions.user_id 不应被 0007 删除（删列属于收尾迁移 0008）")
 	}
 
 	// 关键行为：单用户模式下不写这两列也能插入。
@@ -341,13 +402,25 @@ func TestMigrate_SingleUserRelaxesUserForeignKeyNotNull(t *testing.T) {
 	}
 }
 
+// TestMigrate_SingleUserSettingsColumns 断言迁移 0007 的扩容结果：
+// system_settings 新增 7 个元数据列、audit_logs 新增 username 列，
+// 两个新索引都已建立，且 users 表仍然存在（0007 只做加法，删表留给 0008）。
+//
+// 本用例只应用到 0007（收尾迁移 0008 之前），因为它断言的正是「users 表还在」
+// 这个中间态；全部迁移应用后 users 表已被删除。
 func TestMigrate_SingleUserSettingsColumns(t *testing.T) {
 	pool := testsupport.NewTestDB(t)
 	ctx := context.Background()
 
-	if err := Migrate(ctx, pool); err != nil {
-		t.Fatalf("Migrate 返回错误：%v", err)
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("获取连接失败：%v", err)
 	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, schemaMigrationsDDL); err != nil {
+		t.Fatalf("创建 schema_migrations 表失败：%v", err)
+	}
+	applyMigrationsUpTo(t, conn, "0008_drop_users")
 
 	// system_settings 扩出的 7 个元数据列。
 	cols := columnNames(t, pool, "system_settings")
@@ -375,9 +448,9 @@ func TestMigrate_SingleUserSettingsColumns(t *testing.T) {
 		t.Errorf("audit_logs.username 应为 NOT NULL，实际 is_nullable = %s", nullable)
 	}
 
-	// 0006 只做加法：users 表必须仍然存在（删表在 0007）。
+	// 0007 只做加法：users 表必须仍然存在（删表在 0008）。
 	if !tableNames(t, pool)["users"] {
-		t.Error("users 表不应被 0006 删除（删表属于迁移 0007）")
+		t.Error("users 表不应被 0007 删除（删表属于收尾迁移 0008）")
 	}
 
 	// 两个新索引。
@@ -388,7 +461,7 @@ func TestMigrate_SingleUserSettingsColumns(t *testing.T) {
 	}
 
 	// auth.* 键是「从用户搬迁」来的，库里没有用户时不会产生。
-	// 这里造一个用户并重放 0006，得到 auth.* 键后再断言 sort_order。
+	// 这里造一个用户并重放 0007，得到 auth.* 键后再断言 sort_order。
 	if _, err := pool.Exec(ctx, `
 		INSERT INTO users (username, display_name, password_hash, role, is_active)
 		VALUES ('sortorder-user', '排序用户', 'hash', 'admin', TRUE)`); err != nil {
@@ -408,18 +481,13 @@ func TestMigrate_SingleUserSettingsColumns(t *testing.T) {
 	if target == nil {
 		t.Fatal("未找到迁移 0007_single_user_settings")
 	}
-	conn, err := pool.Acquire(ctx)
-	if err != nil {
-		t.Fatalf("获取连接失败：%v", err)
-	}
-	defer conn.Release()
 	// 先摘掉迁移记录，才能重放同一个迁移（迁移器本身不会重跑已记录的迁移）。
 	if _, err := conn.Exec(ctx,
 		`DELETE FROM schema_migrations WHERE version = '0007_single_user_settings'`); err != nil {
 		t.Fatalf("清理迁移记录失败：%v", err)
 	}
 	if err := applyMigration(ctx, conn, *target, checksum(target.body)); err != nil {
-		t.Fatalf("重放迁移 0006 失败：%v", err)
+		t.Fatalf("重放迁移 0007 失败：%v", err)
 	}
 
 	// auth.* 键的 sort_order 必须与 Task 2 的 catalog 表一致：
@@ -1256,6 +1324,31 @@ func currentSchema(t *testing.T, pool *pgxpool.Pool) string {
 	return schema
 }
 
+// hasForeignKey 判断当前 schema 下，指定表的指定列上是否还有外键约束。
+//
+// 用于验证收尾迁移 0008 摘掉了 sessions.user_id / audit_logs.user_id
+// 指向 users 的外键约束（列本身保留）。
+func hasForeignKey(t *testing.T, pool *pgxpool.Pool, table, column string) bool {
+	t.Helper()
+	ctx := context.Background()
+
+	var exists bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM pg_constraint c
+			JOIN pg_class r ON r.oid = c.conrelid
+			JOIN pg_namespace n ON n.oid = r.relnamespace
+			WHERE c.contype = 'f'
+			  AND n.nspname = current_schema()
+			  AND r.relname = $1
+			  AND pg_get_constraintdef(c.oid) LIKE '%' || $2 || '%'
+		)`, table, column).Scan(&exists); err != nil {
+		t.Fatalf("查询表 %s 列 %s 的外键约束失败：%v", table, column, err)
+	}
+	return exists
+}
+
 // hasCheckValues 判断指定 schema 的指定表上，是否存在一条针对 column 的 CHECK 约束，
 // 且它的允许值集合**恰好**等于 want（集合相等，顺序无关）。
 //
@@ -1534,6 +1627,7 @@ func TestDocsDbScripts_MatchMigrations(t *testing.T) {
 		"../../docs/db/2026-12-04-v0.1.0-vuln-sources-normalized.sql",
 		"../../docs/db/2026-12-05-v0.2.0-affected-products-ecosystem.sql",
 		"../../docs/db/2026-12-05-v0.4.0-single-user-settings.sql",
+		"../../docs/db/2026-12-05-v0.4.0-drop-users.sql",
 	}
 	for _, path := range scripts {
 		body := docsScriptBody(t, path)
@@ -1633,6 +1727,7 @@ func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
 		"../../docs/db/2026-12-04-v0.1.0-vuln-sources-normalized.sql",
 		"../../docs/db/2026-12-05-v0.2.0-affected-products-ecosystem.sql",
 		"../../docs/db/2026-12-05-v0.4.0-single-user-settings.sql",
+		"../../docs/db/2026-12-05-v0.4.0-drop-users.sql",
 	}
 	for _, path := range scripts {
 		if _, err := pool.Exec(ctx, docsScriptBody(t, path)); err != nil {
@@ -1647,11 +1742,18 @@ func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
 
 	// 重放之后表结构依旧完整。
 	for _, name := range []string{
-		"users", "vulnerabilities", "vulnerability_sources", "affected_products", "product_aliases",
+		"vulnerabilities", "vulnerability_sources", "affected_products", "product_aliases",
 		"sync_state", "sync_runs", "embedding_jobs", "system_settings", "export_templates",
 	} {
 		if !tableNames(t, pool)[name] {
 			t.Errorf("升级脚本 + 迁移之后缺少表 %s", name)
+		}
+	}
+
+	// 单用户模式：用户三表已被收尾迁移删除。
+	for _, name := range []string{"users", "user_passkeys", "user_recovery_codes"} {
+		if tableNames(t, pool)[name] {
+			t.Errorf("升级脚本 + 迁移之后仍存在表 %s（收尾迁移 0008 应删除）", name)
 		}
 	}
 
@@ -1709,22 +1811,107 @@ func stripSQLCommentsAndBlanks(s string) string {
 // 结构不变，但搬迁出来的值就错了）。AGENTS.md §4 要求两处 DDL 一致，这里补上
 // 内容级看守。
 func TestDocsScript_MatchesMigrationVerbatim(t *testing.T) {
-	const migrationPath = "migrations/0007_single_user_settings.sql"
-	const docsPath = "../../docs/db/2026-12-05-v0.4.0-single-user-settings.sql"
+	cases := []struct {
+		migrationPath string
+		docsPath      string
+	}{
+		{"migrations/0007_single_user_settings.sql", "../../docs/db/2026-12-05-v0.4.0-single-user-settings.sql"},
+		{"migrations/0008_drop_users.sql", "../../docs/db/2026-12-05-v0.4.0-drop-users.sql"},
+	}
+	for _, c := range cases {
+		migrationRaw, err := os.ReadFile(c.migrationPath)
+		if err != nil {
+			t.Fatalf("读取迁移文件 %s 失败：%v", c.migrationPath, err)
+		}
 
-	migrationRaw, err := os.ReadFile(migrationPath)
-	if err != nil {
-		t.Fatalf("读取迁移文件 %s 失败：%v", migrationPath, err)
+		// docsScriptBody 会校验首行是 SET search_path 并去掉首行。
+		docsBody := docsScriptBody(t, c.docsPath)
+
+		got := stripSQLCommentsAndBlanks(docsBody)
+		want := stripSQLCommentsAndBlanks(string(migrationRaw))
+		if got != want {
+			t.Errorf("升级脚本 %s 与迁移 %s 内容不一致（去掉空行与注释后）\n--- 迁移 ---\n%s\n--- 升级脚本 ---\n%s",
+				c.docsPath, c.migrationPath, want, got)
+		}
+	}
+}
+
+// TestMigrate_DropUsersRemovesUserTablesAndColumns 断言收尾迁移 0008
+// 删除了用户三表与全部用户外键列，且其余表未受影响。
+func TestMigrate_DropUsersRemovesUserTablesAndColumns(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate 返回错误：%v", err)
 	}
 
-	// docsScriptBody 会校验首行是 SET search_path 并去掉首行。
-	docsBody := docsScriptBody(t, docsPath)
+	// 用户三表必须消失。
+	got := tableNames(t, pool)
+	for _, name := range []string{"users", "user_passkeys", "user_recovery_codes"} {
+		if got[name] {
+			t.Errorf("收尾迁移后仍存在表 %s", name)
+		}
+	}
 
-	got := stripSQLCommentsAndBlanks(docsBody)
-	want := stripSQLCommentsAndBlanks(string(migrationRaw))
-	if got != want {
-		t.Errorf("升级脚本 %s 与迁移 %s 内容不一致（去掉空行与注释后）\n--- 迁移 ---\n%s\n--- 升级脚本 ---\n%s",
-			docsPath, migrationPath, want, got)
+	// 用户外键列必须消失（sessions.user_id 与 audit_logs.user_id 保留，见下）。
+	for _, c := range []struct {
+		table string
+		col   string
+	}{
+		{"auth_challenges", "user_id"},
+		{"mcp_tokens", "created_by"},
+		{"export_templates", "created_by"},
+		{"system_settings", "updated_by"},
+	} {
+		if columnNames(t, pool, c.table)[c.col] {
+			t.Errorf("收尾迁移后 %s.%s 仍存在", c.table, c.col)
+		}
+	}
+
+	// 保留的两列必须还在，但指向 users 的外键约束必须已摘除。
+	for _, c := range []struct {
+		table string
+		col   string
+	}{
+		{"sessions", "user_id"},
+		{"audit_logs", "user_id"},
+	} {
+		if !columnNames(t, pool, c.table)[c.col] {
+			t.Errorf("收尾迁移后缺少保留列 %s.%s", c.table, c.col)
+		}
+		if hasForeignKey(t, pool, c.table, c.col) {
+			t.Errorf("收尾迁移后 %s.%s 仍存在指向 users 的外键约束", c.table, c.col)
+		}
+	}
+
+	// 与用户无关的表与列必须保留。
+	for _, name := range []string{
+		"sessions", "auth_challenges", "mcp_tokens", "audit_logs",
+		"system_settings", "export_templates", "vulnerabilities",
+	} {
+		if !got[name] {
+			t.Errorf("收尾迁移后缺少表 %s", name)
+		}
+	}
+	if !columnNames(t, pool, "audit_logs")["username"] {
+		t.Error("audit_logs.username 不应被收尾迁移删除")
+	}
+	if !columnNames(t, pool, "system_settings")["value"] {
+		t.Error("system_settings.value 不应被收尾迁移删除")
+	}
+
+	// 删列后不写用户字段也能插入会话与 MCP 令牌。
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO sessions (token_hash, auth_level, ip, user_agent, created_at,
+		                      last_seen_at, expires_at)
+		VALUES ('hash-after-drop', 'password', '127.0.0.1', 'ua', now(), now(), now() + interval '1 hour')`); err != nil {
+		t.Errorf("收尾迁移后插入 session 应成功，实际失败：%v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO mcp_tokens (name, token_prefix, token_hash, expires_at, created_at)
+		VALUES ('t', 'pre', 'h', now() + interval '1 hour', now())`); err != nil {
+		t.Errorf("收尾迁移后插入 mcp_token 应成功，实际失败：%v", err)
 	}
 }
 

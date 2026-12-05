@@ -50,8 +50,9 @@ func TestSession_CreateAndResolve_NoUser(t *testing.T) {
 	ctx := context.Background()
 
 	// 前提：users 表若还在，必须是空的（单用户模式尚未初始化）。
+	// to_regclass 在表不存在时返回 NULL，必须用 COALESCE 兜成空串，否则扫描会失败。
 	var usersTable string
-	if err := pool.QueryRow(ctx, `SELECT to_regclass('users')::text`).Scan(&usersTable); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(to_regclass('users')::text, '')`).Scan(&usersTable); err != nil {
 		t.Fatalf("查询 users 表是否存在失败：%v", err)
 	}
 	if usersTable != "" {

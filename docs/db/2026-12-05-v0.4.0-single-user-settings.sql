@@ -52,8 +52,23 @@ CREATE INDEX IF NOT EXISTS idx_system_settings_group ON system_settings (group_n
 --     单用户模式下应用不再写 sessions.user_id 与 mcp_tokens.created_by，
 --     但这两列在 0001 里是 NOT NULL，直接不写会违反约束。
 --     本迁移只放宽约束（可回退），列本身留到收尾迁移才删。
-ALTER TABLE sessions ALTER COLUMN user_id DROP NOT NULL;
-ALTER TABLE mcp_tokens ALTER COLUMN created_by DROP NOT NULL;
+--     这里逐列判断存在性：升级脚本可能已经被 DBA 手工执行过，
+--     目标列可能已经不存在，此时必须跳过而不是报错。
+DO $$
+BEGIN
+    IF to_regclass('sessions') IS NOT NULL
+       AND EXISTS (SELECT 1 FROM pg_attribute
+                   WHERE attrelid = to_regclass('sessions')
+                     AND attname = 'user_id' AND NOT attisdropped) THEN
+        ALTER TABLE sessions ALTER COLUMN user_id DROP NOT NULL;
+    END IF;
+    IF to_regclass('mcp_tokens') IS NOT NULL
+       AND EXISTS (SELECT 1 FROM pg_attribute
+                   WHERE attrelid = to_regclass('mcp_tokens')
+                     AND attname = 'created_by' AND NOT attisdropped) THEN
+        ALTER TABLE mcp_tokens ALTER COLUMN created_by DROP NOT NULL;
+    END IF;
+END $$;
 
 -- 2) 回填既有行的基础元数据。
 --    正式名称与说明由应用启动时的 settings.EnsureCatalog 覆盖（catalog.go 是元数据唯一来源）。
@@ -174,15 +189,24 @@ BEGIN
     END IF;
 END $$;
 
--- 4) audit_logs 增加 username 列并回填（user_id 列本迁移保留，0007 再删）
+-- 4) audit_logs 增加 username 列并回填（user_id 列本迁移保留，收尾迁移再删）
 --    系统触发（user_id IS NULL）的审计行标记为 'system'；用户操作行保留历史用户名。
+--    这里逐项判断列是否存在：升级脚本可能已经被 DBA 手工执行过，
+--    user_id 列可能已经不存在，此时必须跳过而不是报错。
 ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS username TEXT NOT NULL DEFAULT 'DiTing';
-UPDATE audit_logs SET username = 'system' WHERE user_id IS NULL;
 DO $$
 BEGIN
-    IF to_regclass('users') IS NULL THEN
+    IF to_regclass('audit_logs') IS NULL THEN
         RETURN;
     END IF;
-    UPDATE audit_logs a SET username = COALESCE(u.username, 'DiTing') FROM users u WHERE u.id = a.user_id;
+    IF EXISTS (SELECT 1 FROM pg_attribute
+               WHERE attrelid = to_regclass('audit_logs')
+                 AND attname = 'user_id' AND NOT attisdropped) THEN
+        UPDATE audit_logs SET username = 'system' WHERE user_id IS NULL;
+        IF to_regclass('users') IS NOT NULL THEN
+            UPDATE audit_logs a SET username = COALESCE(u.username, 'DiTing')
+            FROM users u WHERE u.id = a.user_id;
+        END IF;
+    END IF;
 END $$;
 CREATE INDEX IF NOT EXISTS idx_audit_logs_username_time ON audit_logs (username, created_at DESC);
