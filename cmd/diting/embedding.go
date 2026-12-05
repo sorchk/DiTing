@@ -81,6 +81,8 @@ func runEmbeddingBackfill(args []string) error {
 	batch := fs.Int("batch", 32, "单批取任务条数")
 	workers := fs.Int("workers", 1, "消费并发数")
 	limit := fs.Int("limit", 0, "本轮最多处理多少条（0 表示不设上限）")
+	backoff := fs.Duration("backoff", 10*time.Second, "失败重试的退避时长（避免上游抖动时把整批判死）")
+	retryFailed := fs.Bool("retry-failed", false, "把已判失败的记录重新放回待办队列再跑一遍")
 	allowRemote := fs.Bool("allow-remote", false, "允许在非本机数据库上回填（必须显式确认目标库）")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -133,6 +135,15 @@ func runEmbeddingBackfill(args []string) error {
 	}
 	fmt.Printf("已入队 %d 条待办任务（只补 embedded_at 为空的漏洞）\n", enqueued)
 
+	// 失败记录重排：上游短暂抖动判死的记录，重新放回队列再试一次。
+	if *retryFailed {
+		requeued, err := vector.RequeueFailed(ctx, pool)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("已把 %d 条失败记录重新放回待办队列\n", requeued)
+	}
+
 	progress, err := vector.Progress(ctx, pool)
 	if err != nil {
 		return err
@@ -159,7 +170,10 @@ func runEmbeddingBackfill(args []string) error {
 		// 并发消费者：每个 worker 独立取批，SKIP LOCKED 保证不重复取到同一行。
 		for i := 0; i < *workers; i++ {
 			go func() {
-				w := vector.NewWorker(pool, embedder, vector.Options{BatchSize: batchN})
+				w := vector.NewWorker(pool, embedder, vector.Options{
+					BatchSize:    batchN,
+					RetryBackoff: *backoff,
+				})
 				st, err := w.RunOnce(ctx)
 				stats <- st
 				errs <- err
@@ -180,8 +194,18 @@ func runEmbeddingBackfill(args []string) error {
 		}
 
 		if total.Done == 0 && total.Failed == 0 && total.Retried == 0 && total.Skipped == 0 {
-			fmt.Println("待办队列已清空，回填结束")
-			break
+			// 本轮没有任何进展：要么队列真的空了，要么剩下的任务都在退避等待中。
+			// 用队列里的待办数判断，避免把「退避中」误判成「已清空」。
+			p, err := vector.Progress(ctx, pool)
+			if err != nil {
+				return err
+			}
+			if p.Pending == 0 {
+				fmt.Println("待办队列已清空，回填结束")
+				break
+			}
+			time.Sleep(2 * time.Second)
+			continue
 		}
 		processed += total.Done + total.Failed + total.Skipped
 

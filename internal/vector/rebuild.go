@@ -136,7 +136,7 @@ func Rebuild(ctx context.Context, pool *pgxpool.Pool, opts RebuildOptions) error
 		INSERT INTO embedding_jobs (vulnerability_id, status, attempts, updated_at)
 		SELECT id, 'pending', 0, NOW() FROM vulnerabilities
 		ON CONFLICT (vulnerability_id) DO UPDATE
-		    SET status='pending', attempts=0, last_error=NULL, updated_at=NOW()`); err != nil {
+		    SET status='pending', attempts=0, last_error=NULL, available_at=NULL, updated_at=NOW()`); err != nil {
 		return fmt.Errorf("vector: 重置任务队列失败: %w", err)
 	}
 

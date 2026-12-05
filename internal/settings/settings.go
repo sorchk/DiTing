@@ -206,6 +206,21 @@ func (s *Service) Invalidate() {
 	s.cache = make(map[string]cachedValue)
 }
 
+// Delete 删除一项设置，使该项回到「环境变量默认值」口径。
+//
+// 项不存在时不算错误（幂等）：界面上「清除」就是删掉库里的那一条。
+func (s *Service) Delete(ctx context.Context, key string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM system_settings WHERE key = $1`, key)
+	if err != nil {
+		return fmt.Errorf("删除设置 %s 失败：%w", key, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return nil
+	}
+	s.Invalidate()
+	return nil
+}
+
 // Effective 返回生效值：优先取库中设置，没有设置时回落到环境变量默认值。
 func (s *Service) Effective(ctx context.Context, key string, envDefault string) (string, error) {
 	val, ok, err := s.Get(ctx, key)

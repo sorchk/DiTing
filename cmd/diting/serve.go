@@ -142,6 +142,8 @@ func runServe(allowRemote bool) error {
 			return token
 		},
 		MCPHandler: mcpHandler,
+		// 系统设置服务（M1.5-10）：设置页读写的就是它。
+		Settings: settingsSvc,
 		// 手动触发同步：立即返回，同步在后台跑（M3-04）。
 		SyncTrigger: func(source string, actorID *uuid.UUID) error {
 			go runManualSync(ctx, sched, recorder, source, actorID)

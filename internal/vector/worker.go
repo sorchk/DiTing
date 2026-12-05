@@ -35,6 +35,12 @@ const (
 // defaultMaxAttempts 是失败重试上限（§6.3：3 次之后标记 failed）。
 const defaultMaxAttempts = 3
 
+// staleProcessing 是「处理中」状态的最长停留时间。
+//
+// worker 进程被强杀时来不及把任务改回 pending，任务会一直卡在 processing；
+// 超过这个时长的行视为僵死，可以安全重排。
+const staleProcessing = 10 * time.Minute
+
 // defaultBatchSize 是单轮取任务条数。
 //
 // 取批量而不是逐条：SKIP LOCKED 的收益来自一次加锁多条；
@@ -209,6 +215,7 @@ func (w *Worker) claim(ctx context.Context) ([]job, error) {
 		  FROM embedding_jobs j
 		  JOIN vulnerabilities v ON v.id = j.vulnerability_id
 		 WHERE j.status = 'pending'
+		   AND (j.available_at IS NULL OR j.available_at <= NOW())
 		 ORDER BY j.id
 		 LIMIT $1
 		   FOR UPDATE OF j SKIP LOCKED`, w.opts.BatchSize)
@@ -238,7 +245,8 @@ func (w *Worker) claim(ctx context.Context) ([]job, error) {
 		ids[i] = j.jobID
 	}
 	if _, err := tx.Exec(ctx, `
-		UPDATE embedding_jobs SET status='processing', updated_at=NOW()
+		UPDATE embedding_jobs
+		   SET status='processing', available_at = NULL, updated_at=NOW()
 		 WHERE id = ANY($1::bigint[])`, ids); err != nil {
 		return nil, fmt.Errorf("vector: 标记任务为处理中失败: %w", err)
 	}
@@ -288,11 +296,16 @@ func (w *Worker) writeVector(ctx context.Context, j job, vec []float32) error {
 }
 
 // retry 把任务放回待办并记录原因（attempts 自增）。
+//
+// available_at 写入「下次可见时间」：失败的任务不会立刻被下一轮捞出来，
+// 而是要等退避时长到点再试。没有它，一次短暂的上游抖动会在几秒内
+// 耗尽三次重试，把整批记录判成 failed（迁移 0008 的背景）。
 func (w *Worker) retry(ctx context.Context, j job, reason string) error {
 	if _, err := w.pool.Exec(ctx, `
 		UPDATE embedding_jobs
-		   SET status='pending', attempts = attempts + 1, last_error = $2, updated_at = NOW()
-		 WHERE id = $1`, j.jobID, truncate(reason)); err != nil {
+		   SET status='pending', attempts = attempts + 1, last_error = $2,
+		       available_at = NOW() + make_interval(secs => $3), updated_at = NOW()
+		 WHERE id = $1`, j.jobID, truncate(reason), w.opts.RetryBackoff.Seconds()); err != nil {
 		return fmt.Errorf("vector: 回队失败: %w", err)
 	}
 	return nil
@@ -428,6 +441,9 @@ func Enqueue(ctx context.Context, tx pgx.Tx, vulnID string) error {
 //
 // 首次全量回填的入口（M2-02 / D19）：只补 embedded_at IS NULL 的行，
 // 已经算过的不重复排队，因此可以反复执行。
+//
+// 冲突时只把「已判失败」的任务重新排队，并且把 attempts 清零：
+// 失败重试次数已经用完，不清零的话任务会被立刻再次判死（永远出不来）。
 func EnqueueAllMissing(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 	if pool == nil {
 		return 0, errors.New("vector: 未配置数据库连接池")
@@ -438,10 +454,35 @@ func EnqueueAllMissing(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
 		  FROM vulnerabilities v
 		 WHERE v.embedded_at IS NULL
 		ON CONFLICT (vulnerability_id) DO UPDATE
-		    SET status='pending', updated_at=NOW()
-		  WHERE embedding_jobs.status <> 'pending'`)
+		    SET status='pending', attempts=0, last_error=NULL,
+		        available_at=NULL, updated_at=NOW()
+		  WHERE embedding_jobs.status = 'failed'`)
 	if err != nil {
 		return 0, fmt.Errorf("vector: 批量入队失败: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+// RequeueFailed 把已判失败（以及长时间卡在处理中）的任务重新放回待办队列，返回条数。
+//
+// 用途：向量服务短暂不可用时，任务会被判死并写入 last_error；
+// 服务恢复后用这条把记录捞回来重排（配合 --retry-failed）。
+//
+// 卡在 processing 的行：worker 进程被杀掉时来不及回写状态，
+// 超过 staleProcessing 仍停在 processing 的行一并捞回。
+func RequeueFailed(ctx context.Context, pool *pgxpool.Pool) (int64, error) {
+	if pool == nil {
+		return 0, errors.New("vector: 未配置数据库连接池")
+	}
+	tag, err := pool.Exec(ctx, `
+		UPDATE embedding_jobs
+		   SET status='pending', attempts=0, last_error=NULL,
+		       available_at=NULL, updated_at=NOW()
+		 WHERE status='failed'
+		    OR (status='processing' AND updated_at < NOW() - $1::interval)`,
+		staleProcessing.String())
+	if err != nil {
+		return 0, fmt.Errorf("vector: 重排失败任务失败: %w", err)
 	}
 	return tag.RowsAffected(), nil
 }

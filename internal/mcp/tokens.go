@@ -71,26 +71,50 @@ func CreateToken(ctx context.Context, pool *pgxpool.Pool, name string, createdBy
 	return plaintext, id, nil
 }
 
+// RevokeToken 吊销一条令牌。
+//
+// 吊销后该令牌立即失效（校验时 revoked_at IS NULL 才通过）。
+// 重复吊销不算错误：界面上「吊销」是幂等操作。
+func RevokeToken(ctx context.Context, pool *pgxpool.Pool, id uuid.UUID) error {
+	if pool == nil {
+		return errors.New("未配置数据库连接池")
+	}
+	tag, err := pool.Exec(ctx,
+		`UPDATE mcp_tokens SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL`, id)
+	if err != nil {
+		return fmt.Errorf("吊销令牌失败：%w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		// 行不存在或已吊销：都视为「已经是吊销状态」，不报错。
+		return nil
+	}
+	return nil
+}
+
 // TokenSummary 是令牌的公开信息（不含任何可用于认证的内容）。
 type TokenSummary struct {
-	ID         uuid.UUID
-	Name       string
-	Prefix     string
-	CreatedBy  uuid.UUID
-	LastUsedAt *string
-	RevokedAt  *string
-	CreatedAt  string
+	ID        uuid.UUID
+	Name      string
+	Prefix    string
+	CreatedBy uuid.UUID
+	// CreatorName 是创建者的用户名；创建者已被删除时为空。
+	CreatorName string
+	LastUsedAt  *string
+	RevokedAt   *string
+	CreatedAt   string
 }
 
 // ListTokens 列出全部令牌（含已吊销），按创建时间倒序。
 func ListTokens(ctx context.Context, pool *pgxpool.Pool) ([]TokenSummary, error) {
 	rows, err := pool.Query(ctx,
-		`SELECT id, name, token_prefix, created_by,
-		        to_char(last_used_at, 'YYYY-MM-DD HH24:MI:SS'),
-		        to_char(revoked_at, 'YYYY-MM-DD HH24:MI:SS'),
-		        to_char(created_at, 'YYYY-MM-DD HH24:MI:SS')
-		   FROM mcp_tokens
-		  ORDER BY created_at DESC`)
+		`SELECT t.id, t.name, t.token_prefix, t.created_by,
+		        u.username,
+		        to_char(t.last_used_at, 'YYYY-MM-DD HH24:MI:SS'),
+		        to_char(t.revoked_at, 'YYYY-MM-DD HH24:MI:SS'),
+		        to_char(t.created_at, 'YYYY-MM-DD HH24:MI:SS')
+		   FROM mcp_tokens t
+		   LEFT JOIN users u ON u.id = t.created_by
+		  ORDER BY t.created_at DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("读取令牌列表失败：%w", err)
 	}
@@ -99,7 +123,7 @@ func ListTokens(ctx context.Context, pool *pgxpool.Pool) ([]TokenSummary, error)
 	var out []TokenSummary
 	for rows.Next() {
 		var t TokenSummary
-		if err := rows.Scan(&t.ID, &t.Name, &t.Prefix, &t.CreatedBy,
+		if err := rows.Scan(&t.ID, &t.Name, &t.Prefix, &t.CreatedBy, &t.CreatorName,
 			&t.LastUsedAt, &t.RevokedAt, &t.CreatedAt); err != nil {
 			return nil, fmt.Errorf("读取令牌列表失败：%w", err)
 		}

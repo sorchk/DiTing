@@ -18,6 +18,7 @@ import (
 	"github.com/diting/diting/internal/auth"
 	"github.com/diting/diting/internal/config"
 	"github.com/diting/diting/internal/search"
+	"github.com/diting/diting/internal/settings"
 )
 
 // 会话 Cookie 名称。
@@ -81,6 +82,10 @@ type Deps struct {
 	// MCP 走独立端点 POST /mcp，不在 REST 前缀内；
 	// 它用 Bearer Token 认证，不依赖会话，因此不受 CSRF 守卫约束。
 	MCPHandler http.Handler
+	// Settings 是系统设置服务（可为 nil）。
+	//
+	// 为 nil 时系统设置接口只读返回环境变量口径，写入操作返回错误。
+	Settings *settings.Service
 	// SyncTrigger 触发一次数据源同步（可为 nil）。
 	//
 	// 运维界面 POST /etl/sources/:name/sync 走它。要求实现是**异步**的：
@@ -143,6 +148,17 @@ func NewRouter(deps Deps) *gin.Engine {
 
 	// 审计日志只读查询（D15）。仅 admin。
 	v1.GET("/audit-logs", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin(), s.handleListAuditLogs)
+
+	// MCP 令牌管理（M1.5-08）。仅 admin：令牌等价于外部客户端的钥匙。
+	tokens := v1.Group("/mcp-tokens", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin())
+	tokens.GET("", s.handleListTokens)
+	tokens.POST("", s.handleCreateToken)
+	tokens.POST("/:id/revoke", s.handleRevokeToken)
+
+	// 系统设置（M1.5-10）。仅 admin。
+	v1.GET("/settings", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin(), s.handleListSettings)
+	v1.PATCH("/settings", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin(), s.handleUpdateSettings)
+	v1.POST("/settings/test", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin(), s.handleTestSettings)
 
 	// 健康检查：不做鉴权，供负载均衡与容器探针使用。
 	r.GET("/healthz", s.handleHealthz)

@@ -17,7 +17,7 @@
 | 管理接口 | 用户、MCP 令牌、系统设置、审计 | ✅ |
 | 语义检索 | pgvector + Embedding（OpenAI 兼容）；未配置/故障/回填未完成时自动降级并标记原因 | ✅ M2，Rerank ⏳ M3 |
 | 运维与审计 | 同步状态、手动触发同步、向量回填进度；审计日志按动作/时间只读查询 | ✅ M3-04 |
-| Web 前端 | Next.js 静态导出，由 Go 内嵌托管；登录、检索、用户管理、同步运维、审计日志可用 | ✅ |
+| Web 前端 | Next.js 静态导出，由 Go 内嵌托管；登录、检索、用户管理、令牌管理、系统设置、同步运维、审计日志可用 | ✅ |
 
 ## 架构
 
@@ -83,7 +83,7 @@ make build
 | `diting serve [--allow-remote]` | 启动 HTTP 服务（REST + MCP 同端口，含 ETL 调度） |
 | `diting migrate [--allow-remote]` | 执行数据库迁移 |
 | `diting sync [--source <来源>] [--ecosystems <列表>] [--allow-remote]` | 立即触发一次增量同步（与定时调度共用同一适配器与游标） |
-| `diting embedding backfill [--batch <条数>] [--workers <并发>] [--limit <条数>] [--allow-remote]` | 为一轮向量回填（补 embedded_at 为空的漏洞，可重入、可中断） |
+| `diting embedding backfill [--batch <条数>] [--workers <并发>] [--limit <条数>] [--backoff <退避>] [--retry-failed] [--allow-remote]` | 向量回填（补 embedded_at 为空的漏洞，可重入、可中断；`--retry-failed` 把已判失败的记录重新排队） |
 | `diting embedding rebuild [--dim <维度>] [--allow-remote]` | 换维度重建（丢弃已有向量、重置待办队列，需重新回填） |
 | `diting import cvelistv5 [--archive <路径> \| --url <资产地址>]` | 从 cvelistV5 全量归档导入 CVE 记录 |
 | `diting import cnnvd <文件或目录>` | 从官方 XML 包手工导入 CNNVD 记录 |
@@ -106,6 +106,22 @@ make build
 | `GET /healthz` | 健康检查，不鉴权，供反向代理与容器探针使用 |
 
 手动触发的同步会写审计事件（`etl.sync_start` / `etl.sync_end` / `etl.sync_failed`），可在审计页查到操作者与结果。
+
+## 管理端
+
+管理端页面（仅管理员）与其对应接口：
+
+| 页面 | 接口 | 说明 |
+| --- | --- | --- |
+| `/admin/users` | `/api/v1/users` | 用户管理：创建、改角色、停用、重置密码 |
+| `/admin/tokens` | `/api/v1/mcp-tokens` | MCP 令牌管理：列出、创建（**明文只显示一次**）、吊销 |
+| `/admin/settings` | `/api/v1/settings`、`/api/v1/settings/test` | 系统设置：分组展示、保存、清除单项、连通性测试 |
+| `/admin/etl` | `/api/v1/etl/*` | 同步运维：数据源状态、手动触发同步、向量回填进度 |
+| `/admin/audit` | `/api/v1/audit-logs` | 审计日志：按动作与时间范围只读查询 |
+
+系统设置的取值口径是**库中设置优先、环境变量兜底**：`null` 表示清除该项、回到环境变量口径。
+敏感项（向量服务与重排服务的 API Key）存库加密，接口只回显「是否已配置」与末尾提示，不回显明文。
+向量维度（`embedding.dim`）只读——改维度必须走 `diting embedding rebuild` 重建（设计与实现见 docs/superpowers/specs）。
 
 ## 持续集成
 

@@ -163,7 +163,8 @@ func TestWorkerRetriesThenMarksFailed(t *testing.T) {
 		t.Fatalf("构造客户端失败：%v", err)
 	}
 
-	opts := Options{MaxAttempts: 3, RetryBackoff: time.Millisecond}
+	// 退避设为 0：本用例只关心「重试到上限即判死」，退避行为另有专门用例。
+	opts := Options{MaxAttempts: 3, RetryBackoff: 0}
 	// 失败一次记一次重试：连跑 3 轮才到上限。
 	for i := 0; i < 3; i++ {
 		if _, err := NewWorker(pool, client, opts).RunOnce(ctx); err != nil {
@@ -246,6 +247,137 @@ func TestWorkerRequeuesOnAttemptLimit(t *testing.T) {
 	}
 	if status != "failed" {
 		t.Errorf("超限任务应被标记 failed，实际 %s", status)
+	}
+}
+
+// TestWorkerBackoffHidesJobUntilDue 失败的任务在退避到期前不该被再次捞出来。
+//
+// 这是迁移 0008 的核心行为：上游短暂返回 503 时，若失败任务立刻可见，
+// 三次重试会在几秒内耗尽，整批记录被判死。
+func TestWorkerBackoffHidesJobUntilDue(t *testing.T) {
+	pool := newPool(t)
+	ctx := context.Background()
+
+	vulnID := insertVuln(t, pool, "CVE-2024-0005", "log4j 远程代码执行")
+	enqueue(t, pool, vulnID)
+
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte(`{"error":{"message":"upstream connection failed"}}`))
+	}))
+	defer srv.Close()
+
+	client, err := embedding.New(embedding.Config{
+		BaseURL: srv.URL, Model: "bge-m3", Dim: 1024, Timeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("构造客户端失败：%v", err)
+	}
+
+	opts := Options{MaxAttempts: 3, RetryBackoff: 30 * time.Second}
+	if _, err := NewWorker(pool, client, opts).RunOnce(ctx); err != nil {
+		t.Fatalf("RunOnce 返回错误：%v", err)
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("首轮应只请求 1 次，实际 %d", hits.Load())
+	}
+
+	// 退避未到期：任务不可见，这一轮不会再请求向量服务。
+	stats, err := NewWorker(pool, client, opts).RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("第二轮 RunOnce 返回错误：%v", err)
+	}
+	if hits.Load() != 1 {
+		t.Errorf("退避期内不应再次请求向量服务，实际请求 %d 次", hits.Load())
+	}
+	if stats.Retried != 0 || stats.Done != 0 {
+		t.Errorf("退避期内本轮不应有进展，实际 done=%d retried=%d", stats.Done, stats.Retried)
+	}
+
+	var status string
+	var attempts int
+	if err := pool.QueryRow(ctx,
+		`SELECT status, attempts FROM embedding_jobs WHERE vulnerability_id=$1::uuid`,
+		vulnID).Scan(&status, &attempts); err != nil {
+		t.Fatalf("查询任务状态失败：%v", err)
+	}
+	if status != "pending" {
+		t.Errorf("退避中的任务应保持 pending，实际 %s", status)
+	}
+	if attempts != 1 {
+		t.Errorf("attempts 应为 1，实际 %d", attempts)
+	}
+}
+
+// TestRequeueFailedResetsAttempts 失败的任务重排后应当回到 pending 且 attempts 清零。
+func TestRequeueFailedResetsAttempts(t *testing.T) {
+	pool := newPool(t)
+	ctx := context.Background()
+
+	vulnID := insertVuln(t, pool, "CVE-2024-0006", "fastjson 反序列化")
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO embedding_jobs (vulnerability_id, status, attempts, last_error)
+		 VALUES ($1,'failed',3,'boom')`, vulnID); err != nil {
+		t.Fatalf("写入失败任务失败：%v", err)
+	}
+
+	n, err := RequeueFailed(ctx, pool)
+	if err != nil {
+		t.Fatalf("重排失败任务出错：%v", err)
+	}
+	if n != 1 {
+		t.Fatalf("应重排 1 条，实际 %d", n)
+	}
+
+	var status string
+	var attempts int
+	var lastErr *string
+	if err := pool.QueryRow(ctx,
+		`SELECT status, attempts, last_error FROM embedding_jobs WHERE vulnerability_id=$1::uuid`,
+		vulnID).Scan(&status, &attempts, &lastErr); err != nil {
+		t.Fatalf("查询任务状态失败：%v", err)
+	}
+	if status != "pending" {
+		t.Errorf("重排后应回到 pending，实际 %s", status)
+	}
+	if attempts != 0 {
+		t.Errorf("重排后 attempts 应清零，实际 %d", attempts)
+	}
+	if lastErr != nil {
+		t.Errorf("重排后应清空 last_error，实际 %q", *lastErr)
+	}
+}
+
+// TestEnqueueAllMissingResetsFailedTasks 全量入队时，失败任务应当重新排队且 attempts 清零。
+func TestEnqueueAllMissingResetsFailedTasks(t *testing.T) {
+	pool := newPool(t)
+	ctx := context.Background()
+
+	vulnID := insertVuln(t, pool, "CVE-2024-0007", "spring4shell")
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO embedding_jobs (vulnerability_id, status, attempts, last_error)
+		 VALUES ($1,'failed',3,'boom')`, vulnID); err != nil {
+		t.Fatalf("写入失败任务失败：%v", err)
+	}
+
+	if _, err := EnqueueAllMissing(ctx, pool); err != nil {
+		t.Fatalf("全量入队出错：%v", err)
+	}
+
+	var status string
+	var attempts int
+	if err := pool.QueryRow(ctx,
+		`SELECT status, attempts FROM embedding_jobs WHERE vulnerability_id=$1::uuid`,
+		vulnID).Scan(&status, &attempts); err != nil {
+		t.Fatalf("查询任务状态失败：%v", err)
+	}
+	if status != "pending" {
+		t.Errorf("失败任务应被重新排队，实际 %s", status)
+	}
+	if attempts != 0 {
+		t.Errorf("attempts 应清零（否则会被立刻判死），实际 %d", attempts)
 	}
 }
 

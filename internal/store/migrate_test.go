@@ -846,6 +846,7 @@ func TestDocsDbScripts_MatchMigrations(t *testing.T) {
 		"../../docs/db/2026-12-05-v0.2.0-affected-products-ecosystem.sql",
 		"../../docs/db/2026-12-05-v0.3.1-search-covering-indexes.sql",
 		"../../docs/db/2026-12-05-v0.4.0-embedding-vectors.sql",
+		"../../docs/db/2026-12-06-v0.4.0-embedding-retry-backoff.sql",
 	}
 	for _, path := range scripts {
 		body := docsScriptBody(t, path)
@@ -946,6 +947,7 @@ func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
 		"../../docs/db/2026-12-05-v0.2.0-affected-products-ecosystem.sql",
 		"../../docs/db/2026-12-05-v0.3.1-search-covering-indexes.sql",
 		"../../docs/db/2026-12-05-v0.4.0-embedding-vectors.sql",
+		"../../docs/db/2026-12-06-v0.4.0-embedding-retry-backoff.sql",
 	}
 	for _, path := range scripts {
 		if _, err := pool.Exec(ctx, docsScriptBody(t, path)); err != nil {

@@ -158,3 +158,55 @@ export interface AuditLogsResponse {
   page: number;
   page_size: number;
 }
+
+/** MCP 令牌（GET /mcp-tokens 的一项）。 */
+export interface MCPToken {
+  id: string;
+  name: string;
+  prefix: string;
+  creator: string;
+  last_used_at?: string;
+  revoked_at?: string;
+  created_at: string;
+  revoked: boolean;
+}
+
+/** MCP 令牌列表响应（GET /mcp-tokens）。 */
+export interface MCPTokenListResponse {
+  items: MCPToken[];
+}
+
+/** MCP 令牌创建响应（POST /mcp-tokens），token 是明文，只出现一次。 */
+export interface MCPTokenCreatedResponse {
+  id: string;
+  name: string;
+  token: string;
+}
+
+/** 系统设置项（GET /settings 的一项）。 */
+export interface SettingItem {
+  key: string;
+  label: string;
+  group: string;
+  type: string;
+  description: string;
+  read_only: boolean;
+  value?: string;
+  configured?: boolean;
+  hint?: string;
+  source?: string;
+}
+
+/** 系统设置列表响应（GET /settings）。 */
+export interface SettingsResponse {
+  items: SettingItem[];
+}
+
+/** 连通性测试响应（POST /settings/test）。 */
+export interface SettingsTestResponse {
+  target: string;
+  ok: boolean;
+  detail?: string;
+  message?: string;
+  latency_ms: number;
+}
