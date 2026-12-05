@@ -24,6 +24,7 @@
    - **前端 MCP 令牌页与系统设置页（M1.5-08 / M1.5-10）**：`/admin/tokens` 由占位页换成真实页面——令牌列表（名称/前缀/创建者/最近使用/状态）+ 创建对话框 + 一次性展示明文的对话框（带复制按钮）；`/admin/settings` 由占位页换成按分组（向量服务/重排服务/AI 代理/数据同步）分组的设置表单，支持保存、清除单项与连通性测试。
    - **向量任务失败退避（迁移 `0008_embedding_retry_backoff`）**：`embedding_jobs` 增 `available_at` 列，失败任务写入「下次可见时间」，退避未到期的任务不会被再次捞出。对应升级脚本 `docs/db/2026-12-06-v0.4.0-embedding-retry-backoff.sql`。
    - **失败任务重排**：`diting embedding backfill --retry-failed` 把已判失败的记录（以及卡在 `processing` 超过 10 分钟的僵死记录）放回待办队列并清零重试次数；`--backoff` 控制退避时长（默认 10 秒）。
+   - **部署文档 `docs/deployment.md`（M3-05）**：一份让内网运维独立上线的完整手册——单端口单进程形态与资源基线、数据库与扩展前置条件（`pg_trgm` 必装、`vector` 需超级用户装）、完整环境变量清单（按服务/WebAuthn/数据库/MCP/AI/ETL 分组，标注默认值与是否必填）、首次部署八步（迁移 → 初始化令牌 → 建首个管理员 → 起服务 → 反代 → 验收）、Nginx 反代示例（含 SSE 需要的 `proxy_buffering off`）、固定域名与 WebAuthn 的硬约束、初始化令牌与 `diting admin reset-password` 两条破窗通道、MCP 静态 Bearer Token 的配置方式与「不是 OAuth 2.1」的说明、ETL 自动同步与 CNNVD 手工通道、语义检索配置与回填/重建操作、**实测磁盘预算**（整库 6.7GB，向量列 4.1KB/行、全量约 2.8GB，HNSW 索引预估 4–5.5GB，建议预留 25GB）、**审计表容量估算**（300–600B/行，按 100/1000/10000 条每天给出年/五年占用与归档 SQL）、备份恢复流程（含恢复后复查清单）、监控项、升级流程、故障排查表与上线安全清单。文档里对**尚未上线的部分直接写明现状**（TOTP/Passkey/恢复码未实现、AVD 适配器未实现故 `ETL_AVD_ENABLED` 当前无效、Rerank 功能未上线），不做模糊表述。
 
 2. 修复了什么问题
    - 修复 MCP 工具入参 `enable_semantic` / `enable_rerank` 解析后即被丢弃、语义检索开关形同虚设的问题。

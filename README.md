@@ -159,6 +159,7 @@ docs/                  设计与计划文档、数据库升级脚本
 
 ## 文档
 
+- 部署文档：`docs/deployment.md`（内网运维独立上线手册：环境变量、反向代理、初始化与破窗、MCP 接入、磁盘预算、备份、故障排查、上线安全清单）
 - 设计文档：`docs/superpowers/specs/2026-12-04-diting-design.md`
 - 实施计划：`docs/superpowers/plans/2026-12-04-diting-m1-backend.md`
 - 开发说明：`docs/README-dev.md`
