@@ -4,7 +4,7 @@
 // 都在这里声明：设置页按 Catalog 渲染，EnsureCatalog 在服务启动时把同一份
 // 元数据播种进库里。改键位只改这里一处。
 //
-// 与迁移脚本 internal/store/migrations/0006_single_user_settings.sql 里
+// 与迁移脚本 internal/store/migrations/0007_single_user_settings.sql 里
 // 搬迁 auth.* 时写下的元数据必须保持一致（键名、类型、敏感标记、排序）。
 package settings
 
