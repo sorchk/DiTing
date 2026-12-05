@@ -16,15 +16,18 @@ import (
 	"github.com/diting/diting/internal/audit"
 	"github.com/diting/diting/internal/auth"
 	"github.com/diting/diting/internal/config"
+	"github.com/diting/diting/internal/settings"
 	"github.com/diting/diting/internal/store"
 	"github.com/diting/diting/internal/testsupport"
 )
 
 const (
 	testSetupToken = "test-setup-token"
-	testOrigin     = "http://localhost:9191"
-	testAdminPass  = "admin-password"
-	testUserPass   = "user-password"
+	// testEncKey 是测试用的 32 字节 AES-GCM 密钥（生产用 OTP_ENCRYPTION_KEY）。
+	testEncKey    = "0123456789abcdef0123456789abcdef"
+	testOrigin    = "http://localhost:9191"
+	testAdminPass = "admin-password"
+	testUserPass  = "user-password"
 )
 
 // env 是 API 测试的运行环境：隔离的测试 schema + 配置 + 路由。
@@ -63,6 +66,12 @@ func newEnv(t *testing.T) *env {
 	pool := testsupportPool(t)
 	cfg := testCfg()
 
+	// 单用户模式：认证状态存在 system_settings，路由必须拿到 Settings 服务。
+	settingsSvc := settings.New(pool, []byte(testEncKey))
+	if err := settingsSvc.EnsureCatalog(t.Context()); err != nil {
+		t.Fatalf("初始化设置元数据失败：%v", err)
+	}
+
 	gin.SetMode(gin.TestMode)
 	return &env{
 		pool: pool,
@@ -72,6 +81,7 @@ func newEnv(t *testing.T) *env {
 			Cfg:      cfg,
 			Sessions: auth.NewSessionManager(pool, cfg.SessionTTL),
 			Audit:    audit.New(pool),
+			Settings: settingsSvc,
 		}),
 	}
 }
@@ -155,7 +165,6 @@ func errorCode(t *testing.T, rr *httptest.ResponseRecorder) string {
 func (e *env) setupAdmin(t *testing.T) string {
 	t.Helper()
 	rr := e.do(t, http.MethodPost, "/api/v1/setup", map[string]any{
-		"username":        "admin",
 		"password":        testAdminPass,
 		"display_name":    "管理员",
 		"bootstrap_token": testSetupToken,
@@ -163,14 +172,22 @@ func (e *env) setupAdmin(t *testing.T) string {
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("初始化失败：HTTP %d，响应体 %s", rr.Code, rr.Body.String())
 	}
+
+	// 初始化后处于「必须改密」状态，多数接口会被拦截。
+	// 测试关心的是业务行为而不是改密流程，因此这里直接清掉该标记
+	// （改密流程本身有 TestChangePassword_* 与 TestMustChangePasswordRestrictsEndpoints 覆盖）。
+	if _, err := e.pool.Exec(t.Context(),
+		`UPDATE system_settings SET value = 'false'::jsonb WHERE key = 'auth.must_change_password'`); err != nil {
+		t.Fatalf("清理强制改密标记失败：%v", err)
+	}
 	return e.login(t, "admin", testAdminPass)
 }
 
 // login 登录并返回会话 Cookie 值。
 func (e *env) login(t *testing.T, username, password string) string {
 	t.Helper()
+	_ = username // 单用户模式下登录只需要密码
 	rr := e.do(t, http.MethodPost, "/api/v1/auth/login", map[string]any{
-		"username": username,
 		"password": password,
 	})
 	if rr.Code != http.StatusOK {
@@ -194,31 +211,12 @@ func (e *env) login(t *testing.T, username, password string) string {
 	return ""
 }
 
-// createUser 以 admin 身份创建用户，返回用户 ID。
-func (e *env) createUser(t *testing.T, adminCookie, username, password, role string) string {
-	t.Helper()
-	rr := e.do(t, http.MethodPost, "/api/v1/users", map[string]any{
-		"username": username,
-		"password": password,
-		"role":     role,
-	}, withCookie(adminCookie))
-	if rr.Code != http.StatusCreated {
-		t.Fatalf("创建用户失败：HTTP %d，响应体 %s", rr.Code, rr.Body.String())
-	}
-	var created struct {
-		ID string `json:"id"`
-	}
-	decodeJSON(t, rr, &created)
-	return created.ID
-}
-
 // TestSetupAndLoginFlow 覆盖初始化 → 登录 → 读取资料 → 登出的完整链路。
 func TestSetupAndLoginFlow(t *testing.T) {
 	e := newEnv(t)
 
 	// 缺初始化令牌 → 403。
 	rr := e.do(t, http.MethodPost, "/api/v1/setup", map[string]any{
-		"username": "admin",
 		"password": testAdminPass,
 	})
 	if rr.Code != http.StatusForbidden {
@@ -230,7 +228,6 @@ func TestSetupAndLoginFlow(t *testing.T) {
 
 	// 初始化令牌错误 → 403。
 	rr = e.do(t, http.MethodPost, "/api/v1/setup", map[string]any{
-		"username": "admin",
 		"password": testAdminPass,
 	}, func(r *http.Request) { r.Header.Set("X-Setup-Token", "wrong") })
 	if rr.Code != http.StatusForbidden {
@@ -239,27 +236,25 @@ func TestSetupAndLoginFlow(t *testing.T) {
 
 	// 正确的初始化令牌 → 201，且创建的是 admin。
 	rr = e.do(t, http.MethodPost, "/api/v1/setup", map[string]any{
-		"username":        "admin",
 		"password":        testAdminPass,
 		"display_name":    "管理员",
-		"email":           "admin@example.com",
 		"bootstrap_token": testSetupToken,
 	})
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("初始化应返回 201，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
 	}
 	var created struct {
-		Username string `json:"username"`
-		Role     string `json:"role"`
+		OK                 bool   `json:"ok"`
+		Username           string `json:"username"`
+		MustChangePassword bool   `json:"must_change_password"`
 	}
 	decodeJSON(t, rr, &created)
-	if created.Username != "admin" || created.Role != "admin" {
-		t.Errorf("创建的用户 = %+v，期望 username=admin role=admin", created)
+	if !created.OK || created.Username != "管理员" || !created.MustChangePassword {
+		t.Errorf("初始化响应 = %+v，期望 ok=true username=管理员 must_change_password=true", created)
 	}
 
 	// 密码正确 → 200 + Set-Cookie。
 	rr = e.do(t, http.MethodPost, "/api/v1/auth/login", map[string]any{
-		"username": "admin",
 		"password": testAdminPass,
 	})
 	if rr.Code != http.StatusOK {
@@ -294,13 +289,14 @@ func TestSetupAndLoginFlow(t *testing.T) {
 	}
 	var me map[string]any
 	decodeJSON(t, rr, &me)
-	for _, key := range []string{"id", "username", "display_name", "email", "role", "must_change_password", "otp_enabled"} {
+	// 单用户模式没有 id / email / role：账号信息来自 system_settings。
+	for _, key := range []string{"username", "display_name", "must_change_password", "otp_enabled", "passkey_count"} {
 		if _, ok := me[key]; !ok {
 			t.Errorf("响应缺少字段 %q：%s", key, rr.Body.String())
 		}
 	}
-	if me["username"] != "admin" {
-		t.Errorf("username = %v，期望 admin", me["username"])
+	if me["username"] != "管理员" {
+		t.Errorf("username = %v，期望 管理员", me["username"])
 	}
 
 	// 登出 → 之后读取资料 → 401。
@@ -320,7 +316,6 @@ func TestSetupOnlyOnce(t *testing.T) {
 	e.setupAdmin(t)
 
 	rr := e.do(t, http.MethodPost, "/api/v1/setup", map[string]any{
-		"username":        "admin2",
 		"password":        testAdminPass,
 		"bootstrap_token": testSetupToken,
 	})
@@ -338,7 +333,6 @@ func TestSetupTokenNotConfigured(t *testing.T) {
 	e.cfg.SetupToken = ""
 
 	rr := e.do(t, http.MethodPost, "/api/v1/setup", map[string]any{
-		"username": "admin",
 		"password": testAdminPass,
 	})
 	if rr.Code != http.StatusForbidden {
@@ -357,6 +351,11 @@ func TestSetupAcceptsBootstrapTokenFromSettings(t *testing.T) {
 	cfg.SetupToken = ""
 	stored := "stored-bootstrap-token"
 
+	settingsSvc := settings.New(pool, []byte(testEncKey))
+	if err := settingsSvc.EnsureCatalog(t.Context()); err != nil {
+		t.Fatalf("初始化设置元数据失败：%v", err)
+	}
+
 	gin.SetMode(gin.TestMode)
 	e := &env{
 		pool: pool,
@@ -366,13 +365,13 @@ func TestSetupAcceptsBootstrapTokenFromSettings(t *testing.T) {
 			Cfg:            cfg,
 			Sessions:       auth.NewSessionManager(pool, cfg.SessionTTL),
 			Audit:          audit.New(pool),
+			Settings:       settingsSvc,
 			BootstrapToken: func(ctx context.Context) string { return stored },
 		}),
 	}
 
 	// 令牌不匹配：拒绝，且错误码是「无效令牌」而不是「未配置令牌」。
 	wrong := e.do(t, http.MethodPost, "/api/v1/setup", map[string]any{
-		"username":        "admin",
 		"password":        testAdminPass,
 		"bootstrap_token": "wrong-token",
 	})
@@ -385,7 +384,6 @@ func TestSetupAcceptsBootstrapTokenFromSettings(t *testing.T) {
 
 	// 令牌正确：初始化成功。
 	ok := e.do(t, http.MethodPost, "/api/v1/setup", map[string]any{
-		"username":        "admin",
 		"password":        testAdminPass,
 		"bootstrap_token": stored,
 	})
@@ -400,6 +398,11 @@ func TestSetupEnvTokenWinsOverStored(t *testing.T) {
 	cfg := testCfg()
 	cfg.SetupToken = testSetupToken
 
+	settingsSvc := settings.New(pool, []byte(testEncKey))
+	if err := settingsSvc.EnsureCatalog(t.Context()); err != nil {
+		t.Fatalf("初始化设置元数据失败：%v", err)
+	}
+
 	gin.SetMode(gin.TestMode)
 	e := &env{
 		pool: pool,
@@ -409,12 +412,12 @@ func TestSetupEnvTokenWinsOverStored(t *testing.T) {
 			Cfg:            cfg,
 			Sessions:       auth.NewSessionManager(pool, cfg.SessionTTL),
 			Audit:          audit.New(pool),
+			Settings:       settingsSvc,
 			BootstrapToken: func(ctx context.Context) string { return "stored-but-not-authoritative" },
 		}),
 	}
 
 	if rr := e.do(t, http.MethodPost, "/api/v1/setup", map[string]any{
-		"username":        "admin",
 		"password":        testAdminPass,
 		"bootstrap_token": "stored-but-not-authoritative",
 	}); rr.Code != http.StatusForbidden {
@@ -422,7 +425,6 @@ func TestSetupEnvTokenWinsOverStored(t *testing.T) {
 	}
 
 	if rr := e.do(t, http.MethodPost, "/api/v1/setup", map[string]any{
-		"username":        "admin",
 		"password":        testAdminPass,
 		"bootstrap_token": testSetupToken,
 	}); rr.Code != http.StatusCreated {
@@ -435,13 +437,13 @@ func TestLoginFailureUniformResponse(t *testing.T) {
 	e := newEnv(t)
 	e.setupAdmin(t)
 
-	unknown := e.do(t, http.MethodPost, "/api/v1/auth/login", map[string]any{
-		"username": "no-such-user",
-		"password": "whatever",
-	})
+	// 单用户模式只有一个身份，不存在「用户不存在」这类可区分的失败：
+	// 两次错误密码的响应必须完全一致。
 	wrong := e.do(t, http.MethodPost, "/api/v1/auth/login", map[string]any{
-		"username": "admin",
 		"password": "wrong-password",
+	})
+	unknown := e.do(t, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"password": "another-wrong-password",
 	})
 
 	if unknown.Code != http.StatusUnauthorized {
@@ -468,7 +470,6 @@ func TestLoginRateLimitLocks(t *testing.T) {
 
 	for i := 1; i <= 5; i++ {
 		rr := e.do(t, http.MethodPost, "/api/v1/auth/login", map[string]any{
-			"username": "admin",
 			"password": "wrong-password",
 		})
 		if rr.Code != http.StatusUnauthorized {
@@ -478,7 +479,6 @@ func TestLoginRateLimitLocks(t *testing.T) {
 
 	// 第 6 次即使密码正确也应被拒绝。
 	rr := e.do(t, http.MethodPost, "/api/v1/auth/login", map[string]any{
-		"username": "admin",
 		"password": testAdminPass,
 	})
 	if rr.Code != http.StatusTooManyRequests && rr.Code != http.StatusLocked {
@@ -496,16 +496,21 @@ func TestIPRateLimitBlocks(t *testing.T) {
 
 	for i := 0; i < auth.MaxIPFailuresPerHour; i++ {
 		rr := e.do(t, http.MethodPost, "/api/v1/auth/login", map[string]any{
-			"username": "ghost-user",
 			"password": "wrong-password",
 		})
 		if rr.Code != http.StatusUnauthorized {
 			t.Fatalf("第 %d 次失败应返回 401，实际 HTTP %d", i+1, rr.Code)
 		}
+		// 单用户模式下账号维度先于 IP 维度触发锁定，会掩盖 IP 维度的计数：
+		// 每轮清掉账号级锁定与计数，让失败次数只在 IP 维度上累积。
+		if _, err := e.pool.Exec(t.Context(),
+			`UPDATE system_settings SET value = 'null'::jsonb
+			  WHERE key IN ('auth.locked_until', 'auth.failed_login_attempts')`); err != nil {
+			t.Fatalf("清理账号级限流状态失败：%v", err)
+		}
 	}
 
 	rr := e.do(t, http.MethodPost, "/api/v1/auth/login", map[string]any{
-		"username": "admin",
 		"password": testAdminPass,
 	})
 	if rr.Code != http.StatusTooManyRequests {
@@ -516,44 +521,18 @@ func TestIPRateLimitBlocks(t *testing.T) {
 	}
 }
 
-// TestAdminOnlyForUsersAPI 断言普通用户访问用户管理接口返回 403。
-func TestAdminOnlyForUsersAPI(t *testing.T) {
-	e := newEnv(t)
-	adminCookie := e.setupAdmin(t)
-	e.createUser(t, adminCookie, "bob", testUserPass, "user")
-
-	bobCookie := e.login(t, "bob", testUserPass)
-
-	cases := []struct {
-		name   string
-		method string
-		path   string
-		body   any
-	}{
-		{"列出用户", http.MethodGet, "/api/v1/users", nil},
-		{"创建用户", http.MethodPost, "/api/v1/users", map[string]any{"username": "eve", "password": testUserPass}},
-		{"修改用户", http.MethodPatch, "/api/v1/users/00000000-0000-0000-0000-000000000001", map[string]any{"role": "admin"}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			rr := e.do(t, tc.method, tc.path, tc.body, withCookie(bobCookie))
-			if rr.Code != http.StatusForbidden {
-				t.Fatalf("普通用户访问 %s 应返回 403，实际 HTTP %d（响应体 %s）", tc.path, rr.Code, rr.Body.String())
-			}
-		})
-	}
-}
-
-// TestCSRFHeaderRequired 断言写操作缺少自定义头或来源不匹配时返回 403。
 func TestCSRFHeaderRequired(t *testing.T) {
 	e := newEnv(t)
 	adminCookie := e.setupAdmin(t)
 
+	payload := map[string]any{
+		"current_password": testAdminPass,
+		"new_password":     testUserPass,
+	}
+
 	// 缺自定义头 → 403。
-	rr := e.do(t, http.MethodPost, "/api/v1/users", map[string]any{
-		"username": "carol",
-		"password": testUserPass,
-	}, withCookie(adminCookie), withoutCSRF())
+	rr := e.do(t, http.MethodPost, "/api/v1/profile/password", payload,
+		withCookie(adminCookie), withoutCSRF())
 	if rr.Code != http.StatusForbidden {
 		t.Fatalf("缺 X-DiTing-Request 应返回 403，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
 	}
@@ -562,207 +541,107 @@ func TestCSRFHeaderRequired(t *testing.T) {
 	}
 
 	// 来源不匹配 → 403。
-	rr = e.do(t, http.MethodPost, "/api/v1/users", map[string]any{
-		"username": "carol",
-		"password": testUserPass,
-	}, withCookie(adminCookie), withOrigin("http://evil.example.com"))
+	rr = e.do(t, http.MethodPost, "/api/v1/profile/password", payload,
+		withCookie(adminCookie), withOrigin("http://evil.example.com"))
 	if rr.Code != http.StatusForbidden {
 		t.Fatalf("Origin 不匹配应返回 403，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
 	}
 
 	// 缺 Origin/Referer → 403。
-	rr = e.do(t, http.MethodPost, "/api/v1/users", map[string]any{
-		"username": "carol",
-		"password": testUserPass,
-	}, withCookie(adminCookie), withoutOrigin())
+	rr = e.do(t, http.MethodPost, "/api/v1/profile/password", payload,
+		withCookie(adminCookie), withoutOrigin())
 	if rr.Code != http.StatusForbidden {
 		t.Fatalf("缺 Origin/Referer 应返回 403，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
 	}
 
-	// 头与来源都正确 → 201。
-	rr = e.do(t, http.MethodPost, "/api/v1/users", map[string]any{
-		"username": "carol",
-		"password": testUserPass,
-	}, withCookie(adminCookie))
-	if rr.Code != http.StatusCreated {
-		t.Fatalf("合规请求应返回 201，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
-	}
-}
-
-// TestUsersValidation 断言用户创建与修改的参数校验。
-func TestUsersValidation(t *testing.T) {
-	e := newEnv(t)
-	adminCookie := e.setupAdmin(t)
-
-	cases := []struct {
-		name string
-		body map[string]any
-		want int
-		code string
-	}{
-		{"密码太短", map[string]any{"username": "u1", "password": "short"}, http.StatusBadRequest, "weak_password"},
-		{"角色非法", map[string]any{"username": "u2", "password": testUserPass, "role": "root"}, http.StatusBadRequest, "invalid_role"},
-		{"用户名为空", map[string]any{"username": "", "password": testUserPass}, http.StatusBadRequest, "invalid_request"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			rr := e.do(t, http.MethodPost, "/api/v1/users", tc.body, withCookie(adminCookie))
-			if rr.Code != tc.want {
-				t.Fatalf("HTTP = %d，期望 %d（响应体 %s）", rr.Code, tc.want, rr.Body.String())
-			}
-			if code := errorCode(t, rr); code != tc.code {
-				t.Errorf("错误码 = %q，期望 %q", code, tc.code)
-			}
-		})
-	}
-
-	// 用户名重复 → 409。
-	e.createUser(t, adminCookie, "dup", testUserPass, "user")
-	rr := e.do(t, http.MethodPost, "/api/v1/users", map[string]any{
-		"username": "dup",
-		"password": testUserPass,
-	}, withCookie(adminCookie))
-	if rr.Code != http.StatusConflict {
-		t.Fatalf("重复用户名应返回 409，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
-	}
-}
-
-// TestDisableUserRevokesSessions 断言禁用用户时撤销其全部会话。
-func TestDisableUserRevokesSessions(t *testing.T) {
-	e := newEnv(t)
-	adminCookie := e.setupAdmin(t)
-	daveID := e.createUser(t, adminCookie, "dave", testUserPass, "user")
-
-	daveCookie := e.login(t, "dave", testUserPass)
-	rr := e.do(t, http.MethodGet, "/api/v1/auth/me", nil, withCookie(daveCookie))
+	// 头与来源都正确 → 通过（200）。
+	rr = e.do(t, http.MethodPost, "/api/v1/profile/password", payload, withCookie(adminCookie))
 	if rr.Code != http.StatusOK {
-		t.Fatalf("禁用前读取资料应返回 200，实际 HTTP %d", rr.Code)
-	}
-
-	rr = e.do(t, http.MethodPatch, "/api/v1/users/"+daveID, map[string]any{
-		"is_active": false,
-	}, withCookie(adminCookie))
-	if rr.Code != http.StatusOK {
-		t.Fatalf("禁用用户应返回 200，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
-	}
-
-	rr = e.do(t, http.MethodGet, "/api/v1/auth/me", nil, withCookie(daveCookie))
-	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("禁用后原会话应失效（401），实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
+		t.Fatalf("头与来源正确应返回 200，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
 	}
 }
 
-// TestUpdateUserFields 断言管理员可改显示名、邮箱与角色。
-func TestUpdateUserFields(t *testing.T) {
-	e := newEnv(t)
-	adminCookie := e.setupAdmin(t)
-	erinID := e.createUser(t, adminCookie, "erin", testUserPass, "user")
-
-	rr := e.do(t, http.MethodPatch, "/api/v1/users/"+erinID, map[string]any{
-		"display_name": "爱琳",
-		"email":        "erin@example.com",
-		"role":         "admin",
-	}, withCookie(adminCookie))
-	if rr.Code != http.StatusOK {
-		t.Fatalf("修改用户应返回 200，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
-	}
-	var updated struct {
-		DisplayName string `json:"display_name"`
-		Email       string `json:"email"`
-		Role        string `json:"role"`
-	}
-	decodeJSON(t, rr, &updated)
-	if updated.DisplayName != "爱琳" || updated.Email != "erin@example.com" || updated.Role != "admin" {
-		t.Errorf("修改后的用户 = %+v", updated)
-	}
-
-	// 角色非法 → 400。
-	rr = e.do(t, http.MethodPatch, "/api/v1/users/"+erinID, map[string]any{
-		"role": "root",
-	}, withCookie(adminCookie))
-	if rr.Code != http.StatusBadRequest {
-		t.Fatalf("非法角色应返回 400，实际 HTTP %d", rr.Code)
-	}
-
-	// 不存在的用户 → 404。
-	rr = e.do(t, http.MethodPatch, "/api/v1/users/00000000-0000-0000-0000-000000000009", map[string]any{
-		"display_name": "x",
-	}, withCookie(adminCookie))
-	if rr.Code != http.StatusNotFound {
-		t.Fatalf("修改不存在的用户应返回 404，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
-	}
-}
-
-// TestMustChangePasswordRestrictsEndpoints 断言必须改密的会话只能访问 me 与 logout。
 func TestMustChangePasswordRestrictsEndpoints(t *testing.T) {
 	e := newEnv(t)
-	adminCookie := e.setupAdmin(t)
-	frankID := e.createUser(t, adminCookie, "frank", testUserPass, "user")
+	cookie := e.setupAdmin(t)
 
-	// 直接把用户置为「必须改密」。
+	// setup 之后 auth.must_change_password 本来就是 true；这里显式再置一次，
+	// 确保断言的不是初始化默认值的巧合。
 	if _, err := e.pool.Exec(t.Context(),
-		`UPDATE users SET must_change_password = TRUE WHERE id = $1`, frankID); err != nil {
-		t.Fatalf("更新用户失败：%v", err)
+		`UPDATE system_settings SET value = 'true'::jsonb WHERE key = 'auth.must_change_password'`); err != nil {
+		t.Fatalf("更新强制改密标记失败：%v", err)
+	}
+	if _, err := e.pool.Exec(t.Context(),
+		`UPDATE system_settings SET value = 'null'::jsonb WHERE key = 'auth.failed_login_attempts'`); err != nil {
+		t.Fatalf("清理失败计数失败：%v", err)
 	}
 
-	frankCookie := e.login(t, "frank", testUserPass)
-
-	rr := e.do(t, http.MethodGet, "/api/v1/auth/me", nil, withCookie(frankCookie))
+	rr := e.do(t, http.MethodGet, "/api/v1/auth/me", nil, withCookie(cookie))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("必须改密时读取资料应返回 200，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
 	}
 
-	rr = e.do(t, http.MethodGet, "/api/v1/users", nil, withCookie(frankCookie))
+	// 检索接口在「必须改密」期间应被拒绝。
+	rr = e.do(t, http.MethodPost, "/api/v1/vulnerabilities/search",
+		map[string]any{"software_name": "nginx"}, withCookie(cookie))
 	if rr.Code != http.StatusForbidden {
-		t.Fatalf("必须改密时访问用户列表应返回 403，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
+		t.Fatalf("必须改密时调用检索应返回 403，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
 	}
 	if code := errorCode(t, rr); code != "password_change_required" {
 		t.Errorf("错误码 = %q，期望 password_change_required", code)
 	}
 
 	// 登出仍然允许。
-	rr = e.do(t, http.MethodPost, "/api/v1/auth/logout", nil, withCookie(frankCookie))
+	rr = e.do(t, http.MethodPost, "/api/v1/auth/logout", nil, withCookie(cookie))
 	if rr.Code != http.StatusOK {
 		t.Fatalf("必须改密时登出应返回 200，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
 	}
 }
 
-// TestAuditRecordsWritten 断言登录与用户创建写入了对应的审计记录。
+// TestAuditRecordsWritten 断言登录失败与初始化写入了对应的审计记录，
+// 且新记录的 username 字段按口径落库（用户操作写显示名，系统触发写 system）。
 func TestAuditRecordsWritten(t *testing.T) {
 	e := newEnv(t)
-	adminCookie := e.setupAdmin(t)
-	e.createUser(t, adminCookie, "gina", testUserPass, "user")
+	cookie := e.setupAdmin(t)
+	_ = cookie
 
-	// 一次失败登录。
+	// 一次失败登录（密码错误）。
 	e.do(t, http.MethodPost, "/api/v1/auth/login", map[string]any{
-		"username": "admin",
 		"password": "wrong-password",
 	})
 
-	var action string
-	var detail []byte
-	var detailType string
+	var (
+		action   string
+		detail   []byte
+		dtype    string
+		username string
+	)
 	if err := e.pool.QueryRow(t.Context(),
-		`SELECT action, detail, jsonb_typeof(detail) FROM audit_logs WHERE action = $1 AND detail->>'failed' = 'true'`,
+		`SELECT action, detail, jsonb_typeof(detail), username FROM audit_logs
+		  WHERE action = $1 AND detail->>'failed' = 'true'`,
 		audit.ActionLogin,
-	).Scan(&action, &detail, &detailType); err != nil {
+	).Scan(&action, &detail, &dtype, &username); err != nil {
 		t.Fatalf("查询失败登录审计失败：%v", err)
 	}
 	if action != audit.ActionLogin {
 		t.Errorf("action = %q，期望 %q", action, audit.ActionLogin)
 	}
-	if detailType != "object" {
-		t.Errorf("detail 的 JSON 类型 = %q，期望 object", detailType)
+	if dtype != "object" {
+		t.Errorf("detail 的 JSON 类型 = %q，期望 object", dtype)
+	}
+	if username == "" {
+		t.Error("失败登录审计的 username 不应为空")
 	}
 
-	// 用户创建审计。
-	var userID any
+	// 初始化流程的审计（setup 写入 user.create）。
+	var setupUsername string
 	if err := e.pool.QueryRow(t.Context(),
-		`SELECT user_id FROM audit_logs WHERE action = $1`, audit.ActionUserCreate).Scan(&userID); err != nil {
-		t.Fatalf("查询用户创建审计失败：%v", err)
+		`SELECT username FROM audit_logs WHERE action = $1`, audit.ActionUserCreate,
+	).Scan(&setupUsername); err != nil {
+		t.Fatalf("查询初始化审计失败：%v", err)
 	}
-	if userID == nil {
-		t.Error("用户创建审计应记录 user_id")
+	if setupUsername == "" {
+		t.Error("初始化审计的 username 不应为空")
 	}
 }
 
@@ -771,33 +650,11 @@ func TestUnauthorizedWithoutSession(t *testing.T) {
 	e := newEnv(t)
 	e.setupAdmin(t)
 
-	for _, path := range []string{"/api/v1/auth/me", "/api/v1/users"} {
+	for _, path := range []string{"/api/v1/auth/me", "/api/v1/settings"} {
 		rr := e.do(t, http.MethodGet, path, nil)
 		if rr.Code != http.StatusUnauthorized {
 			t.Fatalf("%s 无会话应返回 401，实际 HTTP %d（响应体 %s）", path, rr.Code, rr.Body.String())
 		}
-	}
-}
-
-// TestListUsers 断言用户列表只对 admin 开放且返回用户数组。
-func TestListUsers(t *testing.T) {
-	e := newEnv(t)
-	adminCookie := e.setupAdmin(t)
-	e.createUser(t, adminCookie, "hank", testUserPass, "user")
-
-	rr := e.do(t, http.MethodGet, "/api/v1/users", nil, withCookie(adminCookie))
-	if rr.Code != http.StatusOK {
-		t.Fatalf("列出用户应返回 200，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
-	}
-	var list struct {
-		Items []struct {
-			Username string `json:"username"`
-			Role     string `json:"role"`
-		} `json:"items"`
-	}
-	decodeJSON(t, rr, &list)
-	if len(list.Items) != 2 {
-		t.Fatalf("用户数量 = %d，期望 2（响应体 %s）", len(list.Items), rr.Body.String())
 	}
 }
 

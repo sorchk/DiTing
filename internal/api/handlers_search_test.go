@@ -14,11 +14,11 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/auth"
 	"github.com/diting/diting/internal/config"
+	"github.com/diting/diting/internal/settings"
 	"github.com/diting/diting/internal/store"
 	"github.com/diting/diting/internal/testsupport"
 )
@@ -51,13 +51,26 @@ func newSearchEnv(t *testing.T) *searchEnv {
 		SessionTTL:          time.Hour,
 	}
 
+	settingsSvc := settings.New(pool, []byte("0123456789abcdef0123456789abcdef"))
+	if err := settingsSvc.EnsureCatalog(t.Context()); err != nil {
+		t.Fatalf("初始化设置元数据失败：%v", err)
+	}
+	// 单用户模式：设置密码哈希后系统才「已初始化」，登录态才可建立。
+	if err := settingsSvc.Set(t.Context(), settings.KeyAuthPasswordHash, "test-only-hash", false); err != nil {
+		t.Fatalf("写入密码哈希失败：%v", err)
+	}
+	if err := settingsSvc.Set(t.Context(), settings.KeyAuthUsername, "DiTing", false); err != nil {
+		t.Fatalf("写入显示名失败：%v", err)
+	}
+
 	s := &server{
 		deps: Deps{
 			Pool:     pool,
 			Cfg:      cfg,
 			Sessions: auth.NewSessionManager(pool, cfg.SessionTTL),
+			Settings: settingsSvc,
 		},
-		limiter: auth.NewLimiter(pool),
+		limiter: auth.NewLimiter(pool, settingsSvc),
 	}
 
 	gin.SetMode(gin.TestMode)
@@ -70,21 +83,14 @@ func newSearchEnv(t *testing.T) *searchEnv {
 	return env
 }
 
-// login 创建一个用户并建立会话，返回会话 Cookie 值。
-func (e *searchEnv) login(t *testing.T, username string) string {
+// login 建立一个登录会话，返回会话 Cookie 值。
+//
+// 单用户模式下没有用户表：会话不绑定用户，直接创建即可。
+func (e *searchEnv) login(t *testing.T, _ string) string {
 	t.Helper()
 
-	var userID uuid.UUID
-	err := e.pool.QueryRow(t.Context(),
-		`INSERT INTO users (username, password_hash, role, is_active)
-		 VALUES ($1, $2, 'admin', TRUE) RETURNING id`,
-		username, "test-only-hash").Scan(&userID)
-	if err != nil {
-		t.Fatalf("创建用户失败：%v", err)
-	}
-
 	token, err := auth.NewSessionManager(e.pool, time.Hour).
-		Create(t.Context(), userID, "password", "127.0.0.1", "test-agent")
+		Create(t.Context(), "password", "127.0.0.1", "test-agent")
 	if err != nil {
 		t.Fatalf("创建会话失败：%v", err)
 	}
