@@ -32,13 +32,15 @@ UPDATE system_settings SET
         ELSE 'json' END
 WHERE name = '';
 
--- 3) 搬迁 users → system_settings 的 auth.* 键。
+-- 3) 搬迁 users → system_settings 的 auth.* 键，并搬迁该用户自己的 passkey 与恢复码。
 --    取「第一个 admin」，没有 admin 时取最早创建的用户，保证不丢凭据。
+--    凭据按 user_id 过滤：别的用户的 passkey / 恢复码不能挂到系统账号下。
+--    搬迁在同一个 DO 块里完成，选人逻辑只有一份。
 DO $$
 DECLARE
     v_user RECORD;
 BEGIN
-    IF to_regclass('public.users') IS NULL THEN
+    IF to_regclass('users') IS NULL THEN
         RETURN;
     END IF;
 
@@ -59,76 +61,79 @@ BEGIN
         ('auth.password_hash', 'auth.password_hash',
          to_jsonb(v_user.password_hash), 'string', 'auth', FALSE, TRUE, 30),
         ('auth.password_updated_at', 'auth.password_updated_at',
-         to_jsonb(v_user.updated_at::text), 'string', 'auth', FALSE, TRUE, 40),
+         to_jsonb(to_char(v_user.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')), 'string', 'auth', FALSE, TRUE, 40),
         ('auth.must_change_password', 'auth.must_change_password',
          to_jsonb(v_user.must_change_password), 'bool', 'auth', FALSE, TRUE, 50),
         ('auth.failed_login_attempts', 'auth.failed_login_attempts',
          to_jsonb(v_user.failed_login_attempts), 'number', 'auth', FALSE, TRUE, 60),
         ('auth.locked_until', 'auth.locked_until',
-         CASE WHEN v_user.locked_until IS NULL THEN 'null'::jsonb ELSE to_jsonb(v_user.locked_until::text) END,
+         CASE WHEN v_user.locked_until IS NULL THEN 'null'::jsonb
+              ELSE to_jsonb(to_char(v_user.locked_until AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')) END,
          'string', 'auth', FALSE, TRUE, 70),
         ('auth.last_login_at', 'auth.last_login_at',
-         CASE WHEN v_user.last_login_at IS NULL THEN 'null'::jsonb ELSE to_jsonb(v_user.last_login_at::text) END,
+         CASE WHEN v_user.last_login_at IS NULL THEN 'null'::jsonb
+              ELSE to_jsonb(to_char(v_user.last_login_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')) END,
          'string', 'auth', FALSE, TRUE, 80),
         ('auth.otp_enabled', 'auth.otp_enabled',
          to_jsonb(v_user.otp_enabled), 'bool', 'auth', FALSE, TRUE, 90),
-        ('auth.otp_confirmed_at', 'auth.otp_confirmed_at',
-         CASE WHEN v_user.otp_confirmed_at IS NULL THEN 'null'::jsonb ELSE to_jsonb(v_user.otp_confirmed_at::text) END,
-         'string', 'auth', FALSE, TRUE, 100),
         ('auth.otp_secret', 'auth.otp_secret',
          CASE WHEN v_user.otp_secret_encrypted IS NULL THEN 'null'::jsonb
               ELSE jsonb_build_object('enc', true, 'data', encode(v_user.otp_secret_encrypted, 'base64')) END,
-         'string', 'auth', TRUE, TRUE, 110)
-    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();
-END $$;
+         'string', 'auth', TRUE, TRUE, 100),
+        ('auth.otp_confirmed_at', 'auth.otp_confirmed_at',
+         CASE WHEN v_user.otp_confirmed_at IS NULL THEN 'null'::jsonb
+              ELSE to_jsonb(to_char(v_user.otp_confirmed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')) END,
+         'string', 'auth', FALSE, TRUE, 110)
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+    WHERE jsonb_typeof(EXCLUDED.value) <> 'null'
+      AND (jsonb_typeof(system_settings.value) = 'null' OR system_settings.value = EXCLUDED.value);
 
--- 4) 搬迁 user_passkeys → auth.passkeys（JSON 数组）
-DO $$
-BEGIN
-    IF to_regclass('public.user_passkeys') IS NULL THEN
-        RETURN;
+    -- 3.1) 该用户自己的 passkey（JSON 数组）
+    IF to_regclass('user_passkeys') IS NOT NULL THEN
+        INSERT INTO system_settings (key, name, value, value_type, group_name, is_secret, is_readonly, sort_order)
+        VALUES ('auth.passkeys', 'auth.passkeys',
+            COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                'id', p.id::text,
+                'credential_id', encode(p.credential_id, 'base64'),
+                'user_handle', encode(p.user_handle, 'base64'),
+                'public_key', encode(p.public_key, 'base64'),
+                'algorithm', p.algorithm,
+                'aaguid', p.aaguid,
+                'sign_count', p.sign_count,
+                'transports', to_jsonb(p.transports),
+                'name', p.name,
+                'created_at', p.created_at::text,
+                'last_used_at', p.last_used_at::text
+            ) ORDER BY p.created_at) FROM user_passkeys p WHERE p.user_id = v_user.id), '[]'::jsonb),
+            'json', 'auth', FALSE, TRUE, 120)
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+        WHERE jsonb_typeof(EXCLUDED.value) <> 'null'
+          AND (jsonb_typeof(system_settings.value) = 'null' OR system_settings.value = EXCLUDED.value);
     END IF;
-    INSERT INTO system_settings (key, name, value, value_type, group_name, is_secret, is_readonly, sort_order)
-    VALUES ('auth.passkeys', 'auth.passkeys',
-        COALESCE((SELECT jsonb_agg(jsonb_build_object(
-            'id', p.id::text,
-            'credential_id', encode(p.credential_id, 'base64'),
-            'user_handle', encode(p.user_handle, 'base64'),
-            'public_key', encode(p.public_key, 'base64'),
-            'algorithm', p.algorithm,
-            'aaguid', p.aaguid,
-            'sign_count', p.sign_count,
-            'transports', to_jsonb(p.transports),
-            'name', p.name,
-            'created_at', p.created_at::text,
-            'last_used_at', p.last_used_at::text
-        ) ORDER BY p.created_at) FROM user_passkeys p), '[]'::jsonb),
-        'json', 'auth', FALSE, TRUE, 120)
-    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();
-END $$;
 
--- 5) 搬迁 user_recovery_codes → auth.recovery_codes（JSON 数组）
-DO $$
-BEGIN
-    IF to_regclass('public.user_recovery_codes') IS NULL THEN
-        RETURN;
+    -- 3.2) 该用户自己的恢复码（JSON 数组）
+    IF to_regclass('user_recovery_codes') IS NOT NULL THEN
+        INSERT INTO system_settings (key, name, value, value_type, group_name, is_secret, is_readonly, sort_order)
+        VALUES ('auth.recovery_codes', 'auth.recovery_codes',
+            COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                'code_hash', r.code_hash,
+                'created_at', r.created_at::text,
+                'used_at', r.used_at::text
+            ) ORDER BY r.created_at) FROM user_recovery_codes r WHERE r.user_id = v_user.id), '[]'::jsonb),
+            'json', 'auth', FALSE, TRUE, 130)
+        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+        WHERE jsonb_typeof(EXCLUDED.value) <> 'null'
+          AND (jsonb_typeof(system_settings.value) = 'null' OR system_settings.value = EXCLUDED.value);
     END IF;
-    INSERT INTO system_settings (key, name, value, value_type, group_name, is_secret, is_readonly, sort_order)
-    VALUES ('auth.recovery_codes', 'auth.recovery_codes',
-        COALESCE((SELECT jsonb_agg(jsonb_build_object(
-            'code_hash', r.code_hash,
-            'created_at', r.created_at::text,
-            'used_at', r.used_at::text
-        ) ORDER BY r.created_at) FROM user_recovery_codes r), '[]'::jsonb),
-        'json', 'auth', FALSE, TRUE, 130)
-    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW();
 END $$;
 
--- 6) audit_logs 增加 username 列并回填（user_id 列本迁移保留，0007 再删）
+-- 4) audit_logs 增加 username 列并回填（user_id 列本迁移保留，0007 再删）
+--    系统触发（user_id IS NULL）的审计行标记为 'system'；用户操作行保留历史用户名。
 ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS username TEXT NOT NULL DEFAULT 'DiTing';
+UPDATE audit_logs SET username = 'system' WHERE user_id IS NULL;
 DO $$
 BEGIN
-    IF to_regclass('public.users') IS NULL THEN
+    IF to_regclass('users') IS NULL THEN
         RETURN;
     END IF;
     UPDATE audit_logs a SET username = COALESCE(u.username, 'DiTing') FROM users u WHERE u.id = a.user_id;
