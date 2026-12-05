@@ -210,3 +210,50 @@ export interface SettingsTestResponse {
   message?: string;
   latency_ms: number;
 }
+
+/** 导出字段映射模板（GET /export/templates 的一项）。 */
+export interface ExportTemplate {
+  id: string;
+  name: string;
+  format: string;
+  field_mapping: Record<string, string> | { target: string; field: string }[];
+  created_at: string;
+  updated_at: string;
+}
+
+/** 导出模板列表响应（GET /export/templates）。 */
+export interface ExportTemplatesResponse {
+  items: ExportTemplate[];
+}
+
+/** 导出模板响应（POST /export/templates）。 */
+export interface ExportTemplateResponse {
+  template: ExportTemplate;
+}
+
+/**
+ * 导出可引用的源字段目录（与后端 internal/export 的字段常量一一对应）。
+ *
+ * 这里只是后端字段的展示名，后端才是权威来源；
+ * 新增字段时两边都要改。
+ */
+export const EXPORT_FIELD_CATALOG: { value: string; label: string }[] = [
+  { value: "public_id", label: "公开编号" },
+  { value: "primary_id", label: "内部主键编号" },
+  { value: "title", label: "标题" },
+  { value: "description", label: "描述" },
+  { value: "severity", label: "等级" },
+  { value: "cvss_v3_score", label: "CVSS v3 分值" },
+  { value: "cvss_v4_score", label: "CVSS v4 分值" },
+  { value: "published_at", label: "发布时间" },
+  { value: "modified_at", label: "修改时间" },
+  { value: "status", label: "记录状态" },
+  { value: "vuln_type", label: "漏洞类型" },
+  { value: "cwe_ids", label: "CWE 编号" },
+  { value: "ref_urls", label: "参考链接" },
+  { value: "source_ids", label: "来源编号" },
+  { value: "cve_id", label: "CVE 编号" },
+  { value: "cnnvd_id", label: "CNNVD 编号" },
+  { value: "cnvd_id", label: "CNVD 编号" },
+  { value: "affected_products", label: "受影响产品" },
+];

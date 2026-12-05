@@ -17,6 +17,7 @@ import (
 	"github.com/diting/diting/internal/audit"
 	"github.com/diting/diting/internal/auth"
 	"github.com/diting/diting/internal/config"
+	"github.com/diting/diting/internal/export"
 	"github.com/diting/diting/internal/search"
 	"github.com/diting/diting/internal/settings"
 )
@@ -94,6 +95,10 @@ type Deps struct {
 	//
 	// actorID 是触发者（管理员），用于写入审计日志；可为 nil。
 	SyncTrigger func(source string, actorID *uuid.UUID) error
+	// ExportStore 是合规导出的字段映射模板存储（可为 nil）。
+	//
+	// 为 nil 时导出仍可用（走默认列），只是不能管理模板。
+	ExportStore *export.Store
 }
 
 // server 持有全部依赖，并实现各接口的处理函数。
@@ -159,6 +164,13 @@ func NewRouter(deps Deps) *gin.Engine {
 	v1.GET("/settings", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin(), s.handleListSettings)
 	v1.PATCH("/settings", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin(), s.handleUpdateSettings)
 	v1.POST("/settings/test", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin(), s.handleTestSettings)
+
+	// 合规导出（M3-03 / §9）。仅 admin：导出内容等同数据资产外流。
+	exports := v1.Group("/export", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin())
+	exports.POST("", s.handleExport)
+	exports.GET("/templates", s.handleListExportTemplates)
+	exports.POST("/templates", s.handleCreateExportTemplate)
+	exports.DELETE("/templates/:id", s.handleDeleteExportTemplate)
 
 	// 健康检查：不做鉴权，供负载均衡与容器探针使用。
 	r.GET("/healthz", s.handleHealthz)

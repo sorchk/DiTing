@@ -22,6 +22,7 @@ import (
 	"github.com/diting/diting/internal/etl/adapters/cvelistv5"
 	"github.com/diting/diting/internal/etl/adapters/nvd"
 	"github.com/diting/diting/internal/etl/adapters/osv"
+	"github.com/diting/diting/internal/export"
 	"github.com/diting/diting/internal/mcp"
 	"github.com/diting/diting/internal/search"
 	"github.com/diting/diting/internal/settings"
@@ -144,6 +145,8 @@ func runServe(allowRemote bool) error {
 		MCPHandler: mcpHandler,
 		// 系统设置服务（M1.5-10）：设置页读写的就是它。
 		Settings: settingsSvc,
+		// 合规导出的字段映射模板存储（M3-03）。
+		ExportStore: export.NewStore(pool),
 		// 手动触发同步：立即返回，同步在后台跑（M3-04）。
 		SyncTrigger: func(source string, actorID *uuid.UUID) error {
 			go runManualSync(ctx, sched, recorder, source, actorID)

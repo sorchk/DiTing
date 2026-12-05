@@ -37,6 +37,7 @@ const NAV_ITEMS: NavItem[] = [
   { href: "/admin/etl", label: "同步运维", adminOnly: true },
   { href: "/admin/settings", label: "系统设置", adminOnly: true },
   { href: "/admin/audit", label: "审计日志", adminOnly: true },
+  { href: "/admin/export", label: "合规导出", adminOnly: true },
 ];
 
 /** 应用外壳。 */

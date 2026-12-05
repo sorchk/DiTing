@@ -17,6 +17,7 @@
 | 管理接口 | 用户、MCP 令牌、系统设置、审计 | ✅ |
 | 语义检索 | pgvector + Embedding（OpenAI 兼容）；未配置/故障/回填未完成时自动降级并标记原因 | ✅ M2，Rerank ⏳ M3 |
 | 运维与审计 | 同步状态、手动触发同步、向量回填进度；审计日志按动作/时间只读查询 | ✅ M3-04 |
+| 合规导出 | 按检索口径导出 CSV / Excel，字段映射可自定义并存成模板，编号可追溯 | ✅ M3-03 |
 | Web 前端 | Next.js 静态导出，由 Go 内嵌托管；登录、检索、用户管理、令牌管理、系统设置、同步运维、审计日志可用 | ✅ |
 
 ## 架构
@@ -118,10 +119,23 @@ make build
 | `/admin/settings` | `/api/v1/settings`、`/api/v1/settings/test` | 系统设置：分组展示、保存、清除单项、连通性测试 |
 | `/admin/etl` | `/api/v1/etl/*` | 同步运维：数据源状态、手动触发同步、向量回填进度 |
 | `/admin/audit` | `/api/v1/audit-logs` | 审计日志：按动作与时间范围只读查询 |
+| `/admin/export` | `/api/v1/export`、`/api/v1/export/templates` | 合规导出：按检索口径导出 CSV/Excel，字段映射可自定义并存成模板 |
 
 系统设置的取值口径是**库中设置优先、环境变量兜底**：`null` 表示清除该项、回到环境变量口径。
 敏感项（向量服务与重排服务的 API Key）存库加密，接口只回显「是否已配置」与末尾提示，不回显明文。
 向量维度（`embedding.dim`）只读——改维度必须走 `diting embedding rebuild` 重建（设计与实现见 docs/superpowers/specs）。
+
+## 合规导出
+
+`POST /api/v1/export`（仅管理员）按与检索一致的筛选条件导出漏洞清单：
+
+- 输出 CSV（带 UTF-8 BOM）或 Excel（.xlsx），流式输出，单次最多 50,000 行；
+- `columns` 指定导出列，支持对象 `{"目标列名": "源字段路径"}`（按目标列名排序，结果可复现）与数组 `[{"target": ..., "field": ...}]`（自定列顺序）；
+- `template_id` 引用已保存的字段映射模板（`GET/POST /api/v1/export/templates`、`DELETE /api/v1/export/templates/{id}`）；
+- `public_id` 是可对外使用的编号；带来源命名空间前缀的内部编号（`<来源>:<编号>`）在导出时取空，来源的源内编号另出 `source_ids` 列；
+- 导出行为写审计事件 `export.run`（含格式、行数、列清单与筛选条件）。
+
+字段对照建议（等保清单等模板不内置，部署方按需在导出模板里配置）见 `docs/deployment.md`。
 
 ## 持续集成
 
