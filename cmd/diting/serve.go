@@ -29,7 +29,7 @@ import (
 )
 
 // appVersion 是对外声明��服务版本（MCP serverInfo 与启动横幅共用）。
-const appVersion = "0.3.0"
+const appVersion = "0.4.0"
 
 // runServe 启动 HTTP 服务：REST + MCP 同一个端口，外加进程内 ETL 调度器。
 func runServe(allowRemote bool) error {
@@ -107,6 +107,7 @@ func runServe(allowRemote bool) error {
 		Cfg:      cfg,
 		Sessions: sessions,
 		Audit:    recorder,
+		Settings: settingsSvc,
 		// /setup 在 SETUP_TOKEN 未配置时要能读到系统设置里的令牌。
 		BootstrapToken: func(ctx context.Context) string {
 			token, _ := loadSetupToken(ctx, pool)
@@ -171,15 +172,22 @@ func runServe(allowRemote bool) error {
 // bootstrapSetupToken 在首次启动时准备好初始化令牌。
 //
 // 三种情况：
-//   - 已经有用户：什么都不做（初始化是一次性的）；
+//   - 已经设置过密码：什么都不做（初始化是一次性的）；
 //   - SETUP_TOKEN 已配置：以环境变量为准，库里不再生成（避免两个令牌都能用）；
 //   - 都没有：生成一个存进 system_settings（AES-GCM 加密）并打印到日志。
 func bootstrapSetupToken(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config) error {
-	var users int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM users`).Scan(&users); err != nil {
+	encKey, err := config.OTPEncryptionKey(os.Getenv)
+	if err != nil {
+		return fmt.Errorf("读取 OTP 加密密钥失败：%w", err)
+	}
+	svc := settings.New(pool, encKey)
+
+	// 单用户模式：初始化判据是「是否已设置密码」，不再看用户表。
+	passwordHash, _, err := svc.GetString(ctx, settings.KeyAuthPasswordHash)
+	if err != nil {
 		return fmt.Errorf("检查初始化状态失败：%w", err)
 	}
-	if users > 0 {
+	if strings.TrimSpace(passwordHash) != "" {
 		return nil
 	}
 	if strings.TrimSpace(cfg.SetupToken) != "" {

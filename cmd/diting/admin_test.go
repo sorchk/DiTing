@@ -4,10 +4,10 @@ import (
 	"os"
 	"testing"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/auth"
+	"github.com/diting/diting/internal/settings"
 	"github.com/diting/diting/internal/store"
 	"github.com/diting/diting/internal/testsupport"
 )
@@ -29,44 +29,52 @@ func setupCLIEnv(t *testing.T) *pgxpool.Pool {
 }
 
 // TestRunAdminResetPassword 覆盖本机破窗：重置密码、置必须改密、撤销会话、写审计。
+//
+// 单用户模式：没有用户表，密码哈希与强制改密标记都在 system_settings 的
+// auth.* 键里；命令也不再接受用户名参数。
 func TestRunAdminResetPassword(t *testing.T) {
 	pool := setupCLIEnv(t)
+	t.Setenv("OTP_ENCRYPTION_KEY", "0123456789abcdef0123456789abcdef")
 
 	hash, err := auth.HashPassword("old-password")
 	if err != nil {
 		t.Fatalf("密码哈希失败：%v", err)
 	}
-	var userID uuid.UUID
-	if err := pool.QueryRow(t.Context(),
-		`INSERT INTO users (id, username, password_hash, role) VALUES (gen_random_uuid(), 'alice', $1, 'admin') RETURNING id`,
-		hash).Scan(&userID); err != nil {
-		t.Fatalf("创建用户失败：%v", err)
+	svc := settings.New(pool, []byte("0123456789abcdef0123456789abcdef"))
+	if err := svc.Set(t.Context(), settings.KeyAuthPasswordHash, hash, false); err != nil {
+		t.Fatalf("写入初始密码哈希失败：%v", err)
+	}
+	if err := svc.Set(t.Context(), settings.KeyAuthUsername, "DiTing", false); err != nil {
+		t.Fatalf("写入显示名失败：%v", err)
 	}
 
 	// 建一个会话，重置后应被撤销。
 	if _, err := pool.Exec(t.Context(),
-		`INSERT INTO sessions (id, user_id, token_hash, auth_level, expires_at)
-		 VALUES (gen_random_uuid(), $1, 'hash-1', 'password', NOW() + INTERVAL '1 hour')`, userID); err != nil {
+		`INSERT INTO sessions (id, token_hash, auth_level, expires_at)
+		 VALUES (gen_random_uuid(), 'hash-1', 'password', NOW() + INTERVAL '1 hour')`); err != nil {
 		t.Fatalf("创建会话失败：%v", err)
 	}
 
 	t.Setenv("DITING_NEW_PASSWORD", "brand-new-password")
-	if err := runAdminResetPassword([]string{"alice", "--allow-remote"}); err != nil {
+	if err := runAdminResetPassword([]string{"--allow-remote"}); err != nil {
 		t.Fatalf("重置密码失败：%v", err)
 	}
 
-	var storedHash string
-	var mustChange bool
-	if err := pool.QueryRow(t.Context(),
-		`SELECT password_hash, must_change_password FROM users WHERE id = $1`, userID).
-		Scan(&storedHash, &mustChange); err != nil {
-		t.Fatalf("查询用户失败：%v", err)
+	raw, _, err := svc.Get(t.Context(), settings.KeyAuthPasswordHash)
+	if err != nil {
+		t.Fatalf("读取密码哈希失败：%v", err)
 	}
+	storedHash, _ := raw.(string)
 	if !auth.VerifyPassword(storedHash, "brand-new-password") {
 		t.Error("新密码未生效")
 	}
 	if auth.VerifyPassword(storedHash, "old-password") {
 		t.Error("旧密码仍有效")
+	}
+
+	mustChange, _, err := svc.GetBool(t.Context(), settings.KeyAuthMustChangePassword)
+	if err != nil {
+		t.Fatalf("读取强制改密标记失败：%v", err)
 	}
 	if !mustChange {
 		t.Error("must_change_password 应为 true")
@@ -91,22 +99,13 @@ func TestRunAdminResetPassword(t *testing.T) {
 	}
 }
 
-// TestRunAdminResetPassword_UserNotFound 用户不存在时报错。
-func TestRunAdminResetPassword_UserNotFound(t *testing.T) {
-	setupCLIEnv(t)
-
-	t.Setenv("DITING_NEW_PASSWORD", "brand-new-password")
-	if err := runAdminResetPassword([]string{"nobody", "--allow-remote"}); err == nil {
-		t.Fatal("用户不存在时应返回错误")
-	}
-}
-
 // TestRunAdminResetPassword_WeakPassword 密码过短时报错。
 func TestRunAdminResetPassword_WeakPassword(t *testing.T) {
 	setupCLIEnv(t)
+	t.Setenv("OTP_ENCRYPTION_KEY", "0123456789abcdef0123456789abcdef")
 
 	t.Setenv("DITING_NEW_PASSWORD", "short")
-	if err := runAdminResetPassword([]string{"alice", "--allow-remote"}); err == nil {
+	if err := runAdminResetPassword([]string{"--allow-remote"}); err == nil {
 		t.Fatal("密码过短时应返回错误")
 	}
 }
