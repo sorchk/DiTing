@@ -396,17 +396,20 @@ MCP 授权规范对 HTTP 传输是 **SHOULD** 遵循 OAuth 2.1 + RFC9728 元数�
 | 密码登录（Argon2id）、会话、限流 | ✅ 已上线 |
 | 管理员自助改密 | ✅ 已上线（`POST /api/v1/profile/password`） |
 | 管理员重置他人密码（临时密码一次显示 + 强制改密） | ✅ 已上线 |
-| TOTP 二步验证 + 恢复码 | ⏳ **未实现**（M1.5-01） |
+| TOTP 二步验证 + 恢复码 | ✅ 已上线（M1.5-01） |
+| 二次因子登录流程（challenge 表） | ✅ 已上线（M1.5-05） |
+| 个人中心 API 与界面 | ✅ 已上线（M1.5-06 / M1.5-07） |
 | Passkey 注册 / 验证 / 无用户名登录 | ⏳ **未实现**（M1.5-02～04） |
-| 二次因子登录流程（challenge 表） | ⏳ **未实现**（M1.5-05） |
 
-数据库表（`user_challenges` / `user_passkeys` / `user_recovery_codes`）已在迁移 0001 建好，但**没有业务逻辑在用**。
+数据库表（`auth_challenges` / `user_passkeys` / `user_recovery_codes`）在迁移 0001 建好，其中 `auth_challenges` 与 `user_recovery_codes` 已有业务逻辑在用，`user_passkeys` 仍然空着（等 Passkey）。
 
 因此当前的口径是：
 
-- **只有密码一个因子**。不要向用户承诺「可以用 TOTP 登录」或「恢复码可以找回」。
-- 二步因子启用后，需要配套的恢复流程：恢复码一次性使用、全部用尽后只能由管理员用 `diting admin reset-password` 破窗——**这一条在功能上线时同步写进本节**。
-- 内网部署的当前兜底手段就是 §7 的 `diting admin reset-password`。
+- **密码是主因子**；账号可以在个人中心自助启用 TOTP 动态口令，也可以不启用。
+- 启用 TOTP 后：登录需要「密码 + 动态口令或恢复码」；改密码、重新生成恢复码同样要过一次第二因子。
+- 恢复码一次性使用，只在启用/重新生成时展示一次；全部用尽后只能由管理员用 `diting admin reset-password` 破窗。
+- 破窗手段仍然是 §7 的 `diting admin reset-password`——启用二次因子不会关掉它。
+- Passkey 尚未上线，不要向用户承诺「可以用 Passkey 登录」。
 
 ---
 

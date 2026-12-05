@@ -1,12 +1,19 @@
 "use client";
 
-// 个人中心：账号信息、修改密码、OTP / Passkey / 恢复码管理。
+// 个人中心：账号信息、修改密码、OTP / 恢复码管理。
 //
-// 后端已实现 POST /profile/password（自助改密，含强制改密场景）；
-// OTP、Passkey、恢复码的接口尚未实现，这里只给出结构与说明。
+// 后端契约：
+//   GET  /profile/factors               → 二次因子状态
+//   POST /profile/otp/setup              → {secret, provisioning_uri}（需当前密码）
+//   POST /profile/otp/confirm            → {recovery_codes[]}（同一事务内置启用并生成恢复码）
+//   POST /profile/otp/disable            → 停用（需当前密码 + 动态口令）
+//   POST /profile/recovery/regenerate    → {recovery_codes[]}（需当前密码，已启用 OTP 时还需口令）
+//   PATCH /profile                       → 修改显示名与邮箱（需当前密码）
+//   POST /profile/password               → 改密码（已启用 OTP 时还需口令）
 
-import { useState } from "react";
-import { KeyRound, Loader2, ShieldAlert } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { KeyRound, Loader2, ShieldAlert, ShieldCheck } from "lucide-react";
+import QRCode from "qrcode";
 import { toast } from "sonner";
 
 import { useAuth } from "@/components/auth-provider";
@@ -15,20 +22,70 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { apiPost, errorMessage } from "@/lib/api";
+import { apiGet, apiPatch, apiPost, errorMessage } from "@/lib/api";
 import { formatDateTime } from "@/lib/format";
+import type {
+  OTPSetupResponse,
+  ProfileFactors,
+  RecoveryCodesResponse,
+} from "@/lib/types";
 
 /** 个人中心主体。 */
 function ProfileContent() {
   const { user, refresh } = useAuth();
 
+  const [factors, setFactors] = useState<ProfileFactors | null>(null);
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
+
+  const [displayName, setDisplayName] = useState("");
+  const [email, setEmail] = useState("");
+  const [profilePassword, setProfilePassword] = useState("");
+  const [profileSubmitting, setProfileSubmitting] = useState(false);
+
+  const [setup, setSetup] = useState<OTPSetupResponse | null>(null);
+  const [qrDataUrl, setQrDataUrl] = useState("");
+  const [setupPassword, setSetupPassword] = useState("");
+  const [confirmCode, setConfirmCode] = useState("");
+  const [otpBusy, setOtpBusy] = useState(false);
+
+  const [disablePassword, setDisablePassword] = useState("");
+  const [disableCode, setDisableCode] = useState("");
+
+  const [recoveryPassword, setRecoveryPassword] = useState("");
+  const [recoveryCodeInput, setRecoveryCodeInput] = useState("");
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+
+  const [newCodes, setNewCodes] = useState<string[]>([]);
+
+  // 拉取二次因子状态。取数与写状态分开，避免在 effect 里直接同步 setState。
+  const fetchFactors = useCallback(async () => {
+    return apiGet<ProfileFactors>("/profile/factors");
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const data = await fetchFactors();
+        if (!active) return;
+        setFactors(data);
+        setDisplayName(user?.display_name ?? "");
+        setEmail(user?.email ?? "");
+      } catch (error) {
+        if (active) toast.error(errorMessage(error));
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [fetchFactors, user?.display_name, user?.email]);
 
   async function handleChangePassword(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -49,14 +106,25 @@ function ProfileContent() {
 
     setSubmitting(true);
     try {
-      await apiPost("/profile/password", {
+      const body: Record<string, string> = {
         current_password: currentPassword,
         new_password: newPassword,
-      });
+      };
+      // 账号已启用 OTP 时，改密码必须再过一次第二因子。
+      if (factors?.otp_enabled) {
+        if (confirmCode.length !== 6) {
+          toast.error("请输入 6 位动态口令");
+          setSubmitting(false);
+          return;
+        }
+        body.code = confirmCode;
+      }
+      await apiPost("/profile/password", body);
       toast.success("密码已更新");
       setCurrentPassword("");
       setNewPassword("");
       setConfirmPassword("");
+      setConfirmCode("");
       await refresh();
     } catch (error) {
       toast.error(errorMessage(error));
@@ -65,7 +133,140 @@ function ProfileContent() {
     }
   }
 
+  async function handleProfileUpdate(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (profileSubmitting) return;
+    if (!profilePassword) {
+      toast.error("请输入当前密码");
+      return;
+    }
+
+    setProfileSubmitting(true);
+    try {
+      await apiPatch("/profile", {
+        display_name: displayName.trim(),
+        email: email.trim(),
+        current_password: profilePassword,
+      });
+      toast.success("资料已更新");
+      setProfilePassword("");
+      await refresh();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setProfileSubmitting(false);
+    }
+  }
+
+  async function handleOTPSetup(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (otpBusy) return;
+    if (!setupPassword) {
+      toast.error("请输入当前密码");
+      return;
+    }
+
+    setOtpBusy(true);
+    try {
+      const resp = await apiPost<OTPSetupResponse>("/profile/otp/setup", {
+        current_password: setupPassword,
+      });
+      setSetup(resp);
+      setSetupPassword("");
+      const url = await QRCode.toDataURL(resp.provisioning_uri, { width: 220, margin: 1 });
+      setQrDataUrl(url);
+      toast.success("密钥已生成，请用验证器扫码并输入一次动态口令");
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setOtpBusy(false);
+    }
+  }
+
+  async function handleOTPConfirm() {
+    if (otpBusy) return;
+    if (confirmCode.length !== 6) {
+      toast.error("请输入 6 位动态口令");
+      return;
+    }
+
+    setOtpBusy(true);
+    try {
+      const resp = await apiPost<RecoveryCodesResponse>("/profile/otp/confirm", {
+        code: confirmCode,
+      });
+      setNewCodes(resp.recovery_codes);
+      setSetup(null);
+      setQrDataUrl("");
+      setConfirmCode("");
+      setFactors(await fetchFactors());
+      toast.success("二次验证已启用");
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setOtpBusy(false);
+    }
+  }
+
+  async function handleOTPDisable() {
+    if (otpBusy) return;
+    if (!disablePassword) {
+      toast.error("请输入当前密码");
+      return;
+    }
+    if (disableCode.length !== 6) {
+      toast.error("请输入 6 位动态口令");
+      return;
+    }
+
+    setOtpBusy(true);
+    try {
+      await apiPost("/profile/otp/disable", {
+        current_password: disablePassword,
+        code: disableCode,
+      });
+      setDisablePassword("");
+      setDisableCode("");
+      setFactors(await fetchFactors());
+      toast.success("二次验证已停用");
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setOtpBusy(false);
+    }
+  }
+
+  async function handleRecoveryRegenerate() {
+    if (recoveryBusy) return;
+    if (!recoveryPassword) {
+      toast.error("请输入当前密码");
+      return;
+    }
+    if (factors?.otp_enabled && recoveryCodeInput.length !== 6) {
+      toast.error("请输入 6 位动态口令");
+      return;
+    }
+
+    setRecoveryBusy(true);
+    try {
+      const body: Record<string, string> = { current_password: recoveryPassword };
+      if (factors?.otp_enabled) body.code = recoveryCodeInput;
+      const resp = await apiPost<RecoveryCodesResponse>("/profile/recovery/regenerate", body);
+      setNewCodes(resp.recovery_codes);
+      setRecoveryPassword("");
+      setRecoveryCodeInput("");
+      setFactors(await fetchFactors());
+      toast.success("恢复码已重新生成，旧恢复码全部作废");
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setRecoveryBusy(false);
+    }
+  }
+
   if (!user) return null;
+
+  const otpEnabled = factors?.otp_enabled ?? user.otp_enabled;
 
   return (
     <div className="space-y-6">
@@ -89,7 +290,7 @@ function ProfileContent() {
       <Card>
         <CardHeader>
           <CardTitle className="text-base">账号信息</CardTitle>
-          <CardDescription>账号信息由管理员维护，如需修改请联系系统管理员。</CardDescription>
+          <CardDescription>用户名与角色由管理员维护；显示名称与邮箱可自行修改。</CardDescription>
         </CardHeader>
         <CardContent>
           <dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
@@ -113,13 +314,66 @@ function ProfileContent() {
             </div>
             <div>
               <dt className="text-xs text-muted-foreground">OTP 已启用</dt>
-              <dd className="mt-1 text-sm">{user.otp_enabled ? "是" : "否"}</dd>
+              <dd className="mt-1 text-sm">{otpEnabled ? "是" : "否"}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted-foreground">剩余恢复码</dt>
+              <dd className="mt-1 text-sm">{factors?.recovery_codes_remaining ?? "-"}</dd>
             </div>
             <div>
               <dt className="text-xs text-muted-foreground">最近登录</dt>
               <dd className="mt-1 text-sm">{formatDateTime(user.last_login_at)}</dd>
             </div>
           </dl>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">个人资料</CardTitle>
+          <CardDescription>修改显示名称与邮箱，需要当前密码确认。</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <form className="max-w-md space-y-4" onSubmit={handleProfileUpdate}>
+            <div className="space-y-2">
+              <Label htmlFor="display-name">显示名称</Label>
+              <Input
+                id="display-name"
+                value={displayName}
+                onChange={(event) => setDisplayName(event.target.value)}
+                placeholder="例如：安全运营组"
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="email">邮箱</Label>
+              <Input
+                id="email"
+                type="email"
+                value={email}
+                onChange={(event) => setEmail(event.target.value)}
+                placeholder="name@example.com"
+              />
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="profile-password">当前密码</Label>
+              <Input
+                id="profile-password"
+                type="password"
+                autoComplete="current-password"
+                value={profilePassword}
+                onChange={(event) => setProfilePassword(event.target.value)}
+                placeholder="请输入当前密码"
+              />
+            </div>
+            <Button type="submit" disabled={profileSubmitting}>
+              {profileSubmitting ? (
+                <Loader2 className="size-4 animate-spin" aria-hidden />
+              ) : (
+                <ShieldCheck className="size-4" aria-hidden />
+              )}
+              保存资料
+            </Button>
+          </form>
         </CardContent>
       </Card>
 
@@ -133,7 +387,6 @@ function ProfileContent() {
             <TabsList>
               <TabsTrigger value="password">修改密码</TabsTrigger>
               <TabsTrigger value="otp">OTP</TabsTrigger>
-              <TabsTrigger value="passkey">Passkey</TabsTrigger>
               <TabsTrigger value="recovery">恢复码</TabsTrigger>
             </TabsList>
 
@@ -172,6 +425,30 @@ function ProfileContent() {
                     placeholder="再次输入新密码"
                   />
                 </div>
+                {otpEnabled ? (
+                  <div className="space-y-2">
+                    <Label htmlFor="password-otp-code">动态口令</Label>
+                    <InputOTP
+                      id="password-otp-code"
+                      maxLength={6}
+                      value={confirmCode}
+                      onChange={setConfirmCode}
+                      containerClassName="justify-start"
+                    >
+                      <InputOTPGroup>
+                        <InputOTPSlot index={0} />
+                        <InputOTPSlot index={1} />
+                        <InputOTPSlot index={2} />
+                        <InputOTPSlot index={3} />
+                        <InputOTPSlot index={4} />
+                        <InputOTPSlot index={5} />
+                      </InputOTPGroup>
+                    </InputOTP>
+                    <p className="text-xs text-muted-foreground">
+                      账号已启用二次验证，改密码需要再输入一次动态口令。
+                    </p>
+                  </div>
+                ) : null}
                 <Separator />
                 <Button type="submit" disabled={submitting}>
                   {submitting ? (
@@ -184,79 +461,222 @@ function ProfileContent() {
               </form>
             </TabsContent>
 
-            <TabsContent value="otp">
-              <PendingSecurity
-                title="OTP 二次验证"
-                description="绑定 TOTP 设备后可用动态口令完成二次校验，也可作为 Passkey 之外的备用登录方式。"
-                endpoints={[
-                  { method: "POST", path: "/profile/otp/setup", note: "生成密钥与二维码" },
-                  { method: "POST", path: "/profile/otp/enable", note: "校验并启用" },
-                  { method: "DELETE", path: "/profile/otp", note: "解绑" },
-                ]}
-              />
+            <TabsContent value="otp" className="space-y-6">
+              {otpEnabled ? (
+                <div className="space-y-4">
+                  <div className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm">
+                    <div className="flex items-center gap-2 font-medium">
+                      <ShieldCheck className="size-4 text-emerald-600" aria-hidden />
+                      二次验证已启用
+                    </div>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      登录时除密码外还需要动态口令或恢复码。
+                    </p>
+                  </div>
+                  <form className="max-w-md space-y-4" onSubmit={(event) => {
+                    event.preventDefault();
+                    void handleOTPDisable();
+                  }}>
+                    <div className="space-y-2">
+                      <Label htmlFor="disable-password">当前密码</Label>
+                      <Input
+                        id="disable-password"
+                        type="password"
+                        autoComplete="current-password"
+                        value={disablePassword}
+                        onChange={(event) => setDisablePassword(event.target.value)}
+                        placeholder="请输入当前密码"
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <Label htmlFor="disable-code">动态口令</Label>
+                      <InputOTP
+                        id="disable-code"
+                        maxLength={6}
+                        value={disableCode}
+                        onChange={setDisableCode}
+                        containerClassName="justify-start"
+                      >
+                        <InputOTPGroup>
+                          <InputOTPSlot index={0} />
+                          <InputOTPSlot index={1} />
+                          <InputOTPSlot index={2} />
+                          <InputOTPSlot index={3} />
+                          <InputOTPSlot index={4} />
+                          <InputOTPSlot index={5} />
+                        </InputOTPGroup>
+                      </InputOTP>
+                    </div>
+                    <Button type="submit" variant="outline" disabled={otpBusy}>
+                      {otpBusy ? (
+                        <Loader2 className="size-4 animate-spin" aria-hidden />
+                      ) : (
+                        <KeyRound className="size-4" aria-hidden />
+                      )}
+                      停用二次验证
+                    </Button>
+                  </form>
+                </div>
+              ) : setup ? (
+                <div className="space-y-4">
+                  <div className="space-y-2">
+                    <p className="text-sm">
+                      用验证器 App 扫描二维码，或手动输入密钥，然后输入一次动态口令完成绑定。
+                    </p>
+                  </div>
+                  {qrDataUrl ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={qrDataUrl}
+                      alt="OTP 二维码"
+                      width={220}
+                      height={220}
+                      className="rounded-lg border bg-white p-2"
+                    />
+                  ) : null}
+                  <div className="space-y-2">
+                    <Label>密钥</Label>
+                    <code className="block rounded-md border bg-muted px-3 py-2 font-mono text-xs break-all">
+                      {setup.secret}
+                    </code>
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="confirm-otp-code">动态口令</Label>
+                    <InputOTP
+                      id="confirm-otp-code"
+                      maxLength={6}
+                      value={confirmCode}
+                      onChange={setConfirmCode}
+                      containerClassName="justify-start"
+                    >
+                      <InputOTPGroup>
+                        <InputOTPSlot index={0} />
+                        <InputOTPSlot index={1} />
+                        <InputOTPSlot index={2} />
+                        <InputOTPSlot index={3} />
+                        <InputOTPSlot index={4} />
+                        <InputOTPSlot index={5} />
+                      </InputOTPGroup>
+                    </InputOTP>
+                  </div>
+                  <Button type="button" onClick={() => void handleOTPConfirm()} disabled={otpBusy}>
+                    {otpBusy ? (
+                      <Loader2 className="size-4 animate-spin" aria-hidden />
+                    ) : (
+                      <ShieldCheck className="size-4" aria-hidden />
+                    )}
+                    确认启用
+                  </Button>
+                </div>
+              ) : (
+                <form className="max-w-md space-y-4" onSubmit={handleOTPSetup}>
+                  <p className="text-sm text-muted-foreground">
+                    绑定 TOTP 验证器后，登录除密码外还需要动态口令；一旦启用，修改密码也需要动态口令。
+                  </p>
+                  <div className="space-y-2">
+                    <Label htmlFor="setup-password">当前密码</Label>
+                    <Input
+                      id="setup-password"
+                      type="password"
+                      autoComplete="current-password"
+                      value={setupPassword}
+                      onChange={(event) => setSetupPassword(event.target.value)}
+                      placeholder="请输入当前密码"
+                    />
+                  </div>
+                  <Button type="submit" disabled={otpBusy}>
+                    {otpBusy ? (
+                      <Loader2 className="size-4 animate-spin" aria-hidden />
+                    ) : (
+                      <KeyRound className="size-4" aria-hidden />
+                    )}
+                    生成绑定密钥
+                  </Button>
+                </form>
+              )}
             </TabsContent>
 
-            <TabsContent value="passkey">
-              <PendingSecurity
-                title="Passkey 免密登录"
-                description="使用平台认证器（WebAuthn）创建免密凭据，登录时无需输入密码。"
-                endpoints={[
-                  { method: "GET", path: "/profile/passkeys", note: "列出已注册凭据" },
-                  { method: "POST", path: "/profile/passkeys", note: "注册新凭据" },
-                  { method: "DELETE", path: "/profile/passkeys/:id", note: "删除凭据" },
-                ]}
-              />
-            </TabsContent>
-
-            <TabsContent value="recovery">
-              <PendingSecurity
-                title="恢复码"
-                description="生成一次性恢复码，在无法使用密码与 OTP 时用于恢复账号访问。"
-                endpoints={[
-                  { method: "POST", path: "/profile/recovery-codes", note: "重新生成恢复码" },
-                ]}
-              />
+            <TabsContent value="recovery" className="space-y-4">
+              <div className="rounded-lg border border-dashed p-4 text-sm">
+                <p className="font-medium">恢复码</p>
+                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                  恢复码是二次验证的兜底手段，无法使用验证器时可用它登录。
+                  每次重新生成都会作废旧的全部恢复码，剩余{" "}
+                  {factors?.recovery_codes_remaining ?? 0} 组。
+                </p>
+              </div>
+              <form className="max-w-md space-y-4" onSubmit={(event) => {
+                event.preventDefault();
+                void handleRecoveryRegenerate();
+              }}>
+                <div className="space-y-2">
+                  <Label htmlFor="recovery-password">当前密码</Label>
+                  <Input
+                    id="recovery-password"
+                    type="password"
+                    autoComplete="current-password"
+                    value={recoveryPassword}
+                    onChange={(event) => setRecoveryPassword(event.target.value)}
+                    placeholder="请输入当前密码"
+                  />
+                </div>
+                {otpEnabled ? (
+                  <div className="space-y-2">
+                    <Label htmlFor="recovery-otp-code">动态口令</Label>
+                    <InputOTP
+                      id="recovery-otp-code"
+                      maxLength={6}
+                      value={recoveryCodeInput}
+                      onChange={setRecoveryCodeInput}
+                      containerClassName="justify-start"
+                    >
+                      <InputOTPGroup>
+                        <InputOTPSlot index={0} />
+                        <InputOTPSlot index={1} />
+                        <InputOTPSlot index={2} />
+                        <InputOTPSlot index={3} />
+                        <InputOTPSlot index={4} />
+                        <InputOTPSlot index={5} />
+                      </InputOTPGroup>
+                    </InputOTP>
+                  </div>
+                ) : null}
+                <Button type="submit" variant="outline" disabled={recoveryBusy}>
+                  {recoveryBusy ? (
+                    <Loader2 className="size-4 animate-spin" aria-hidden />
+                  ) : (
+                    <KeyRound className="size-4" aria-hidden />
+                  )}
+                  重新生成恢复码
+                </Button>
+              </form>
             </TabsContent>
           </Tabs>
         </CardContent>
       </Card>
-    </div>
-  );
-}
 
-/** 安全设置中尚未实现的功能占位。 */
-function PendingSecurity({
-  title,
-  description,
-  endpoints,
-}: {
-  title: string;
-  description: string;
-  endpoints: { method: string; path: string; note?: string }[];
-}) {
-  return (
-    <div className="space-y-3">
-      <div className="rounded-lg border border-dashed p-4 text-sm">
-        <p className="font-medium">{title}</p>
-        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{description}</p>
-      </div>
-      <ul className="divide-y rounded-md border text-sm">
-        {endpoints.map((endpoint) => (
-          <li
-            key={`${endpoint.method} ${endpoint.path}`}
-            className="flex flex-wrap items-center gap-3 px-3 py-2"
-          >
-            <Badge variant="secondary" className="font-mono text-xs">
-              {endpoint.method}
-            </Badge>
-            <code className="font-mono text-xs">{endpoint.path}</code>
-            {endpoint.note ? (
-              <span className="text-xs text-muted-foreground">{endpoint.note}</span>
-            ) : null}
-          </li>
-        ))}
-      </ul>
-      <Badge variant="outline">接口待实现</Badge>
+      {newCodes.length > 0 ? (
+        <Card className="border-amber-500/50">
+          <CardHeader>
+            <CardTitle className="text-base">请立即保存恢复码</CardTitle>
+            <CardDescription>
+              恢复码只展示这一次，关闭后无法再次查看。请离线保存，必要时可用于登录。
+            </CardDescription>
+          </CardHeader>
+          <CardContent>
+            <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              {newCodes.map((code) => (
+                <li
+                  key={code}
+                  className="rounded-md border bg-muted px-3 py-2 text-center font-mono text-sm"
+                >
+                  {code}
+                </li>
+              ))}
+            </ul>
+          </CardContent>
+        </Card>
+      ) : null}
     </div>
   );
 }

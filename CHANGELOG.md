@@ -41,6 +41,10 @@
    - **重排的 3 秒硬上限**：检索侧对重排调用强制 3 秒超时（设计文档 G3）。设置页的 `rerank.timeout` 只影响连通性测试与客户端自身超时，两者取更短者生效——超过 3 秒的重排对同步检索没有意义，宁可保留原排序并降级。
    - **REST 与 MCP 口径一致**：`POST /api/v1/vulnerabilities/search` 支持请求体与查询参数 `enable_rerank`；MCP 工具入参 `enable_rerank` 真正生效（此前只校验不使用）。
    - **前端检索页（M3-01）**：查询面板增加「结果重排」开关；增强状态徽标补齐「语义检索 / 结果重排 / 语义检索 + 结果重排」，降级横幅改为按原因显示中文说明（不再直接显示英文原因码）。
+   - **TOTP 动态口令与恢复码（M1.5-01）**：自实现 RFC 6238 的 TOTP（不引第三方依赖），密钥用系统设置的加密信封加密落库；启用流程是「当前密码 → 生成密钥与二维码 → 输入一次有效动态口令确认」，**确认与生成 8 组恢复码在同一事务内完成**，避免出现「已启用但没有恢复码」的中间态。恢复码用 Crockford 字母表（去掉易混的 I/L/O/U）、格式 `XXXX-XXXX`、只存 SHA-256 摘要，**只在生成时展示一次，之后无法再查看**。
+   - **二次因子登录流程（M1.5-05）**：密码校验通过后，如果账号启用了二次因子，**不建立会话**，改为签发 5 分钟有效、一次性消费的 challenge（`auth_challenges` 表），返回 `requires_second_factor` / `challenge_id` / `available_factors`；用户再用动态口令（`POST /auth/login/otp`）或恢复码（`POST /auth/login/recovery`）完成验证后才建会话，会话记录本次的认证级别（`password` / `password+otp` / `recovery`）。两个入口都能消费同一个 challenge——凭哪种因子由用户自己选，各自校验自己的凭据。
+   - **个人中心 API（M1.5-06）**：`GET /api/v1/profile/factors` 返回二次因子状态（是否启用 OTP、剩余恢复码数量）；`POST /api/v1/profile/otp/setup` 生成密钥与 `otpauth://` URI；`POST /api/v1/profile/otp/confirm` 确认启用；`POST /api/v1/profile/otp/disable` 停用（需当前密码 + 动态口令）；`POST /api/v1/profile/recovery/regenerate` 重新生成恢复码；`PATCH /api/v1/profile` 修改显示名称与邮箱（需当前密码）。**启用 TOTP 后，改密码也必须再过一次第二因子**——否则拿到会话的人改掉密码就能把原主锁在门外。
+   - **前端登录页与个人中心（M1.5-07）**：登录页在密码校验通过后若需要二次验证，自动切到「动态口令 / 恢复码」步骤（口令用 `input-otp` 组件，恢复码给一次性输入框），不再出现「接口待实现」的占位页；个人中心把 OTP 与恢复码页签从占位换成真实界面——扫码绑定（二维码用 `qrcode` 渲染 `otpauth://` URI）、确认启用、停用、重新生成恢复码、修改显示名与邮箱；启用/重新生成后用一次性卡片展示恢复码并提示离线保存。
 2. 修复了什么问题
    - 修复 MCP 工具入参 `enable_semantic` / `enable_rerank` 解析后即被丢弃、两个增强开关形同虚设的问题。
    - 修复 MCP `_meta` 的增强状态被硬编码成 `none`、调用方永远看不到真实降级原因的问题。

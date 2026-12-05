@@ -228,6 +228,38 @@ func (s *server) handleLogin(c *gin.Context) {
 		return
 	}
 
+	// 启用了第二因子的账号：此时**还没有会话**，只签发一个 5 分钟有效的
+	// challenge，等用户完成第二因子后再建立会话（设计文档 §7 登录流程）。
+	factors, err := s.availableFactors(ctx, user.ID)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, codeInternal, "读取二次因子状态失败")
+		return
+	}
+	if len(factors) > 0 {
+		kind := challengeKindLoginOTP
+		if !containsFactor(factors, factorOTP) {
+			kind = challengeKindLoginRecovery
+		}
+		challengeID, err := s.createChallenge(ctx, user.ID, kind, ip)
+		if err != nil {
+			respondError(c, http.StatusInternalServerError, codeInternal, "创建验证流程失败")
+			return
+		}
+		s.writeAudit(c, audit.Event{
+			UserID: &user.ID,
+			Action: audit.ActionLogin,
+			Detail: map[string]any{"failed": false, "stage": "password", "username": user.Username},
+			IP:     ip,
+		})
+		c.JSON(http.StatusOK, gin.H{
+			"user":                   newUserView(user),
+			"requires_second_factor": true,
+			"challenge_id":           challengeID.String(),
+			"available_factors":      factors,
+		})
+		return
+	}
+
 	token, err := s.deps.Sessions.Create(ctx, user.ID, "password", ip, c.Request.UserAgent())
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, codeInternal, "创建会话失败")
@@ -242,7 +274,10 @@ func (s *server) handleLogin(c *gin.Context) {
 		IP:     ip,
 	})
 
-	c.JSON(http.StatusOK, newUserView(user))
+	c.JSON(http.StatusOK, gin.H{
+		"user":                   newUserView(user),
+		"requires_second_factor": false,
+	})
 }
 
 // handleLogout 撤销当前会话。

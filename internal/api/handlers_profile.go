@@ -22,6 +22,12 @@ type changePasswordRequest struct {
 	CurrentPassword string `json:"current_password"`
 	// NewPassword 是新密码。
 	NewPassword string `json:"new_password"`
+	// Code 是第二因子验证码（TOTP）或恢复码。
+	//
+	// 账号启用了二次因子时必填（设计文档 §7：改密码需当前密码 + 二次因子）。
+	Code string `json:"code"`
+	// Factor 指定第二因子类型（otp / recovery）；为空时按 otp 处理。
+	Factor string `json:"factor"`
 }
 
 // resetPasswordRequest 是管理员重置他人密码的请求。
@@ -70,6 +76,21 @@ func (s *server) handleChangePassword(c *gin.Context) {
 	if !auth.VerifyPassword(record.PasswordHash, req.CurrentPassword) {
 		respondError(c, http.StatusUnauthorized, codeInvalidCredentials, "当前密码不正确")
 		return
+	}
+
+	// 启用了二次因子就再要一次第二因子：改密码是账号的最后一层保险，
+	// 只凭密码就改掉，等于让拿到密码的人能长期驻留。
+	if record.OTPEnabled {
+		if !s.verifySecondFactor(ctx, user.ID, req.Factor, req.Code) {
+			s.writeAudit(c, audit.Event{
+				UserID: &user.ID,
+				Action: audit.ActionPasswordChange,
+				Detail: map[string]any{"failed": true, "stage": "second_factor"},
+				IP:     s.clientIP(c),
+			})
+			respondError(c, http.StatusUnauthorized, codeInvalidSecondFactor, "第二因子验证不正确")
+			return
+		}
 	}
 
 	hash, err := auth.HashPassword(req.NewPassword)
