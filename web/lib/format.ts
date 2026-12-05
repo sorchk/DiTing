@@ -47,6 +47,20 @@ export const VERSION_MATCH_CLASSES: Record<string, string> = {
 /** 增强状态文案。 */
 export const ENHANCEMENT_STATUS_LABELS: Record<string, string> = {
   none: "未启用增强",
+  embedding: "语义检索",
+  rerank: "结果重排",
+  embedding_rerank: "语义检索 + 结果重排",
+};
+
+/** 降级原因文案（后端 degraded_reason 的闭集）。 */
+export const DEGRADED_REASON_LABELS: Record<string, string> = {
+  embedding_not_configured: "未配置向量服务，已回退纯工程检索",
+  embedding_unavailable: "向量服务不可用，已回退纯工程检索",
+  embedding_timeout: "向量服务超时，已回退纯工程检索",
+  embedding_rebuilding: "向量索引正在重建，语义结果暂不可信",
+  rerank_not_configured: "未配置重排服务，已保留原排序",
+  rerank_timeout: "重排服务超时，已保留原排序",
+  rerank_error: "重排服务异常，已保留原排序",
 };
 
 /** 取文案，未知取值回退到原值。 */

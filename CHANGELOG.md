@@ -31,8 +31,14 @@
    - **编号可追溯**：`public_id` 遵循设计文档 §6.4 的裁定——**命名空间形态（`<来源>:<编号>`）不是公开编号，导出时取空**，其余原样给出；各来源的源内编号另出 `source_ids` 列（`来源:源内编号`），并单独给出 CVE/CNNVD/CNVD 编号列。
    - **导出模板管理**：`export_templates` 表已有字段映射的落库位置，本次接上接口——`GET/POST /api/v1/export/templates` 列出与新建模板（同名冲突返回 409），`DELETE /api/v1/export/templates/{id}` 删除；导出时用 `template_id` 引用模板，模板里的字段映射与默认格式一并生效。
    - **前端合规导出页**：`/admin/export` 新增——筛选表单（产品、版本、关键字、等级、发布时间区间、是否含已撤回）、输出格式切换、导出列勾选、模板选择与模板管理（新建/删除），导出结果直接作为文件下载。
+   - **重排服务客户端 `internal/rerank`**：OpenAI 兼容 `POST {base}/v1/rerank`（地址已带 `/v1` 时只追加 `/rerank`），请求体 `{"model","query","documents"}`，响应 `{"results":[{"index","relevance_score"}]}`；返回的分数与传入文档**顺序一一对应**（调用方不需要理解服务端的 index 字段）。地址或模型缺失时返回 `ErrNotConfigured`，超时归类为 `ErrTimeout`，HTTP 错误带上服务端原文。地址、令牌、模型、超时、代理优先取系统设置，缺失时回落到环境变量（`RERANK_BASE_URL` / `RERANK_API_KEY` / `RERANK_MODEL` / `RERANK_TIMEOUT`）。
+   - **重排接入检索（M3-01）**：`search.Query` 增 `EnableRerank`，`search.Service` 增 `NewWithEnhancers(pool, embedder, reranker)`。重排**只对当页候选**做排序，不改变 `total` 语义，也不引入第二套排序逻辑：按分数降序稳定重排（同分保持原序，避免刷新时顺序乱跳）。送入模型的文档是「标题 + 描述」并截断到 512 字符，查询文本与语义检索同口径（`software_name + version` + `keyword`）。
+   - **重排降级标记**：未配置重排服务 → `rerank_not_configured`；超时 → `rerank_timeout`；服务端异常或分数条数对不上 → `rerank_error`。三种情况都只降级、**保留原排序**并照常返回结果，绝不让检索整体失败。`enhancement_status` 在只有重排生效时为 `rerank`，语义与重排都生效时为 `embedding_rerank`。
+   - **重排的 3 秒硬上限**：检索侧对重排调用强制 3 秒超时（设计文档 G3）。设置页的 `rerank.timeout` 只影响连通性测试与客户端自身超时，两者取更短者生效——超过 3 秒的重排对同步检索没有意义，宁可保留原排序并降级。
+   - **REST 与 MCP 口径一致**：`POST /api/v1/vulnerabilities/search` 支持请求体与查询参数 `enable_rerank`；MCP 工具入参 `enable_rerank` 真正生效（此前只校验不使用）。
+   - **前端检索页（M3-01）**：查询面板增加「结果重排」开关；增强状态徽标补齐「语义检索 / 结果重排 / 语义检索 + 结果重排」，降级横幅改为按原因显示中文说明（不再直接显示英文原因码）。
 2. 修复了什么问题
-   - 修复 MCP 工具入参 `enable_semantic` / `enable_rerank` 解析后即被丢弃、语义检索开关形同虚设的问题。
+   - 修复 MCP 工具入参 `enable_semantic` / `enable_rerank` 解析后即被丢弃、两个增强开关形同虚设的问题。
    - 修复 MCP `_meta` 的增强状态被硬编码成 `none`、调用方永远看不到真实降级原因的问题。
    - 修复工具调用审计只记动作名、查不到耗时的问题。
    - 修复同步状态列表只取 `sync_state`、导致「跑过同步但状态行缺失」的来源在运维页上完全不可见、也无法手动触发同步的问题（现在取 `sync_state` ∪ `sync_runs` ∪ 配置来源的并集）。

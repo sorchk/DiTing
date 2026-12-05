@@ -88,6 +88,11 @@ type Query struct {
 	// 未配置向量服务、服务不可用或回填未完成时不会失败，
 	// 而是回退纯工程结果并在 Result 上标记 degraded / degraded_reason（M2-04）。
 	EnableSemantic bool
+	// EnableRerank 为真时对当页候选做重排（M3-01）。
+	//
+	// 未配置重排服务、超时或出错时不会失败，而是保留原排序
+	// 并在 Result 上标记 degraded / degraded_reason。
+	EnableRerank bool
 }
 
 // Item 是一条检索结果。
@@ -122,6 +127,8 @@ type Service struct {
 	pool *pgxpool.Pool
 	// embedder 为 nil 表示未配置语义检索（纯工程模式，M1 口径）。
 	embedder Embedder
+	// reranker 为 nil 表示未配置重排服务（重排降级为 rerank_not_configured）。
+	reranker Reranker
 }
 
 // New 构造纯工程检索服务（无语义检索）。
@@ -134,6 +141,14 @@ func New(pool *pgxpool.Pool) *Service {
 // embedder 为 nil 时等价于 New(pool)：语义检索一律降级为 embedding_not_configured。
 func NewWithEmbedder(pool *pgxpool.Pool, embedder Embedder) *Service {
 	return &Service{pool: pool, embedder: embedder}
+}
+
+// NewWithEnhancers 构造带语义检索与重排的检索服务（M2 + M3）。
+//
+// embedder 为 nil 时语义检索一律降级为 embedding_not_configured；
+// reranker 为 nil 时重排一律降级为 rerank_not_configured。
+func NewWithEnhancers(pool *pgxpool.Pool, embedder Embedder, reranker Reranker) *Service {
+	return &Service{pool: pool, embedder: embedder, reranker: reranker}
 }
 
 // Search 执行一次结构化检索。
@@ -350,6 +365,12 @@ func (s *Service) Search(ctx context.Context, q Query) (Result, error) {
 	// 任何失败都只降级、不报错——纯工程结果永远可用。
 	if q.EnableSemantic {
 		s.applySemanticEnhancement(ctx, q, &res)
+	}
+
+	// 重排（M3-01）：只在调用方显式开启时生效；
+	// 失败只降级、不报错——纯工程结果永远可用。
+	if q.EnableRerank {
+		s.applyRerank(ctx, q, &res)
 	}
 	return res, nil
 }

@@ -90,7 +90,12 @@ func runServe(allowRemote bool) error {
 	// 语义检索（M2-03）：按当前设置构造向量客户端。
 	// 未配置、构造失败都不拦启动——检索自动降级为纯工程模式并标记 degraded（M2-04）。
 	embedClient := newEmbedder(ctx, cfg, settingsSvc)
-	searchSvc := search.NewWithEmbedder(pool, embedClient)
+
+	// 重排（M3-01）：同样按运行时设置构造，未配置就不装配——
+	// 调用方显式开启重排时会降级为 rerank_not_configured。
+	rerankClient := newReranker(ctx, cfg, settingsSvc)
+
+	searchSvc := search.NewWithEnhancers(pool, embedClient, rerankClient)
 
 	// 维度一致性检查（M2-09 / C8）：设置里的维度必须与库里的列维度一致，
 	// 否则写入会直接被 pgvector 拒掉（expected N dimensions），表现为整批回填失败。

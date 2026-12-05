@@ -36,12 +36,15 @@ const embeddingUsageText = `用法：
   --batch <条数>     单批取任务条数，默认 32
   --workers <并发>   消费并发数，默认 1（越大对向量服务压力越大）
   --limit <条数>     本轮最多处理多少条，0 表示不设上限
+  --max-attempts <次> 单条失败的最大重试次数，默认 3（§6.3）
+  --backoff <时长>   失败重试的退避时长，默认 10s
+  --retry-failed     把已判失败的记录重新放回待办队列再跑一遍
   --allow-remote     允许在非本机数据库上回填（必须显式确认目标库）
 
 说明：
   - 向量服务地址/令牌/模型/维度/超时/代理都取自系统设置（缺失时回落到环境变量）；
   - 回填是**可重入**的：只补 embedded_at 为空的漏洞，已算过的不重复排队；
-  - 失败重试上限 3 次，之后标记 failed 并记录原因，不阻塞其他记录（§6.3）；
+  - 失败重试上限默认 3 次（--max-attempts 可调），之后标记 failed 并记录原因，不阻塞其他记录（§6.3）；
   - 中途 Ctrl-C 不会丢进度：已完成的批次已写库，重新执行会从剩余队列继续；
   - 回填进度可用 GET /api/v1/etl/backfill 查看（D19）。
 
@@ -82,6 +85,7 @@ func runEmbeddingBackfill(args []string) error {
 	workers := fs.Int("workers", 1, "消费并发数")
 	limit := fs.Int("limit", 0, "本轮最多处理多少条（0 表示不设上限）")
 	backoff := fs.Duration("backoff", 10*time.Second, "失败重试的退避时长（避免上游抖动时把整批判死）")
+	maxAttempts := fs.Int("max-attempts", 3, "单条失败的最大重试次数（§6.3 默认 3 次）")
 	retryFailed := fs.Bool("retry-failed", false, "把已判失败的记录重新放回待办队列再跑一遍")
 	allowRemote := fs.Bool("allow-remote", false, "允许在非本机数据库上回填（必须显式确认目标库）")
 	if err := fs.Parse(args); err != nil {
@@ -92,6 +96,9 @@ func runEmbeddingBackfill(args []string) error {
 	}
 	if *batch < 1 {
 		*batch = 32
+	}
+	if *maxAttempts < 1 {
+		*maxAttempts = 3
 	}
 
 	cfg, err := config.Load()
@@ -172,6 +179,7 @@ func runEmbeddingBackfill(args []string) error {
 			go func() {
 				w := vector.NewWorker(pool, embedder, vector.Options{
 					BatchSize:    batchN,
+					MaxAttempts:  *maxAttempts,
 					RetryBackoff: *backoff,
 				})
 				st, err := w.RunOnce(ctx)

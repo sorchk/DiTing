@@ -17,6 +17,7 @@ const (
 	ParamPageSize         = "page_size"
 	ParamIncludeWithdrawn = "include_withdrawn"
 	ParamEnableSemantic   = "enable_semantic"
+	ParamEnableRerank     = "enable_rerank"
 )
 
 // ParseQuery 从 URL 查询参数解析出检索条件。
@@ -31,6 +32,7 @@ func ParseQuery(values url.Values) (Query, error) {
 		Sort:             strings.TrimSpace(values.Get(ParamSort)),
 		IncludeWithdrawn: parseBool(values.Get(ParamIncludeWithdrawn)),
 		EnableSemantic:   parseBool(values.Get(ParamEnableSemantic)),
+		EnableRerank:     parseBool(values.Get(ParamEnableRerank)),
 	}
 	if raw := strings.TrimSpace(values.Get(ParamPage)); raw != "" {
 		n, err := strconv.Atoi(raw)

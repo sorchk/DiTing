@@ -49,6 +49,7 @@ type searchRequest struct {
 	PageSize         *int    `json:"page_size"`
 	IncludeWithdrawn *bool   `json:"include_withdrawn"`
 	EnableSemantic   *bool   `json:"enable_semantic"`
+	EnableRerank     *bool   `json:"enable_rerank"`
 }
 
 // searchItemView 是单条检索结果的对外视图。
@@ -193,6 +194,9 @@ func mergeSearchQuery(values url.Values, body *searchRequest) (search.Query, str
 		}
 		if body.EnableSemantic != nil {
 			merged.Set(search.ParamEnableSemantic, strconv.FormatBool(*body.EnableSemantic))
+		}
+		if body.EnableRerank != nil {
+			merged.Set(search.ParamEnableRerank, strconv.FormatBool(*body.EnableRerank))
 		}
 	}
 

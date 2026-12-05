@@ -126,7 +126,7 @@ Makefile 目标：`build`（前端 + 后端）、`test`、`lint`、`migrate`、`
 | `EMBEDDING_MODEL` | 空 | 模型名（如 `bge-m3`）。 |
 | `EMBEDDING_DIM` | `1024` | **建列时写死**。改了必须走 `diting embedding rebuild`（§12.3）。 |
 | `EMBEDDING_TIMEOUT` | `2s` | 单次请求超时。 |
-| `RERANK_BASE_URL` / `RERANK_API_KEY` / `RERANK_MODEL` / `RERANK_TIMEOUT` | 空 / `3s` | Rerank 服务；**功能尚未上线**（M3-01 未实现），设置项预留。 |
+| `RERANK_BASE_URL` / `RERANK_API_KEY` / `RERANK_MODEL` / `RERANK_TIMEOUT` | 空 / `3s` | Rerank 服务（可选）。未配置即纯工程模式；配置后需在检索页显式开启「结果重排」。检索侧另有 3 秒硬超时，超时保留原排序并标记 `rerank_timeout`。 |
 | `AI_PROXY` | 空 | 模型 API 专用代理：`http(s)://` 或 `socks5(h)://`。留空直连。 |
 
 > **安全提示（R12）**：设置页允许把 Embedding/Rerank 指向外网并配代理，意味着查询文本会离开内网。内网敏感场景请把模型服务指向本地并留空代理。
@@ -510,7 +510,7 @@ MCP 授权规范对 HTTP 传输是 **SHOULD** 遵循 OAuth 2.1 + RFC9728 元数�
 | `embedding_unavailable` | 模型服务报错 | 查服务状态与 `ai.proxy` |
 | `embedding_timeout` | 超时 | 调 `EMBEDDING_TIMEOUT` |
 | `embedding_rebuilding` | 回填/重建未完成 | 等回填跑完（`/admin/etl` 看进度） |
-| `rerank_not_configured` / `rerank_timeout` / `rerank_error` | Rerank 相关 | **Rerank 功能尚未上线**，一般见不到 |
+| `rerank_not_configured` / `rerank_timeout` / `rerank_error` | Rerank 相关 | 开了「结果重排」但重排服务没配、调用超时或调用失败；此时结果保留原排序 |
 
 ---
 
