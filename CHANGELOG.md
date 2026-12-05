@@ -31,6 +31,10 @@
    - **编号可追溯**：`public_id` 遵循设计文档 §6.4 的裁定——**命名空间形态（`<来源>:<编号>`）不是公开编号，导出时取空**，其余原样给出；各来源的源内编号另出 `source_ids` 列（`来源:源内编号`），并单独给出 CVE/CNNVD/CNVD 编号列。
    - **导出模板管理**：`export_templates` 表已有字段映射的落库位置，本次接上接口——`GET/POST /api/v1/export/templates` 列出与新建模板（同名冲突返回 409），`DELETE /api/v1/export/templates/{id}` 删除；导出时用 `template_id` 引用模板，模板里的字段映射与默认格式一并生效。
    - **前端合规导出页**：`/admin/export` 新增——筛选表单（产品、版本、关键字、等级、发布时间区间、是否含已撤回）、输出格式切换、导出列勾选、模板选择与模板管理（新建/删除），导出结果直接作为文件下载。
+   - **AVD 数据源适配器（M3-02）**：`internal/etl/adapters/avd` 抓取阿里云漏洞库首页的公开列表（服务端渲染表格），只取列表页核心字段——AVD 编号、标题、CWE、发布日期、关联 CVE；有关联 CVE 时以 CVE 作为规范 ID，没有时回退到 AVD 编号（C1 回退链）。不引入 HTML DOM 解析依赖，按「行 → 单元格」正则取字段。
+   - **AVD 默认关闭、失败静默跳过**：按设计文档 §10 的定位，AVD 是可选补充源——抓取失败、站点返回非 200、页面结构变化导致解析不到记录，都**不报错、不影响其它来源**，本轮该源贡献 0 条；但「静默」不等于「不可见」，失败原因会写进 `sync_state.cursor` 的 `avd_note`，运维在来源状态里能看到。开关在系统设置里（`etl.avd_enabled` / 环境变量 `ETL_AVD_ENABLED`），抓取周期独立可配（`etl.avd_crawl_interval`，默认 24h）。
+   - **AVD 抓取周期与手动触发**：定时调度按抓取周期决定这一轮是否打扰对方站点；管理员在运维界面手动点同步、或 `diting sync --source avd` 时**不受周期限制**（用上下文标记 `etl.WithManualTrigger` 区分手动与定时两条路径）。运维来源列表也会把开启后的 AVD 列出来并允许手动触发。
+   - **AVD 说明文档 `docs/etl/avd.md`**：写清它为什么默认关闭、怎么打开、抓到哪些字段、失败会怎样，以及站点分页列表有反爬保护（只有首页可稳定抓取）这个已知限制。
    - **重排服务客户端 `internal/rerank`**：OpenAI 兼容 `POST {base}/v1/rerank`（地址已带 `/v1` 时只追加 `/rerank`），请求体 `{"model","query","documents"}`，响应 `{"results":[{"index","relevance_score"}]}`；返回的分数与传入文档**顺序一一对应**（调用方不需要理解服务端的 index 字段）。地址或模型缺失时返回 `ErrNotConfigured`，超时归类为 `ErrTimeout`，HTTP 错误带上服务端原文。地址、令牌、模型、超时、代理优先取系统设置，缺失时回落到环境变量（`RERANK_BASE_URL` / `RERANK_API_KEY` / `RERANK_MODEL` / `RERANK_TIMEOUT`）。
    - **重排接入检索（M3-01）**：`search.Query` 增 `EnableRerank`，`search.Service` 增 `NewWithEnhancers(pool, embedder, reranker)`。重排**只对当页候选**做排序，不改变 `total` 语义，也不引入第二套排序逻辑：按分数降序稳定重排（同分保持原序，避免刷新时顺序乱跳）。送入模型的文档是「标题 + 描述」并截断到 512 字符，查询文本与语义检索同口径（`software_name + version` + `keyword`）。
    - **重排降级标记**：未配置重排服务 → `rerank_not_configured`；超时 → `rerank_timeout`；服务端异常或分数条数对不上 → `rerank_error`。三种情况都只降级、**保留原排序**并照常返回结果，绝不让检索整体失败。`enhancement_status` 在只有重排生效时为 `rerank`，语义与重排都生效时为 `embedding_rerank`。
@@ -46,6 +50,7 @@
    - **修复失败任务重排后仍被判死的问题**：重排与全量入队现在会把 `attempts` 清零（此前只改状态，重试次数已用尽的记录会被立刻再次判死，永远出不了队列）。
 
    - 导出行的可空字段（描述、等级、CWE、参考链接等）在 SQL 侧统一 `coalesce` 成空串，扫描不再因 NULL 中断整批导出。
+   - 修复源码里几处注释出现乱码字符（U+FFFD 替换字符）的问题：`cmd/diting/serve.go`、`internal/api/handlers_audit.go`、`docs/superpowers/plans/2026-12-05-diting-single-user-settings.md` 与 `.superpowers/sdd/2026-12-04-diting-m1-backend/progress.md`。
 3. 修改或优化了那些东西
    - **新增 CI 流水线（M0-05）**：`.github/workflows/ci.yml` 两条主线——后端（gofmt + go vet + 全量单元测试 + 构建）与前端（Radix 依赖检查 + ESLint + 类型检查 + 静态导出构建）。测试用 `pgvector/pgvector:pg16` 服务容器：绝大多数测试要在真实库里跑真实迁移与真实 SQL，缺数据库的 CI 等于什么都没检查；迁移 0007 起还需要 vector 扩展，扩展装在 public，与测试连接的 search_path 一致。
    - `internal/api` 的 `Deps` 增 `Search` 字段：serve 装配时注入带向量客户端的检索服务，REST 与 MCP 共用同一个实例；未注入时退回按连接池构造的纯工程检索（测试与旧路径行为不变）。

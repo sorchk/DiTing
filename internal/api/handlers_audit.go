@@ -44,7 +44,7 @@ type auditLogView struct {
 type auditLogsResponse struct {
 	// Items 是当前页的审计记录。
 	Items []auditLogView `json:"items"`
-	// Total 是符合条件��总条数。
+	// Total 是符合条件的总条数。
 	Total int64 `json:"total"`
 	// Page 是当前页码。
 	Page int `json:"page"`

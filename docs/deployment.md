@@ -143,8 +143,8 @@ Makefile 目标：`build`（前端 + 后端）、`test`、`lint`、`migrate`、`
 | `ETL_USER_AGENT` | `diting/1.0 (+local)` | 抓取 UA，**请改成你自己的联系方式**。 |
 | `ETL_PROXY` | 空 | 抓取代理。 |
 | `ETL_IMPORT_ENABLED` | `true` | 手工导入开关（`diting import cnnvd`）。显式设为 `0`/`false`/`off`/`no` 时拒绝执行；与定时抓取相互独立。 |
-| `ETL_AVD_ENABLED` | `false` | **当前无实际效果**：AVD 适配器尚未实现（M3-02 未完成），打开不会抓任何东西。保留该变量是为了将来接通时不用改配置格式。 |
-| `ETL_AVD_CRAWL_INTERVAL` | `24h` | 同上，暂无效。 |
+| `ETL_AVD_ENABLED` | `false` | 是否启用 AVD（阿里云漏洞库）来源。**默认关闭**：它是可选补充源，且站点结构不稳定，失败静默跳过。也可以在管理端「系统设置 → ETL」里开关。 |
+| `ETL_AVD_CRAWL_INTERVAL` | `24h` | AVD 的抓取周期（与其它来源的同步间隔相互独立）。手动触发同步不受这个周期限制。 |
 
 ---
 
@@ -444,20 +444,23 @@ MCP 授权规范对 HTTP 传输是 **SHOULD** 遵循 OAuth 2.1 + RFC9728 元数�
 - 注意：CNNVD 不在 `ETL_SOURCES` 里，写了也不生效。
 - **这个子命令没有 `--allow-remote`**（其余写库命令都有）：它直接按 `DATABASE_URL` 连库。安全开关是 `ETL_IMPORT_ENABLED`——显式设为 `0`/`false`/`off`/`no` 时导入被拒绝（与定时抓取相互独立，关掉自动同步不影响一次性导入）。
 
-### 10.4 AVD：开关预留，当前无效
+### 10.4 AVD：可选补充源，默认关闭
 
-`ETL_AVD_ENABLED` 默认为 `false`。**AVD 的 HTML 适配器尚未实现**（M3-02），所以：
+`ETL_AVD_ENABLED` 默认为 `false`。AVD（阿里云漏洞库）是**可选补充源**：
 
-- 打开这个开关**不会**抓取任何东西，主流程也不受影响；
-- 设计上 AVD 是网页抓取（colly），天然不稳定，失败静默跳过、只记录状态不影响其他来源——这部分在适配器落地时生效。
+- 抓取阿里云漏洞库首页的公开列表，只取列表页核心字段（AVD 编号、标题、CWE、发布日期、关联 CVE），不抓详情页；
+- 该站点的分页列表有反爬保护（返回 JS 挑战页），能稳定抓到的只有首页——这是已知限制；
+- **失败静默跳过**：抓不到、站点报错、页面结构变化，都不报错也不影响其它来源，本轮该源贡献 0 条；失败原因写在 `sync_state.cursor` 的 `avd_note` 里，运维界面能看到；
+- 抓取周期由 `ETL_AVD_CRAWL_INTERVAL`（默认 `24h`）单独控制；管理员在运维界面手动点同步、或执行 `diting sync --source avd` 时**不受周期限制**；
+- 开着不影响主流程，但会定期访问第三方站点——如果你的部署环境不允许对外抓取，就保持关闭。
 
-当前无需在 `.env` 里配置 AVD。
+详见 `docs/etl/avd.md`。
 
 ### 10.5 速率限制与礼貌抓取
 
 - NVD 强烈建议配置 `ETL_NVD_API_KEY`。
 - 请把 `ETL_USER_AGENT` 改成带自己联系方式的值。
-- 各源的增量机制与限流细节见 `docs/etl/{cvelistv5,nvd,osv}.md`。
+- 各源的增量机制与限流细节见 `docs/etl/{cvelistv5,nvd,osv,avd}.md`。
 
 ---
 

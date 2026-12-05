@@ -73,7 +73,7 @@
 | `internal/audit/recorder.go` | `Event.UserID *uuid.UUID` → `Username string` |
 | `internal/mcp/tokens.go`、`auth.go`、`jsonrpc.go`、`audit_sink.go` | 去 `created_by` / `UserID` |
 | `internal/api/api.go` | 删 `/users` 路由组与 `requireAdmin`；`currentUser` 精简；`requireAuth` 改读 settings；`Deps` 加 `Settings` |
-| `internal/api/handlers_auth.go` | `handleSetup`/`handleLogin` 请求体改造 + 二因��骨架 |
+| `internal/api/handlers_auth.go` | `handleSetup`/`handleLogin` 请求体改造 + 二因子骨架 |
 | `internal/api/handlers_profile.go` | 改密走 settings；删「重置他人密码」；撤销改无条件 |
 | `cmd/diting/admin.go`、`cmdtoken.go`、`serve.go` | 去用户名参数、去 `resolveTokenOwner`、初始化判据改 `auth.password_hash` |
 | `internal/store/migrate_test.go` | 补 0006/0007 断言与 docs 脚本清单 |

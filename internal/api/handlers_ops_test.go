@@ -7,6 +7,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/diting/diting/internal/audit"
 	"github.com/diting/diting/internal/config"
+	"github.com/diting/diting/internal/settings"
 	"github.com/diting/diting/internal/store"
 )
 
@@ -342,3 +344,41 @@ var (
 	_ = store.Migrate
 	_ = time.Second
 )
+
+// TestListETLSourcesIncludesEnabledAVD 断言 AVD 开关打开后会出现在来源列表里。
+//
+// AVD 默认关闭（M3-02），但开关在系统设置里，打开后运维界面要能看到并触发它。
+func TestListETLSourcesIncludesEnabledAVD(t *testing.T) {
+	env := newOpsEnv(t)
+	env.server.deps.Settings = settings.New(env.pool, []byte("0123456789abcdef0123456789abcdef"))
+
+	if err := env.server.deps.Settings.Set(context.Background(), settings.KeyETLAVDEnabled, "true", false, nil); err != nil {
+		t.Fatalf("写入 AVD 开关失败：%v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, etlSourcesTestPath, nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: env.cookie})
+	rr := httptest.NewRecorder()
+	env.router.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("状态码应为 200，实际 %d（响应体：%s）", rr.Code, rr.Body.String())
+	}
+	var resp etlSourcesResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析响应失败：%v", err)
+	}
+
+	var found bool
+	for _, item := range resp.Items {
+		if item.Source == "avd" {
+			found = true
+			if !item.Enabled {
+				t.Error("已开启的 AVD 应标记为 Enabled")
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("来源列表里应有 avd：%+v", resp.Items)
+	}
+}

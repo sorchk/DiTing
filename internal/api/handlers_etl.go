@@ -10,6 +10,7 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/diting/diting/internal/etl"
+	"github.com/diting/diting/internal/settings"
 )
 
 // etlSourceView 是数据源同步状态的对外视图（snake_case）。
@@ -76,10 +78,7 @@ type syncAcceptedResponse struct {
 
 // handleListETLSources 列出数据源及同步状态（仅 admin）。
 func (s *server) handleListETLSources(c *gin.Context) {
-	enabled := s.deps.Cfg.ETLSources
-	if enabled == nil {
-		enabled = []string{}
-	}
+	enabled := s.enabledSources(c.Request.Context())
 
 	statuses, err := etl.ListSourceStatuses(c.Request.Context(), s.deps.Pool, enabled)
 	if err != nil {
@@ -105,9 +104,9 @@ func (s *server) handleTriggerETLSync(c *gin.Context) {
 		return
 	}
 
-	if !s.sourceEnabled(name) {
+	if !containsSourceName(s.enabledSources(c.Request.Context()), name) {
 		respondError(c, http.StatusBadRequest, codeInvalidRequest,
-			"来源 "+name+" 未启用或不受支持（当前启用："+strings.Join(s.deps.Cfg.ETLSources, "、")+"）")
+			"来源 "+name+" 未启用或不受支持（当前启用："+strings.Join(s.enabledSources(c.Request.Context()), "、")+"）")
 		return
 	}
 
@@ -150,6 +149,33 @@ func (s *server) sourceRunning(c *gin.Context, name string) bool {
 	for _, st := range statuses {
 		if strings.EqualFold(st.Source, name) {
 			return st.Running
+		}
+	}
+	return false
+}
+
+// enabledSources 列出当前启用的来源。
+//
+// ETL_SOURCES 之外，AVD 由自己的开关控制（默认关闭，M3-02）：
+// 开关在系统设置里，改完立即生效，所以这里读设置而不是只读启动时的配置。
+func (s *server) enabledSources(ctx context.Context) []string {
+	enabled := append([]string(nil), s.deps.Cfg.ETLSources...)
+	if s.deps.Settings == nil {
+		return enabled
+	}
+	if v, err := s.deps.Settings.Effective(ctx, settings.KeyETLAVDEnabled, "false"); err == nil {
+		if strings.EqualFold(strings.TrimSpace(v), "true") && !containsSourceName(enabled, "avd") {
+			enabled = append(enabled, "avd")
+		}
+	}
+	return enabled
+}
+
+// containsSourceName 判断来源名是否已在列表里。
+func containsSourceName(list []string, name string) bool {
+	for _, item := range list {
+		if strings.EqualFold(strings.TrimSpace(item), name) {
+			return true
 		}
 	}
 	return false

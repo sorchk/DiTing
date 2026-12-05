@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/diting/diting/internal/auth"
 	"github.com/diting/diting/internal/config"
 	"github.com/diting/diting/internal/etl"
+	"github.com/diting/diting/internal/etl/adapters/avd"
 	"github.com/diting/diting/internal/etl/adapters/cvelistv5"
 	"github.com/diting/diting/internal/etl/adapters/nvd"
 	"github.com/diting/diting/internal/etl/adapters/osv"
@@ -31,7 +33,7 @@ import (
 	"github.com/diting/diting/internal/web"
 )
 
-// appVersion 是对外声明��服务版本（MCP serverInfo 与启动横幅共用）。
+// appVersion 是对外声明的服务版本（MCP serverInfo 与启动横幅共用）。
 const appVersion = "0.4.0"
 
 // runServe 启动 HTTP 服务：REST + MCP 同一个端口，外加进程内 ETL 调度器。
@@ -126,7 +128,7 @@ func runServe(allowRemote bool) error {
 	// ETL 调度器（设计 §4.8）：进程内 ticker + advisory lock 互斥。
 	// 手动触发（运维界面 POST /etl/sources/:name/sync）复用同一个调度器，
 	// 保证「手动触发」与「定时同步」走同一条路径。
-	sched := etl.NewScheduler(pool, newAdapterFactory(cfg, settingsSvc), etl.SchedulerOptions{
+	sched := etl.NewScheduler(pool, newAdapterFactory(cfg, settingsSvc, pool), etl.SchedulerOptions{
 		Interval: func(ctx context.Context) time.Duration {
 			return etlInterval(ctx, settingsSvc, cfg.ETLSyncInterval)
 		},
@@ -239,7 +241,7 @@ func bootstrapSetupToken(ctx context.Context, pool *pgxpool.Pool, cfg *config.Co
 // 因此不能在启动时把适配器定死：设置改了以后下一个周期就该用新值。
 // 这里只构造已启用且支持自动抓取的来源；CNNVD 的适配器是桩（Fetch 返回
 // ErrNotSupported），不进调度队列——它走 diting import cnnvd 手工通道。
-func newAdapterFactory(cfg *config.Config, svc *settings.Service) etl.AdapterFactory {
+func newAdapterFactory(cfg *config.Config, svc *settings.Service, pool *pgxpool.Pool) etl.AdapterFactory {
 	return func(ctx context.Context) ([]etl.Adapter, error) {
 		userAgent := cfg.ETLUserAgent
 		if v, err := svc.Effective(ctx, settings.KeyETLUserAgent, cfg.ETLUserAgent); err == nil && strings.TrimSpace(v) != "" {
@@ -269,13 +271,60 @@ func newAdapterFactory(cfg *config.Config, svc *settings.Service) etl.AdapterFac
 				// 它走 diting import cnnvd 手工通道，出现在 ETL_SOURCES 里只表示
 				// "这是本项目认可的来源"，不进调度队列。
 				logf("ETL 调度：cnnvd 为手工导入来源，不参与自动同步")
+			case "avd":
+				// AVD 由启用开关单独控制（默认关闭），这里不重复加入，
+				// 统一在下面按开关与抓取周期处理。
+				logf("ETL 调度：avd 由启用开关控制")
 			default:
 				// 未知来源不静默忽略：拼错来源名会让"看起来同步了"其实什么都没做。
-				return nil, fmt.Errorf("未知的 ETL 来源 %q（当前支持 cvelistv5 / nvd / osv）", source)
+				return nil, fmt.Errorf("未知的 ETL 来源 %q（当前支持 cvelistv5 / nvd / osv / avd）", source)
+			}
+		}
+
+		// AVD（阿里云漏洞库）：默认关闭的可选源（M3-02）。
+		// 它的站点结构不稳定，设计上要求「失败静默跳过」，因此适配器自己
+		// 吞掉抓取错误；调度侧只负责按抓取周期决定这一轮要不要打扰它。
+		avdEnabled, avdInterval := avdSettings(ctx, cfg, svc)
+		if avdEnabled {
+			if avdDue(ctx, pool, avdInterval) {
+				adapters = append(adapters, avd.New("", httpClient, userAgent))
+			} else {
+				logf("ETL 调度：avd 未到抓取周期（%s），本轮跳过", avdInterval)
 			}
 		}
 		return adapters, nil
 	}
+}
+
+// avdSettings 读取 AVD 的启用开关与抓取周期（设置优先，配置兜底）。
+func avdSettings(ctx context.Context, cfg *config.Config, svc *settings.Service) (bool, time.Duration) {
+	enabled := cfg.ETLAVDEnabled
+	if v, err := svc.Effective(ctx, settings.KeyETLAVDEnabled, strconv.FormatBool(cfg.ETLAVDEnabled)); err == nil {
+		enabled = strings.EqualFold(strings.TrimSpace(v), "true")
+	}
+	interval := cfg.ETLAVDCrawlInterval
+	if v, err := svc.Effective(ctx, settings.KeyETLAVDCrawlInterval, cfg.ETLAVDCrawlInterval.String()); err == nil {
+		if d, err := time.ParseDuration(strings.TrimSpace(v)); err == nil && d > 0 {
+			interval = d
+		}
+	}
+	return enabled, interval
+}
+
+// avdDue 判断这一轮是否该抓 AVD。
+//
+// 手动触发（运维界面点同步、diting sync --source avd）不受周期限制：
+// 那是明确的人为意图，不该被周期挡住。
+func avdDue(ctx context.Context, pool *pgxpool.Pool, interval time.Duration) bool {
+	if etl.IsManualTrigger(ctx) {
+		return true
+	}
+	last, err := etl.LastSourceStart(ctx, pool, avd.SourceName)
+	if err != nil {
+		// 没跑过或查不到：第一次，直接抓。
+		return true
+	}
+	return time.Since(last) >= interval
 }
 
 // etlInterval 读取运行时同步间隔，设置缺失或非法时用配置值。
@@ -302,7 +351,8 @@ func runManualSync(ctx context.Context, sched *etl.Scheduler, recorder *audit.Re
 		Detail: map[string]any{"source": source, "trigger": "manual"},
 	})
 
-	outcome := sched.RunSource(ctx, source)
+	// 手动触发是明确的人为意图：不受 AVD 这类可选源的抓取周期限制。
+	outcome := sched.RunSource(etl.WithManualTrigger(ctx), source)
 	switch {
 	case outcome.Skipped:
 		logf("手动同步：来源 %s 正在被其它进程同步，跳过", outcome.Source)
