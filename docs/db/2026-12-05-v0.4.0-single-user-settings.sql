@@ -5,7 +5,7 @@ SET search_path TO public;
 -- 依据：AGENTS.md §4「数据库表结构、触发器、视图变更……都要在 docs/db 目录生成
 -- 升级用 sql 文件」，文件名格式为「年-月-日-v当前版本号-功能名.sql」。
 --
--- 本文件与 Go 迁移 internal/store/migrations/0006_single_user_settings.sql 的 DDL
+-- 本文件与 Go 迁移 internal/store/migrations/0007_single_user_settings.sql 的 DDL
 -- 保持一致：两者必须同步修改，已发布的迁移文件不得改动（迁移器按校验和校验）。
 --
 -- 背景：谛听改为单用户模式（登录只需密码），认证状态不再由 users 表承载，
@@ -32,10 +32,10 @@ SET search_path TO public;
 --   - schema_migrations 由迁移器自行维护（internal/store/migrate.go），本脚本不写。
 --   - 回滚脚本：docs/db/2026-12-05-v0.4.0-single-user-settings-rollback.sql
 --     （Task 9 产出；只能还原单个用户，不能还原多用户历史）。
--- 0006_single_user_settings.sql
+-- 0007_single_user_settings.sql
 -- 单用户模式 + system_settings 通用 KV 化（扩容阶段）。
 -- 本迁移只做加法：不删列、不删表，旧版二进制仍可在迁移后的库上正常运行。
--- 破坏性清理见 0007_drop_users.sql。
+-- 破坏性清理见 0008_drop_users.sql。
 
 -- 1) system_settings 扩列：名称、类型、默认值、说明、分组、只读、排序
 ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';

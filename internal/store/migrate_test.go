@@ -400,13 +400,13 @@ func TestMigrate_SingleUserSettingsColumns(t *testing.T) {
 	}
 	var target *migration
 	for i := range migrations {
-		if migrations[i].version == "0006_single_user_settings" {
+		if migrations[i].version == "0007_single_user_settings" {
 			target = &migrations[i]
 			break
 		}
 	}
 	if target == nil {
-		t.Fatal("未找到迁移 0006_single_user_settings")
+		t.Fatal("未找到迁移 0007_single_user_settings")
 	}
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
@@ -415,7 +415,7 @@ func TestMigrate_SingleUserSettingsColumns(t *testing.T) {
 	defer conn.Release()
 	// 先摘掉迁移记录，才能重放同一个迁移（迁移器本身不会重跑已记录的迁移）。
 	if _, err := conn.Exec(ctx,
-		`DELETE FROM schema_migrations WHERE version = '0006_single_user_settings'`); err != nil {
+		`DELETE FROM schema_migrations WHERE version = '0007_single_user_settings'`); err != nil {
 		t.Fatalf("清理迁移记录失败：%v", err)
 	}
 	if err := applyMigration(ctx, conn, *target, checksum(target.body)); err != nil {
@@ -477,7 +477,7 @@ func TestMigrate_SingleUserMovesUserData(t *testing.T) {
 	// 先应用 0001–0005（不含 0006），再准备数据。
 	target := -1
 	for i, m := range migrations {
-		if m.version == "0006_single_user_settings" {
+		if m.version == "0007_single_user_settings" {
 			target = i
 			break
 		}
@@ -486,7 +486,7 @@ func TestMigrate_SingleUserMovesUserData(t *testing.T) {
 		}
 	}
 	if target < 0 {
-		t.Fatal("未找到迁移 0006_single_user_settings")
+		t.Fatal("未找到迁移 0007_single_user_settings")
 	}
 
 	const passwordHash = `$argon2id$v=19$m=65536,t=3,p=4$xxx$yyy`
@@ -607,7 +607,7 @@ func settingJSON(t *testing.T, pool *pgxpool.Pool, key string) []byte {
 	return raw
 }
 
-// applyMigrationsUpTo 应用编号小于 upto 的全部迁移（版本号形如 "0006_single_user_settings"）。
+// applyMigrationsUpTo 应用编号小于 upto 的全部迁移（版本号形如 "0007_single_user_settings"）。
 // 返回已应用的迁移与被跳过的目标迁移下标，便于调用方随后单独应用目标迁移。
 func applyMigrationsUpTo(t *testing.T, conn *pgxpool.Conn, targetVersion string) []migration {
 	t.Helper()
@@ -643,7 +643,7 @@ func TestMigrate_SingleUserPrefersAdmin(t *testing.T) {
 		t.Fatalf("创建 schema_migrations 表失败：%v", err)
 	}
 
-	migrations := applyMigrationsUpTo(t, conn, "0006_single_user_settings")
+	migrations := applyMigrationsUpTo(t, conn, "0007_single_user_settings")
 
 	// bob 是普通用户且**先创建**；admin 是管理员但**后创建**。
 	// 选取规则是「admin 优先」，所以必须选 admin 而不是最早创建的 bob。
@@ -673,13 +673,13 @@ func TestMigrate_SingleUserPrefersAdmin(t *testing.T) {
 	// 应用 0006。
 	var target *migration
 	for i := range migrations {
-		if migrations[i].version == "0006_single_user_settings" {
+		if migrations[i].version == "0007_single_user_settings" {
 			target = &migrations[i]
 			break
 		}
 	}
 	if target == nil {
-		t.Fatal("未找到迁移 0006_single_user_settings")
+		t.Fatal("未找到迁移 0007_single_user_settings")
 	}
 	if err := applyMigration(ctx, conn, *target, checksum(target.body)); err != nil {
 		t.Fatalf("应用迁移 0006 失败：%v", err)
@@ -763,7 +763,7 @@ func TestMigrate_SingleUserFallsBackToEarliestUser(t *testing.T) {
 		t.Fatalf("创建 schema_migrations 表失败：%v", err)
 	}
 
-	migrations := applyMigrationsUpTo(t, conn, "0006_single_user_settings")
+	migrations := applyMigrationsUpTo(t, conn, "0007_single_user_settings")
 
 	// 只有两个普通用户，zoe 更早创建。
 	if _, err := conn.Exec(ctx, `
@@ -775,13 +775,13 @@ func TestMigrate_SingleUserFallsBackToEarliestUser(t *testing.T) {
 
 	var target *migration
 	for i := range migrations {
-		if migrations[i].version == "0006_single_user_settings" {
+		if migrations[i].version == "0007_single_user_settings" {
 			target = &migrations[i]
 			break
 		}
 	}
 	if target == nil {
-		t.Fatal("未找到迁移 0006_single_user_settings")
+		t.Fatal("未找到迁移 0007_single_user_settings")
 	}
 	if err := applyMigration(ctx, conn, *target, checksum(target.body)); err != nil {
 		t.Fatalf("应用迁移 0006 失败：%v", err)
@@ -822,7 +822,7 @@ func TestMigrate_SingleUserTimeValuesAreRFC3339(t *testing.T) {
 		t.Fatalf("创建 schema_migrations 表失败：%v", err)
 	}
 
-	migrations := applyMigrationsUpTo(t, conn, "0006_single_user_settings")
+	migrations := applyMigrationsUpTo(t, conn, "0007_single_user_settings")
 
 	// 三个可空时间列都填上非空值，验证「有值」路径也能被解析。
 	if _, err := conn.Exec(ctx, `
@@ -836,13 +836,13 @@ func TestMigrate_SingleUserTimeValuesAreRFC3339(t *testing.T) {
 
 	var target *migration
 	for i := range migrations {
-		if migrations[i].version == "0006_single_user_settings" {
+		if migrations[i].version == "0007_single_user_settings" {
 			target = &migrations[i]
 			break
 		}
 	}
 	if target == nil {
-		t.Fatal("未找到迁移 0006_single_user_settings")
+		t.Fatal("未找到迁移 0007_single_user_settings")
 	}
 	if err := applyMigration(ctx, conn, *target, checksum(target.body)); err != nil {
 		t.Fatalf("应用迁移 0006 失败：%v", err)
@@ -883,7 +883,7 @@ func TestMigrate_SingleUserRerunDoesNotOverwriteNewValues(t *testing.T) {
 		t.Fatalf("创建 schema_migrations 表失败：%v", err)
 	}
 
-	migrations := applyMigrationsUpTo(t, conn, "0006_single_user_settings")
+	migrations := applyMigrationsUpTo(t, conn, "0007_single_user_settings")
 
 	if _, err := conn.Exec(ctx, `
 		INSERT INTO users (username, display_name, password_hash, role, is_active)
@@ -893,13 +893,13 @@ func TestMigrate_SingleUserRerunDoesNotOverwriteNewValues(t *testing.T) {
 
 	var target *migration
 	for i := range migrations {
-		if migrations[i].version == "0006_single_user_settings" {
+		if migrations[i].version == "0007_single_user_settings" {
 			target = &migrations[i]
 			break
 		}
 	}
 	if target == nil {
-		t.Fatal("未找到迁移 0006_single_user_settings")
+		t.Fatal("未找到迁移 0007_single_user_settings")
 	}
 	if err := applyMigration(ctx, conn, *target, checksum(target.body)); err != nil {
 		t.Fatalf("首次应用迁移 0006 失败：%v", err)
@@ -942,7 +942,7 @@ func TestMigrate_AuditLogSystemRowsMarkedSystem(t *testing.T) {
 		t.Fatalf("创建 schema_migrations 表失败：%v", err)
 	}
 
-	migrations := applyMigrationsUpTo(t, conn, "0006_single_user_settings")
+	migrations := applyMigrationsUpTo(t, conn, "0007_single_user_settings")
 
 	if _, err := conn.Exec(ctx, `
 		INSERT INTO users (username, display_name, password_hash, role, is_active)
@@ -959,13 +959,13 @@ func TestMigrate_AuditLogSystemRowsMarkedSystem(t *testing.T) {
 
 	var target *migration
 	for i := range migrations {
-		if migrations[i].version == "0006_single_user_settings" {
+		if migrations[i].version == "0007_single_user_settings" {
 			target = &migrations[i]
 			break
 		}
 	}
 	if target == nil {
-		t.Fatal("未找到迁移 0006_single_user_settings")
+		t.Fatal("未找到迁移 0007_single_user_settings")
 	}
 	if err := applyMigration(ctx, conn, *target, checksum(target.body)); err != nil {
 		t.Fatalf("应用迁移 0006 失败：%v", err)
@@ -1709,7 +1709,7 @@ func stripSQLCommentsAndBlanks(s string) string {
 // 结构不变，但搬迁出来的值就错了）。AGENTS.md §4 要求两处 DDL 一致，这里补上
 // 内容级看守。
 func TestDocsScript_MatchesMigrationVerbatim(t *testing.T) {
-	const migrationPath = "migrations/0006_single_user_settings.sql"
+	const migrationPath = "migrations/0007_single_user_settings.sql"
 	const docsPath = "../../docs/db/2026-12-05-v0.4.0-single-user-settings.sql"
 
 	migrationRaw, err := os.ReadFile(migrationPath)
@@ -1734,7 +1734,7 @@ func TestDocsScript_MatchesMigrationVerbatim(t *testing.T) {
 // 两者口径不一致 —— 测试 schema 的 search_path 含 public，限定名会与搬迁语句
 // 指向不同的表。testsupport 的约定也是「一律用不带 schema 前缀的表名」。
 func TestMigration_NoPublicQualifiedNames(t *testing.T) {
-	const migrationPath = "migrations/0006_single_user_settings.sql"
+	const migrationPath = "migrations/0007_single_user_settings.sql"
 
 	raw, err := os.ReadFile(migrationPath)
 	if err != nil {

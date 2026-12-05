@@ -1,7 +1,7 @@
--- 0006_single_user_settings.sql
+-- 0007_single_user_settings.sql
 -- 单用户模式 + system_settings 通用 KV 化（扩容阶段）。
 -- 本迁移只做加法：不删列、不删表，旧版二进制仍可在迁移后的库上正常运行。
--- 破坏性清理见 0007_drop_users.sql。
+-- 破坏性清理见 0008_drop_users.sql。
 
 -- 1) system_settings 扩列：名称、类型、默认值、说明、分组、只读、排序
 ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';

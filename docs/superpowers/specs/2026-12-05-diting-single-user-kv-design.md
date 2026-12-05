@@ -253,7 +253,7 @@ CREATE INDEX IF NOT EXISTS idx_system_settings_group
 
 ### 5.5 迁移文件
 
-新增迁移 `internal/store/migrations/0006_single_user_settings.sql`，与 `docs/db/2026-12-05-v0.4.0-single-user-settings.sql` 内容一致。迁移器（`internal/store/migrate.go:99-111`）按版本升序逐个执行，每个迁移在独立事务中完成（`applyMigration`，`migrate.go:204-224`），因此下面所有步骤天然是一个事务。
+新增迁移 `internal/store/migrations/0007_single_user_settings.sql`，与 `docs/db/2026-12-05-v0.4.0-single-user-settings.sql` 内容一致。迁移器（`internal/store/migrate.go:99-111`）按版本升序逐个执行，每个迁移在独立事务中完成（`applyMigration`，`migrate.go:204-224`），因此下面所有步骤天然是一个事务。
 
 **执行顺序**
 
@@ -618,7 +618,7 @@ WebAuthn 仍直接用浏览器原生 `navigator.credentials`（`create` / `get` 
 
 - `internal/settings/catalog.go`（键名常量与元数据）。
 - `internal/auth/passkey.go`、`internal/auth/recovery.go`。
-- `internal/store/migrations/0006_single_user_settings.sql`。
+- `internal/store/migrations/0007_single_user_settings.sql`。
 - `docs/db/2026-12-05-v0.4.0-single-user-settings.sql`、`docs/db/2026-12-05-v0.4.0-single-user-settings-rollback.sql`。
 - `web/app/setup/page.tsx`。
 
@@ -653,7 +653,7 @@ WebAuthn 仍直接用浏览器原生 `navigator.credentials`（`create` / `get` 
 | `web/components/app-shell.tsx`、`web/components/protected.tsx` | 删用户管理与角色相关逻辑 |
 | `web/app/login/page.tsx`、`web/app/(app)/profile/page.tsx`、`web/app/(app)/admin/settings/page.tsx`、`web/app/(app)/admin/{audit,etl,tokens}/page.tsx` | 见 §9 |
 
-> `internal/store/migrate.go` **无需修改**——迁移文件由 `//go:embed migrations/*.sql`（`migrate.go:22`）自动加载，命名规范由 `migrationNamePattern`（`migrate.go:37`，`^([0-9]{4})_([a-z0-9_]+)\.sql$`）约束，`0006_single_user_settings.sql` 符合。
+> `internal/store/migrate.go` **无需修改**——迁移文件由 `//go:embed migrations/*.sql`（`migrate.go:22`）自动加载，命名规范由 `migrationNamePattern`（`migrate.go:37`，`^([0-9]{4})_([a-z0-9_]+)\.sql$`）约束，`0007_single_user_settings.sql` 符合。
 
 **已定的判断（实现时直接照做，不需要再问）**
 
@@ -664,7 +664,7 @@ WebAuthn 仍直接用浏览器原生 `navigator.credentials`（`create` / `get` 
 5. `auth.password_hash` 与 `auth.recovery_codes` 存哈希（明文哈希字符串），`is_secret = false`；真正需要保密的只有 API Key、OTP 种子、初始化令牌。
 6. `audit_logs.username` 口径：用户操作写 `DiTing`，系统触发写 `'system'`。
 7. 迁移全程纯 SQL，无 Go 侧启动期 backfill；所有对旧表的访问用 `to_regclass('public.xxx') IS NULL` 守卫。
-8. 迁移文件与升级脚本命名：`0006_single_user_settings.sql` / `2026-12-05-v0.4.0-single-user-settings.sql`。
+8. 迁移文件与升级脚本命名：`0007_single_user_settings.sql` / `2026-12-05-v0.4.0-single-user-settings.sql`。
 
 **待确认（可以边做边定，不阻塞）**
 
@@ -698,6 +698,6 @@ WebAuthn 仍直接用浏览器原生 `navigator.credentials`（`create` / `get` 
 | 17 | 「第一个 admin」未定义 | 定义为 `role='admin' AND is_active ORDER BY created_at LIMIT 1`，退化取最早用户 → §5.5 第 4 步 |
 | 18 | `serve.go` 判据只改了一半 | 明确改为「`auth.password_hash` 存在且非空」；`appVersion` 同步 v0.4.0 → §6.4 |
 | 19 | `internal/store/migrate.go` 无需改动 | 确认 embed 自动加载（`migrate.go:22`）与命名规范（`:37`），从「如需登记」改为「无需修改」 → §13 |
-| 20 | **表名 `sys_kv` 与项目命名风格不符、且带来无谓的建表/搬迁成本** | **用户 2026-12-05 确认沿用 `system_settings`**：表原地扩列、不新建不搬数据；Go 包 `internal/settings` 原地扩展；密文信封与加解密代码零变更；`value` 保持 JSONB；迁移与升级脚本改名 `0006_single_user_settings.sql` / `2026-12-05-v0.4.0-single-user-settings.sql` → §1、§4.1、§4.3、§5.1、§5.4、§5.5、§6.1、§13 |
+| 20 | **表名 `sys_kv` 与项目命名风格不符、且带来无谓的建表/搬迁成本** | **用户 2026-12-05 确认沿用 `system_settings`**：表原地扩列、不新建不搬数据；Go 包 `internal/settings` 原地扩展；密文信封与加解密代码零变更；`value` 保持 JSONB；迁移与升级脚本改名 `0007_single_user_settings.sql` / `2026-12-05-v0.4.0-single-user-settings.sql` → §1、§4.1、§4.3、§5.1、§5.4、§5.5、§6.1、§13 |
 
 已核对无误的部分：文档引用的全部 Go 符号与列名（`users.go:14/64/68`、`api.go:132/246/268`、`session.go:156`、`ratelimit.go:17-28`、`settings.go:30-53`、`recorder.go:62`、`admin.go:100/236/271/303`、`cmdtoken.go:225`、`serve.go:169`）；`users` 表列名（`0001_auth.sql:22-33`）；`system_settings` 现有 DDL（`0003_etl_settings.sql:61-67`：`key`/`value JSONB NOT NULL`/`is_secret`/`updated_by`/`updated_at`）；迁移机制（每迁移独立事务，`migrate.go:204-224`）；迁移文件名规范（`migrate.go:37`）；`POST /setup` 当前公开（`api.go:97`）；IP 限流依赖 `audit_logs.detail->>'failed'`（`ratelimit.go:126`）不受删列影响；Argon2id 与 CSRF 策略不变；`internal/settings` 的调用点（`cmd/diting/admin.go:234/236/270/271/302/303`、`cmd/diting/serve.go:75/199/202/239`、`cmd/diting/sync.go:114`）。
