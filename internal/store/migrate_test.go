@@ -279,6 +279,68 @@ func TestMigrate_NoVectorColumnYet(t *testing.T) {
 // TestMigrate_SingleUserSettingsColumns 断言迁移 0006 的扩容结果：
 // system_settings 新增 7 个元数据列、audit_logs 新增 username 列，
 // 两个新索引都已建立，且 users 表仍然存在（0006 只做加法，删表留给 0007）。
+// TestMigrate_SingleUserRelaxesUserForeignKeyNotNull 断言 0006 把
+// sessions.user_id 与 mcp_tokens.created_by 的 NOT NULL 约束放宽为可空。
+//
+// 背景：这两列在 0001 里是 `NOT NULL REFERENCES users(id)`。单用户模式下
+// 应用不再往这两列写值（用户维度被去掉），但列本身要到收尾迁移 0007 才删。
+// 若 0006 不先放宽约束，改造后的应用插入 session / mcp_token 会直接撞
+// NOT NULL 违例——这是一个「库结构没删干净就崩」的空档期故障。
+func TestMigrate_SingleUserRelaxesUserForeignKeyNotNull(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate 返回错误：%v", err)
+	}
+
+	for _, c := range []struct {
+		table  string
+		column string
+	}{
+		{"sessions", "user_id"},
+		{"mcp_tokens", "created_by"},
+	} {
+		var nullable string
+		err := pool.QueryRow(ctx, `
+			SELECT is_nullable FROM information_schema.columns
+			WHERE table_schema = current_schema()
+			  AND table_name = $1 AND column_name = $2`,
+			c.table, c.column).Scan(&nullable)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				t.Fatalf("%s 表缺少列 %s", c.table, c.column)
+			}
+			t.Fatalf("查询 %s.%s 定义失败：%v", c.table, c.column, err)
+		}
+		if nullable != "YES" {
+			t.Errorf("%s.%s 应为可空（单用户模式不再写该列），实际 is_nullable = %s",
+				c.table, c.column, nullable)
+		}
+	}
+
+	// 约束放宽不等于删列：外键与列都要留到 0007 再处理。
+	if !tableNames(t, pool)["users"] {
+		t.Error("users 表不应被 0006 删除（删表属于迁移 0007）")
+	}
+	if !columnNames(t, pool, "sessions")["user_id"] {
+		t.Error("sessions.user_id 不应被 0006 删除（删列属于迁移 0007）")
+	}
+
+	// 关键行为：单用户模式下不写这两列也能插入。
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO sessions (token_hash, auth_level, ip, user_agent, created_at,
+		                      last_seen_at, expires_at)
+		VALUES ('hash-no-user', 'password', '127.0.0.1', 'ua', now(), now(), now() + interval '1 hour')`); err != nil {
+		t.Errorf("不写 sessions.user_id 插入应成功，实际失败：%v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO mcp_tokens (name, token_prefix, token_hash, expires_at, created_at)
+		VALUES ('t', 'pre', 'h', now() + interval '1 hour', now())`); err != nil {
+		t.Errorf("不写 mcp_tokens.created_by 插入应成功，实际失败：%v", err)
+	}
+}
+
 func TestMigrate_SingleUserSettingsColumns(t *testing.T) {
 	pool := testsupport.NewTestDB(t)
 	ctx := context.Background()

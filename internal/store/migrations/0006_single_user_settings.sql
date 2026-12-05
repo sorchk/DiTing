@@ -14,6 +14,13 @@ ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS is_readonly BOOLEAN NOT NUL
 ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS sort_order INT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_system_settings_group ON system_settings (group_name, sort_order, key);
 
+-- 1b) 解除用户外键列的 NOT NULL 约束。
+--     单用户模式下应用不再写 sessions.user_id 与 mcp_tokens.created_by，
+--     但这两列在 0001 里是 NOT NULL，直接不写会违反约束。
+--     本迁移只放宽约束（可回退），列本身留到收尾迁移才删。
+ALTER TABLE sessions ALTER COLUMN user_id DROP NOT NULL;
+ALTER TABLE mcp_tokens ALTER COLUMN created_by DROP NOT NULL;
+
 -- 2) 回填既有行的基础元数据。
 --    正式名称与说明由应用启动时的 settings.EnsureCatalog 覆盖（catalog.go 是元数据唯一来源）。
 UPDATE system_settings SET
