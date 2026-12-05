@@ -33,11 +33,12 @@ const (
 )
 
 // Session 是一次已建立的会话。
+//
+// 单用户模式下系统只有一个身份，会话不再绑定用户：表里 user_id 列为空，
+// 需要当前身份信息时从 system_settings 的 auth.* 键读。
 type Session struct {
 	// ID 是会话在数据库里的主键。
 	ID uuid.UUID
-	// UserID 是会话所属用户。
-	UserID uuid.UUID
 	// AuthLevel 是认证方式：password | password+otp | passkey | recovery 等。
 	AuthLevel string
 	// ExpiresAt 是会话过期时间。
@@ -64,7 +65,9 @@ func (m *SessionManager) TTL() time.Duration { return m.ttl }
 // Create 创建会话并返回明文 cookie token。
 //
 // 服务端只保存 token 的 SHA-256 十六进制值；明文只在创建时返回一次。
-func (m *SessionManager) Create(ctx context.Context, userID uuid.UUID, level, ip, ua string) (string, error) {
+//
+// 单用户模式下会话不绑定用户：sessions.user_id 列留空（该列要到收尾迁移才删）。
+func (m *SessionManager) Create(ctx context.Context, level, ip, ua string) (string, error) {
 	if m.pool == nil {
 		return "", errors.New("会话管理器未配置数据库连接池")
 	}
@@ -78,11 +81,10 @@ func (m *SessionManager) Create(ctx context.Context, userID uuid.UUID, level, ip
 	id := uuid.New()
 	expiresAt := time.Now().Add(m.ttl)
 
-	const q = `INSERT INTO sessions (id, user_id, token_hash, auth_level, ip, user_agent, expires_at)
-	           VALUES ($1, $2, $3, $4, $5, $6, $7)`
+	const q = `INSERT INTO sessions (id, token_hash, auth_level, ip, user_agent, expires_at)
+	           VALUES ($1, $2, $3, $4, $5, $6)`
 	_, err := m.pool.Exec(ctx, q,
 		id,
-		userID,
 		hashToken(token),
 		level,
 		nullableIP(ip),
@@ -107,11 +109,11 @@ func (m *SessionManager) Resolve(ctx context.Context, token string) (*Session, e
 	}
 
 	var sess Session
-	const q = `SELECT id, user_id, auth_level, expires_at
+	const q = `SELECT id, auth_level, expires_at
 	           FROM sessions
 	           WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > NOW()`
 	err := m.pool.QueryRow(ctx, q, hashToken(token)).
-		Scan(&sess.ID, &sess.UserID, &sess.AuthLevel, &sess.ExpiresAt)
+		Scan(&sess.ID, &sess.AuthLevel, &sess.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrSessionNotFound
 	}
@@ -138,29 +140,31 @@ func (m *SessionManager) Revoke(ctx context.Context, id uuid.UUID) error {
 	return nil
 }
 
-// RevokeAllForUser 撤销某用户的全部未撤销会话。
-func (m *SessionManager) RevokeAllForUser(ctx context.Context, userID uuid.UUID) error {
+// RevokeAll 撤销全部未撤销会话。
+//
+// 单用户模式下只有一个身份：改密、破窗重置等场景直接撤销所有会话。
+func (m *SessionManager) RevokeAll(ctx context.Context) error {
 	if m.pool == nil {
 		return errors.New("会话管理器未配置数据库连接池")
 	}
-	const q = `UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`
-	if _, err := m.pool.Exec(ctx, q, userID); err != nil {
-		return fmt.Errorf("撤销用户会话失败：%w", err)
+	const q = `UPDATE sessions SET revoked_at = NOW() WHERE revoked_at IS NULL`
+	if _, err := m.pool.Exec(ctx, q); err != nil {
+		return fmt.Errorf("撤销会话失败：%w", err)
 	}
 	return nil
 }
 
-// RevokeAllForUserExcept 撤销某用户除指定会话外的全部未撤销会话。
+// RevokeAllExcept 撤销除指定会话外的全部未撤销会话。
 //
 // 用于「修改密码后撤销其他会话」：当前会话保留，其余全部失效。
-func (m *SessionManager) RevokeAllForUserExcept(ctx context.Context, userID, keepID uuid.UUID) error {
+func (m *SessionManager) RevokeAllExcept(ctx context.Context, keepID uuid.UUID) error {
 	if m.pool == nil {
 		return errors.New("会话管理器未配置数据库连接池")
 	}
 	const q = `UPDATE sessions SET revoked_at = NOW()
-	            WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL`
-	if _, err := m.pool.Exec(ctx, q, userID, keepID); err != nil {
-		return fmt.Errorf("撤销用户会话失败：%w", err)
+	            WHERE id <> $1 AND revoked_at IS NULL`
+	if _, err := m.pool.Exec(ctx, q, keepID); err != nil {
+		return fmt.Errorf("撤销会话失败：%w", err)
 	}
 	return nil
 }

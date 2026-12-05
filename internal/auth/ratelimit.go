@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/diting/diting/internal/settings"
 )
 
 // 登录限流参数（设计文档 §7）。
@@ -29,82 +29,85 @@ const (
 
 // Limiter 负责登录失败限流。
 //
-// 账号维度使用 users.failed_login_attempts 与 users.locked_until；
+// 账号维度使用 system_settings 的 auth.failed_login_attempts 与 auth.locked_until；
 // IP 维度使用 audit_logs 中 action='auth.login' 且失败标记为 true 的记录。
 type Limiter struct {
-	pool *pgxpool.Pool
+	pool     *pgxpool.Pool
+	settings *settings.Service
 }
 
 // NewLimiter 建立限流器。
-func NewLimiter(pool *pgxpool.Pool) *Limiter {
-	return &Limiter{pool: pool}
+//
+// svc 是设置服务，账号维度的计数与锁定状态都读写它管理的 system_settings。
+func NewLimiter(pool *pgxpool.Pool, svc *settings.Service) *Limiter {
+	return &Limiter{pool: pool, settings: svc}
 }
 
 // AccountLock 查询账号是否处于锁定期。
 //
-// 返回 locked 为 true 时，until 是解锁时间；账号不存在或未锁定时 locked 为 false。
-func (l *Limiter) AccountLock(ctx context.Context, username string) (bool, time.Time, error) {
-	if l.pool == nil {
-		return false, time.Time{}, errors.New("限流器未配置数据库连接池")
+// 返回 locked 为 true 时，until 是解锁时间；未锁定时 locked 为 false 且 until 为零值。
+// 锁定截止时间以 RFC3339（UTC）存在 auth.locked_until；空值或无法解析都按未锁定处理。
+func (l *Limiter) AccountLock(ctx context.Context) (bool, time.Time, error) {
+	if l.settings == nil {
+		return false, time.Time{}, errors.New("限流器未配置设置服务")
 	}
 
-	const q = `SELECT locked_until FROM users WHERE username = $1`
-	var lockedUntil *time.Time
-	err := l.pool.QueryRow(ctx, q, username).Scan(&lockedUntil)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, time.Time{}, nil
-	}
+	raw, _, err := l.settings.GetString(ctx, settings.KeyAuthLockedUntil)
 	if err != nil {
-		return false, time.Time{}, fmt.Errorf("查询账号锁定状态失败：%w", err)
+		return false, time.Time{}, fmt.Errorf("读取账号锁定状态失败：%w", err)
 	}
-	if lockedUntil == nil || !lockedUntil.After(time.Now()) {
+	if strings.TrimSpace(raw) == "" {
 		return false, time.Time{}, nil
 	}
-	return true, *lockedUntil, nil
+	until, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		// 锁定时间损坏时按未锁定处理，避免把人永久挡在门外。
+		return false, time.Time{}, nil
+	}
+	if !until.After(time.Now()) {
+		return false, time.Time{}, nil
+	}
+	return true, until, nil
 }
 
 // RecordFailure 记录一次账号维度的登录失败。
 //
-// userID 为 nil 时按用户名反查；账号不存在则不产生计数，也不返回错误。
-// 失败次数达到 MaxAccountFailures 时把 locked_until 设为 now+AccountLockDuration。
-func (l *Limiter) RecordFailure(ctx context.Context, userID *uuid.UUID, username string) error {
-	if l.pool == nil {
-		return errors.New("限流器未配置数据库连接池")
+// 单用户模式下只有一个账号，失败次数记在 auth.failed_login_attempts；
+// 达到 MaxAccountFailures 次时把 auth.locked_until 设为 now+AccountLockDuration。
+func (l *Limiter) RecordFailure(ctx context.Context) error {
+	if l.settings == nil {
+		return errors.New("限流器未配置设置服务")
 	}
 
-	id := userID
-	if id == nil {
-		const q = `SELECT id FROM users WHERE username = $1`
-		var found uuid.UUID
-		err := l.pool.QueryRow(ctx, q, username).Scan(&found)
-		if errors.Is(err, pgx.ErrNoRows) {
-			// 账号不存在，没有可计数的对象。
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("查询用户失败：%w", err)
-		}
-		id = &found
+	attempts, _, err := l.settings.GetInt(ctx, settings.KeyAuthFailedLoginAttempts)
+	if err != nil {
+		return fmt.Errorf("读取登录失败次数失败：%w", err)
+	}
+	attempts++
+	if err := l.settings.Set(ctx, settings.KeyAuthFailedLoginAttempts, attempts, false); err != nil {
+		return fmt.Errorf("写入登录失败次数失败：%w", err)
 	}
 
-	const q = `UPDATE users
-	              SET failed_login_attempts = failed_login_attempts + 1,
-	                  locked_until = CASE WHEN failed_login_attempts + 1 >= $2 THEN $3 ELSE locked_until END
-	            WHERE id = $1`
-	if _, err := l.pool.Exec(ctx, q, *id, MaxAccountFailures, time.Now().Add(AccountLockDuration)); err != nil {
-		return fmt.Errorf("记录登录失败次数失败：%w", err)
+	if attempts >= MaxAccountFailures {
+		until := time.Now().Add(AccountLockDuration).UTC().Format(time.RFC3339)
+		if err := l.settings.Set(ctx, settings.KeyAuthLockedUntil, until, false); err != nil {
+			return fmt.Errorf("写入账号锁定时间失败：%w", err)
+		}
 	}
 	return nil
 }
 
 // Reset 清零账号失败计数与锁定标记（登录成功后调用）。
-func (l *Limiter) Reset(ctx context.Context, userID uuid.UUID) error {
-	if l.pool == nil {
-		return errors.New("限流器未配置数据库连接池")
+func (l *Limiter) Reset(ctx context.Context) error {
+	if l.settings == nil {
+		return errors.New("限流器未配置设置服务")
 	}
-	const q = `UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = $1`
-	if _, err := l.pool.Exec(ctx, q, userID); err != nil {
+	if err := l.settings.Set(ctx, settings.KeyAuthFailedLoginAttempts, 0, false); err != nil {
 		return fmt.Errorf("清零登录失败次数失败：%w", err)
+	}
+	// 空字符串表示未锁定，与迁移搬迁过来的旧值语义一致。
+	if err := l.settings.Set(ctx, settings.KeyAuthLockedUntil, "", false); err != nil {
+		return fmt.Errorf("清除账号锁定时间失败：%w", err)
 	}
 	return nil
 }
