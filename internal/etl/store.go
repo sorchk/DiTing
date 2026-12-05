@@ -1043,9 +1043,13 @@ func upsertSourceRow(ctx context.Context, tx pgx.Tx, vulnID, source, sourceID st
 
 // upsertAffectedProducts 幂等写入受影响产品。
 //
-// vendor 写 ” 而不是 NULL：唯一键
-// UNIQUE (vulnerability_id, source, vendor, product, version_range_raw) 中
-// Postgres 的 NULL 互异，空 vendor 写 NULL 会让唯一约束失效、导致丢行。
+// 唯一键 UNIQUE (vulnerability_id, source, vendor, ecosystem, product, version_range_raw)
+// （迁移 0005）。ecosystem 必须进键：OSV 的一条 advisory 可能同时影响多个生态下的
+// 同名产品（实测 GHSA-464c-974j-9xm6 同时含 npm 与 PyPI 的 aws-cdk-lib，
+// 版本区间还相同），不含 ecosystem 时后写入的一行会覆盖先写入的一行、丢掉生态归属。
+//
+// vendor 与 ecosystem 都写 ” 而不是 NULL：Postgres 的 NULL 互异，
+// 写 NULL 会让唯一约束失效、导致丢行。
 func upsertAffectedProducts(ctx context.Context, tx pgx.Tx, vulnID string,
 	affected []domain.AffectedProduct) error {
 	const q = `
@@ -1054,9 +1058,8 @@ func upsertAffectedProducts(ctx context.Context, tx pgx.Tx, vulnID string,
 			version_start, version_start_exclusive, version_end, version_end_inclusive, version_exact,
 			last_affected, version_range_raw)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-		ON CONFLICT (vulnerability_id, source, vendor, product, version_range_raw) DO UPDATE SET
+		ON CONFLICT (vulnerability_id, source, vendor, ecosystem, product, version_range_raw) DO UPDATE SET
 			product_display = COALESCE(EXCLUDED.product_display, affected_products.product_display),
-			ecosystem = COALESCE(EXCLUDED.ecosystem, affected_products.ecosystem),
 			cpe = COALESCE(EXCLUDED.cpe, affected_products.cpe),
 			range_kind = EXCLUDED.range_kind,
 			version_start = COALESCE(EXCLUDED.version_start, affected_products.version_start),
@@ -1067,16 +1070,19 @@ func upsertAffectedProducts(ctx context.Context, tx pgx.Tx, vulnID string,
 			last_affected = COALESCE(EXCLUDED.last_affected, affected_products.last_affected)`
 	for _, p := range affected {
 		p = domain.EnsureVersionRangeRaw(p)
-		// vendor 写 '' 而不是 NULL：Postgres 中 NULL 互异，
-		// 写 NULL 会让唯一键失效、导致丢行。
-		vendor := p.Vendor
+		// vendor 与 ecosystem 写 '' 而不是 NULL：Postgres 中 NULL 互异，
+		// 写 NULL 会让唯一键失效、导致丢行。ecosystem 自迁移 0005 起是 NOT NULL。
+		// 两列都去空白，与内存去重键（etl.affectedKey 的 TrimSpace）口径一致。
+		source := strings.TrimSpace(p.Source)
+		vendor := strings.TrimSpace(p.Vendor)
+		ecosystem := strings.TrimSpace(p.Ecosystem)
 		if _, err := tx.Exec(ctx, q,
 			vulnID,
-			p.Source,
+			source,
 			vendor,
 			p.Product,
 			nullIfEmpty(p.ProductDisplay),
-			nullIfEmpty(p.Ecosystem),
+			ecosystem,
 			nullIfEmpty(p.CPE),
 			normalizeRangeKind(p.RangeKind),
 			nullIfEmpty(p.VersionStart),

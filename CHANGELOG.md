@@ -1,5 +1,29 @@
 # 变更日志
 
+### v0.2.0  2026-12-05
+
+在 M1 后端底座（v0.1.0）之上补齐 OSV 增量同步链路：修复窗口续传与生态跳过两个导致数据不完整的缺陷，新增一次性手动触发同步的命令，并按实测把 OSV 的口径与限制写进文档。
+
+1. 添加了什么功能
+   - **手动触发同步命令**：`diting sync [--source <来源>] [--ecosystems <列表>] [--allow-remote]`。与定时调度共用同一套适配器工厂、同一份游标与同一把会话级 advisory lock；来源可用 `--source` 指定（cvelistv5 / nvd / osv），OSV 的生态可用 `--ecosystems` 临时覆盖（如 `--ecosystems npm,pypi`）。
+   - **适配器部分失败上报通道**：新增游标 Extra 键 `etl.ExtraKeyErrors`（`internal/etl/adapter.go`）。适配器可以在"部分数据没拿到、其余照常完成"时把原因写进游标，管线据此把本次同步标记为 `failed` 并把原因并入 `sync_runs.error` 与 `sync_state.last_error`。
+   - **OSV 生态级容错**：某个生态包抓取失败（404、网络错误等）时，OSV 适配器把该生态记入游标的 `failed_ecos`、把原因写进 `errors`，然后继续处理后面的生态；单条 advisory 解析失败记入 `failed_ids` 并跳过。任一生态缺失都不会再被静默吞掉。
+
+2. 修复了什么问题
+   - 修复 OSV 窗口续传重复读取同一条 advisory 的问题：窗口读取的起始序号与"已消费计数"原本初始化成同一个值，导致起点处的第一条永远跳不过去，每个窗口都在重读前几千条相同记录（实测 npm 抓取计数一路涨到 8.5 万，库里却只有 5000 条不同记录，后 5 万条全在覆盖前 5000 条）。改用独立的"已扫描条数"计数器后，entry 序号正确推进。
+   - 修复 OSV 某个生态可能被永久跳过的问题：续传用的 ETag 与"已完整入库快照"的 ETag 原本共用一个游标键，生态半途中断后下一轮拿未跑完的 ETag 做条件请求，包没变时服务端回 304，该生态剩余数据再也补不齐且没有任何报错（典型表现是"npm 只有前 11 万条，后 12 万条永远不来"）。现在拆成两个键：`osv_etag:<生态>` 只用于续传时判断包体是否变化，`osv_done:<生态>` 只在生态完整入库后写入、也是唯一允许发起条件请求的依据。
+   - 修复 `affected_products` 唯一键不含 ecosystem 导致跨生态同名产品互相覆盖的问题：OSV 的一条 advisory 可能同时影响多个生态下的同名产品（实测 GHSA-464c-974j-9xm6 同时含 npm 与 PyPI 的 aws-cdk-lib，版本区间还相同），原唯一键会让后写入的一行覆盖先写入的一行、丢掉生态归属。新增迁移 `0005_affected_products_ecosystem` 把 ecosystem 纳入唯一键，并把 ecosystem 与 vendor 一并改为 NOT NULL 空串（Postgres 视 NULL 互不相等，写 NULL 会让唯一约束静默失效）。
+   - 修复 ETL 部分失败被记成成功的问题：管线原本无条件把同步结果登记为 `status='ok'`，现在适配器上报了部分失败就记 `failed`。
+   - 修复 OSV 规范 ID 选取漏掉发行版上游通道的问题：Alpine 这类发行版 advisory 的自身编号（ALPINE-CVE-2006-20001）不是 CVE，规范 ID 现在按"aliases 里的 CVE → upstream 里的 CVE → 自身编号"三级选取，没有 upstream 通道就会与 cvelistV5 的同一条漏洞对不上。
+   - 修复 OSV 生态名未归一的问题：配置侧统一小写并去掉 `:vX.Y` 版本后缀（`Alpine:v3.14` → `alpine`、`Debian:13` → `debian`、`PyPI` → `pypi`），否则 `PyPI` 与 `pypi` 会算成两个生态、同一份数据落成两行。
+
+3. 修改或优化了那些东西
+   - OSV 适配器改为"轮次 + 窗口"两层模型：一轮走完全部生态，每个生态内部按 entry 序号切窗口（默认每窗 5000 条），一轮 Fetch 只交付一个窗口；单个生态处理完立刻释放它的包体（六个生态的包合计约 386 MB，不必同时留在内存里）。
+   - OSV 适配器支持按生态分别记录 ETag，一个生态的包没变不影响其它生态。
+   - 内存合并层的受影响产品去重键与数据库唯一键口径对齐（`source|vendor|ecosystem|product|version_range_raw` 五段），并补上"不同生态的同名产品必须保留两条"的回归测试。
+   - 文档 `docs/etl/osv.md` 补齐：生态包实测体积、桶目录名首字母大写的坑、生态名归一规则、upstream 别名通道、窗口模型与游标键表、双 ETag 的必要性、以及"OSV 没有增量包"的实测结论（`modified.zip` / `modified.json` / `all.json` 全部 404，OSV API 的 `/v1/vulns/modified` 也不支持），当前只有"全量快照包 + ETag 短路"这一条增量路径。
+   - 手动触发与定时同步共用同一入口，运维不再需要为了跑一次同步去改配置或重启服务。
+
 ### v0.1.0  2026-12-04
 
 谛听（DiTing）M1 后端底座首个版本：完成数据底座、检索、认证基础、MCP 服务与运维接口，前端待后续版本。

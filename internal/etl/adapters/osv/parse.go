@@ -18,6 +18,7 @@ import (
 type advisory struct {
 	ID         string   `json:"id"`
 	Aliases    []string `json:"aliases"`
+	Upstream   []string `json:"upstream"`
 	Summary    string   `json:"summary"`
 	Details    string   `json:"details"`
 	Published  string   `json:"published"`
@@ -70,8 +71,13 @@ func parseAdvisory(ecosystem string, raw []byte) (domain.SourceRecord, error) {
 		Raw:      append(json.RawMessage(nil), raw...),
 	}
 
-	// 规范 ID：优先首个 CVE 别名；没有 CVE 别名时回落用自身 id
-	//（GHSA-/OSV-/生态编号本身就是全局唯一公开编号）。
+	// 规范 ID：优先首个 CVE 别名；其次 upstream 里的 CVE；
+	// 都没有时回落用自身 id（GHSA-/OSV-/生态编号本身就是全局唯一公开编号）。
+	//
+	// upstream 是发行版 advisory 指向上游漏洞的通道：Alpine 的
+	// ALPINE-CVE-2006-20001 自身 id 不是 CVE，但 upstream 里有
+	// CVE-2006-20001 —— 不用它的话这条记录会以 Alpine 编号为主键，
+	// 和 cvelistV5 的同一条漏洞对不上。
 	primary := ""
 	for _, alias := range a.Aliases {
 		alias = strings.TrimSpace(alias)
@@ -81,6 +87,18 @@ func parseAdvisory(ecosystem string, raw []byte) (domain.SourceRecord, error) {
 		if strings.HasPrefix(strings.ToUpper(alias), "CVE-") {
 			primary = domain.NormalizePrimaryID(alias)
 			break
+		}
+	}
+	if primary == "" {
+		for _, up := range a.Upstream {
+			up = strings.TrimSpace(up)
+			if up == "" {
+				continue
+			}
+			if strings.HasPrefix(strings.ToUpper(up), "CVE-") {
+				primary = domain.NormalizePrimaryID(up)
+				break
+			}
 		}
 	}
 	if primary == "" {
@@ -191,9 +209,11 @@ func affectedProducts(ecosystem string, aff struct {
 	Versions []string `json:"versions"`
 }) []domain.AffectedProduct {
 	product := domain.NormalizeProduct(aff.Package.Name)
-	eco := aff.Package.Ecosystem
+	// ecosystem 取这条 affected 自己的 package.ecosystem（一条 advisory
+	// 可能同时影响多个生态），并归一成基础生态名；缺失时用外层生态。
+	eco := BaseEcosystem(aff.Package.Ecosystem)
 	if eco == "" {
-		eco = ecosystem
+		eco = BaseEcosystem(ecosystem)
 	}
 
 	var out []domain.AffectedProduct

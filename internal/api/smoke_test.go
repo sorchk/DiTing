@@ -127,7 +127,7 @@ func newSmokeEnv(t *testing.T) *env {
 		Tokens:         mcp.NewDBTokenVerifier(pool),
 		Audit:          mcp.NewAuditSink(recorder),
 		ServerName:     "diting",
-		ServerVersion:  "0.1.0",
+		ServerVersion:  "0.2.0",
 		AllowedOrigins: nil,
 	})
 

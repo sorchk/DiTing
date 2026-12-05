@@ -8,6 +8,25 @@ import (
 	"github.com/diting/diting/internal/domain"
 )
 
+// 游标 Extra 的约定键名（窗口循环契约，见 Pipeline.Run）。
+const (
+	// ExtraKeyMore 是"还有后续窗口"的键名。
+	//
+	// 值为 "true" 时表示适配器还有下一个窗口，管线会继续调用 Fetch；
+	// 键缺省或为其它值都视为没有后续窗口。
+	ExtraKeyMore = "more"
+
+	// ExtraKeyErrors 是适配器报告"部分失败"的键名。
+	//
+	// 适用场景：某一部分没拿到、但其余部分照常完成（例如 OSV 某个生态包
+	// 404，其余生态正常入库）。适配器把原因写进这个键，管线会把它并入
+	// sync_runs.error 并把本次同步标记为 'failed'。
+	//
+	// 为什么不能静默：数据不完整必须可见。流程跑完就记 'ok' 会让运维以为
+	// 这个源是全的，实际上少了一整个生态。
+	ExtraKeyErrors = "errors"
+)
+
 // ErrNotSupported 表示该来源不支持自动抓取。
 //
 // 用于"保留适配器接口、但默认关闭自动同步"的来源：

@@ -77,6 +77,7 @@ make build
 | --- | --- |
 | `diting serve [--allow-remote]` | 启动 HTTP 服务（REST + MCP 同端口，含 ETL 调度） |
 | `diting migrate [--allow-remote]` | 执行数据库迁移 |
+| `diting sync [--source <来源>] [--ecosystems <列表>] [--allow-remote]` | 立即触发一次增量同步（与定时调度共用同一适配器与游标） |
 | `diting import cvelistv5 [--archive <路径> \| --url <资产地址>]` | 从 cvelistV5 全量归档导入 CVE 记录 |
 | `diting import cnnvd <文件或目录>` | 从官方 XML 包手工导入 CNNVD 记录 |
 | `diting seed aliases [--allow-remote]` | 写入内置的产品别名种子 |
@@ -88,7 +89,7 @@ make build
 ## 目录结构
 
 ```
-cmd/diting/            命令行入口（serve / migrate / import / seed / setup-token / admin）
+cmd/diting/            命令行入口（serve / migrate / sync / import / seed / setup-token / admin）
 internal/config/       配置加载与校验
 internal/store/        数据库连接与迁移执行器
 internal/domain/       领域模型、ID 归一、合并规则

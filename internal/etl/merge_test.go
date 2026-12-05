@@ -359,7 +359,7 @@ func TestMergeAffected_DifferentRangeKeepsBoth(t *testing.T) {
 
 func TestMergeAffected_FallbackKeyWhenRangeRawEmpty(t *testing.T) {
 	existing := []domain.AffectedProduct{
-		{Source: "osv", Vendor: "nodejs", Product: "node", VersionStart: "1.0.0", VersionEnd: "2.0.0", RangeKind: "semver"},
+		{Source: "osv", Vendor: "nodejs", Product: "node", VersionStart: "1.0.0", VersionEnd: "2.0.0", RangeKind: "semver", Ecosystem: "npm"},
 	}
 	incoming := []domain.AffectedProduct{
 		{Source: "osv", Vendor: "nodejs", Product: "node", VersionStart: "1.0.0", VersionEnd: "2.0.0", RangeKind: "semver", Ecosystem: "npm"},
@@ -369,16 +369,42 @@ func TestMergeAffected_FallbackKeyWhenRangeRawEmpty(t *testing.T) {
 		t.Fatalf("version_range_raw 为空时应按 7 段兜底键去重, 实际 %d 条", len(got))
 	}
 	if got[0].Ecosystem != "npm" {
-		t.Fatalf("Ecosystem = %q, 期望从 incoming 补齐", got[0].Ecosystem)
+		t.Fatalf("Ecosystem = %q, 期望 npm", got[0].Ecosystem)
 	}
 
 	// 兜底键不同（版本区间不同）时不合并。
 	incoming = []domain.AffectedProduct{
-		{Source: "osv", Vendor: "nodejs", Product: "node", VersionStart: "2.0.0", VersionEnd: "3.0.0", RangeKind: "semver"},
+		{Source: "osv", Vendor: "nodejs", Product: "node", VersionStart: "2.0.0", VersionEnd: "3.0.0", RangeKind: "semver", Ecosystem: "npm"},
 	}
 	got = etl.MergeAffected(existing, incoming)
 	if len(got) != 2 {
 		t.Fatalf("兜底键不同应保留 2 条, 实际 %d 条", len(got))
+	}
+}
+
+// TestMergeAffected_DifferentEcosystemKeepsBoth ecosystem 进去重键（迁移 0005）。
+//
+// 同名产品在不同生态下是两条不同的产品行：OSV 的 GHSA-464c-974j-9xm6
+// 同时含 npm 与 PyPI 的 aws-cdk-lib，版本区间还相同。
+// 口径必须与数据库唯一键 (vulnerability_id, source, vendor, ecosystem,
+// product, version_range_raw) 一致，否则内存合并与落库判定会打架。
+func TestMergeAffected_DifferentEcosystemKeepsBoth(t *testing.T) {
+	existing := []domain.AffectedProduct{
+		{Source: "osv", Vendor: "", Product: "aws-cdk-lib", VersionRangeRaw: ">=0 <2.253.0", RangeKind: "semver", Ecosystem: "npm"},
+	}
+	incoming := []domain.AffectedProduct{
+		{Source: "osv", Vendor: "", Product: "aws-cdk-lib", VersionRangeRaw: ">=0 <2.253.0", RangeKind: "semver", Ecosystem: "pypi"},
+	}
+	got := etl.MergeAffected(existing, incoming)
+	if len(got) != 2 {
+		t.Fatalf("ecosystem 不同应保留 2 条, 实际 %d 条", len(got))
+	}
+	ecos := map[string]bool{}
+	for _, p := range got {
+		ecos[p.Ecosystem] = true
+	}
+	if !ecos["npm"] || !ecos["pypi"] {
+		t.Fatalf("ecosystem 未分别保留: %+v", got)
 	}
 }
 

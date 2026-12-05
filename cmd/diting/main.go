@@ -37,6 +37,8 @@ const usageText = `谛听 diting —— 本地漏洞情报站
                     从 cvelistV5 全量归档导入 CVE 记录
   diting import cnnvd <文件或目录>
                     从 CNNVD 官方 XML 包导入漏洞记录（手工通道）
+  diting sync [--source <来源>] [--ecosystems <列表>]
+                    立即执行一轮来源同步（与定时调度同一套入口与游标）
   diting seed aliases
                     写入内置的人工产品别名种子
   diting mcp-token create --name <名称> [--user <用户名>]
@@ -125,6 +127,10 @@ func run(args []string) error {
 			return err
 		}
 		return runImport(fs.Args())
+	case "sync":
+		// sync 自带 flag（--source / --ecosystems / --allow-remote），
+		// 参数解析交给 runSync 内部的 FlagSet，这里不再建外层 FlagSet。
+		return runSync(args[1:])
 	case "seed":
 		fs := flag.NewFlagSet("seed", flag.ContinueOnError)
 		fs.Usage = func() { fmt.Fprint(fs.Output(), seedUsageText) }

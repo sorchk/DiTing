@@ -27,7 +27,7 @@ import (
 )
 
 // appVersion 是对外声明��服务版本（MCP serverInfo 与启动横幅共用）。
-const appVersion = "0.1.0"
+const appVersion = "0.2.0"
 
 // runServe 启动 HTTP 服务：REST + MCP 同一个端口，外加进程内 ETL 调度器。
 func runServe(allowRemote bool) error {

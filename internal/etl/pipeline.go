@@ -108,6 +108,10 @@ func (p *Pipeline) Run(ctx context.Context, source string) (Result, error) {
 			return res, wrapped
 		}
 
+		// cur 必须先推进再判断是否还有后续窗口：finishRun 要读最后一轮的
+		// 游标（适配器在游标里报告的"部分失败"就写在那里）。
+		cur = batch.Next
+
 		if !hasMoreWindows(batch.Next) {
 			break
 		}
@@ -116,7 +120,6 @@ func (p *Pipeline) Run(ctx context.Context, source string) (Result, error) {
 			p.failRun(ctx, runID, source, wrapped)
 			return res, wrapped
 		}
-		cur = batch.Next
 	}
 
 	if err := p.finishRun(ctx, runID, source, cur, res, failures); err != nil {
@@ -127,14 +130,11 @@ func (p *Pipeline) Run(ctx context.Context, source string) (Result, error) {
 
 // hasMoreWindows 判断游标是否表示还有后续窗口。
 //
-// 约定：Batch.Next.Extra["more"] 为 "true" 时表示还有（各适配器统一遵守，
+// 约定：Batch.Next.Extra[ExtraKeyMore] 为 "true" 时表示还有（各适配器统一遵守，
 // 见计划「窗口循环契约」）；键缺省或为其它值都视为没有后续窗口。
 func hasMoreWindows(cur Cursor) bool {
-	return strings.EqualFold(strings.TrimSpace(cur.Extra[extraKeyMore]), "true")
+	return strings.EqualFold(strings.TrimSpace(cur.Extra[ExtraKeyMore]), "true")
 }
-
-// extraKeyMore 是游标里"还有后续窗口"的键名。
-const extraKeyMore = "more"
 
 // saveCursor 持久化一轮结束后的游标与累计条数。
 //
@@ -237,8 +237,10 @@ func (p *Pipeline) failRun(ctx context.Context, runID int64, source string, caus
 // sync_runs.status 口径（M-7）：
 //   - status='ok'：同步流程正常完成。**可能包含个别记录入库失败**——
 //     失败条数记在 failed 列，失败原因记在 error 列；
-//   - status='failed'：只有抓取/流程级异常（适配器报错、游标读取失败、
-//     结果登记失败等）才记该状态，详见 failRun。
+//   - status='failed'：抓取/流程级异常（适配器报错、游标读取失败、
+//     结果登记失败等），详见 failRun；**以及适配器上报的"部分失败"**
+//     （游标 Extra[ExtraKeyErrors] 非空，例如 OSV 某个生态包 404、
+//     其余生态正常入库）—— 数据不完整不能记成成功。
 //
 // 因此判断"某次同步是否健康"要同时看 status 与 failed 两列，
 // 不能只看 status='ok' 就认为全部记录都入库了。
@@ -252,21 +254,30 @@ func (p *Pipeline) finishRun(ctx context.Context, runID int64, source string, ne
 	if len(failures) > 0 {
 		errMsg = strings.Join(failures, "；")
 	}
+	status := "ok"
+	if adapterErr := strings.TrimSpace(next.Extra[ExtraKeyErrors]); adapterErr != "" {
+		status = "failed"
+		if errMsg != "" {
+			errMsg = adapterErr + "；" + errMsg
+		} else {
+			errMsg = adapterErr
+		}
+	}
 	const finishRun = `
 		UPDATE sync_runs
-		SET finished_at = NOW(), status = 'ok', fetched = $2, upserted = $3, failed = $4, error = NULLIF($5, '')
+		SET finished_at = NOW(), status = $5, fetched = $2, upserted = $3, failed = $4, error = NULLIF($6, '')
 		WHERE id = $1`
-	if _, err := p.pool.Exec(ctx, finishRun, runID, res.Fetched, res.Upserted, res.Failed, errMsg); err != nil {
+	if _, err := p.pool.Exec(ctx, finishRun, runID, res.Fetched, res.Upserted, res.Failed, status, errMsg); err != nil {
 		return fmt.Errorf("登记同步结果失败：%w", err)
 	}
 
 	const markState = `
 		INSERT INTO sync_state (source, last_status, last_error)
-		VALUES ($1, 'ok', NULLIF($2, ''))
+		VALUES ($1, $2, NULLIF($3, ''))
 		ON CONFLICT (source) DO UPDATE SET
-			last_status = 'ok',
+			last_status = EXCLUDED.last_status,
 			last_error = EXCLUDED.last_error`
-	if _, err := p.pool.Exec(ctx, markState, source, errMsg); err != nil {
+	if _, err := p.pool.Exec(ctx, markState, source, status, errMsg); err != nil {
 		return fmt.Errorf("更新同步状态失败：%w", err)
 	}
 	return nil

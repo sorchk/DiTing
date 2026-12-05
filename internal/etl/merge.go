@@ -141,8 +141,8 @@ func MergeVulnerability(sources []domain.SourceRecord) domain.Vulnerability {
 }
 
 // MergeAffected 合并受影响产品列表，按
-// (source, vendor, product, version_range_raw) 去重，
-// 与数据库唯一键 UNIQUE (vulnerability_id, source, vendor, product, version_range_raw) 同口径。
+// (source, vendor, ecosystem, product, version_range_raw) 去重，
+// 与数据库唯一键 UNIQUE (vulnerability_id, source, vendor, ecosystem, product, version_range_raw) 同口径。
 //
 // 调用契约：每次调用只处理同一漏洞的受影响产品记录。
 // 去重键不含 vulnerability_id（它是隐含的外层上下文），
@@ -394,11 +394,14 @@ func primaryIDCandidates(ordered []domain.SourceRecord) []string {
 }
 
 // affectedKey 计算受影响产品的去重键，
-// 与数据库唯一键 (vulnerability_id, source, vendor, product, version_range_raw) 同口径
-// （vulnerability_id 在内存合并阶段是隐含的外层上下文，
+// 与数据库唯一键 (vulnerability_id, source, vendor, ecosystem, product, version_range_raw)
+// 同口径（vulnerability_id 在内存合并阶段是隐含的外层上下文，
 // 参见 MergeAffected 的调用契约：每次只处理同一漏洞的记录）。
-// 键由 4 段构成，顺序固定、不得省略任何一段：
-// source|vendor|product|version_range_raw。
+// 键由 5 段构成，顺序固定、不得省略任何一段：
+// source|vendor|ecosystem|product|version_range_raw。
+// ecosystem 必须进键（迁移 0005）：OSV 的一条 advisory 可能同时影响多个生态下的
+// 同名产品（实测 GHSA-464c-974j-9xm6 同时含 npm 与 PyPI 的 aws-cdk-lib，
+// 版本区间还相同），不含 ecosystem 时不同生态的同名产品会被当成同一条。
 // 各字段均取归一化后的实际落库值，保证内存判定与数据库判定一致；
 // version_range_raw 缺失时回退到 domain.VersionRangeFallbackKey（7 段兜底键），
 // 与数据库唯一键列口径一致。
@@ -410,6 +413,7 @@ func affectedKey(p domain.AffectedProduct) string {
 	return strings.Join([]string{
 		strings.TrimSpace(p.Source),
 		strings.TrimSpace(p.Vendor),
+		strings.TrimSpace(p.Ecosystem),
 		strings.TrimSpace(p.Product),
 		rangeKey,
 	}, "|")

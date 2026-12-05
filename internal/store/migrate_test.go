@@ -134,10 +134,12 @@ func TestMigrate_CreatesVulnerabilityTables(t *testing.T) {
 		t.Error("vulnerability_sources 缺少 (source, source_id) 唯一约束")
 	}
 
-	// 受影响产品的去重键：同一漏洞 + 同一来源 + 同一产品 + 同一版本区间只留一条。
+	// 受影响产品的去重键：同一漏洞 + 同一来源 + 同一厂商 + 同一生态 + 同一产品 +
+	// 同一版本区间只留一条。ecosystem 必须进键（迁移 0005）：OSV 的一条 advisory
+	// 可能同时影响多个生态下的同名产品，不含 ecosystem 时会互相覆盖。
 	if !hasUniqueConstraint(t, pool, "affected_products",
-		"vulnerability_id", "source", "vendor", "product", "version_range_raw") {
-		t.Error("affected_products 缺少 (vulnerability_id, source, vendor, product, version_range_raw) 唯一约束")
+		"vulnerability_id", "source", "vendor", "ecosystem", "product", "version_range_raw") {
+		t.Error("affected_products 缺少 (vulnerability_id, source, vendor, ecosystem, product, version_range_raw) 唯一约束")
 	}
 
 	// 别名去重键：同一归一化别名在同一厂商产品下只留一条。
@@ -806,6 +808,7 @@ func TestDocsDbScripts_MatchMigrations(t *testing.T) {
 		"../../docs/db/2026-12-04-v0.1.0-vulnerabilities.sql",
 		"../../docs/db/2026-12-04-v0.1.0-etl-settings.sql",
 		"../../docs/db/2026-12-04-v0.1.0-vuln-sources-normalized.sql",
+		"../../docs/db/2026-12-05-v0.2.0-affected-products-ecosystem.sql",
 	}
 	for _, path := range scripts {
 		body := docsScriptBody(t, path)
@@ -903,6 +906,7 @@ func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
 		"../../docs/db/2026-12-04-v0.1.0-vulnerabilities.sql",
 		"../../docs/db/2026-12-04-v0.1.0-etl-settings.sql",
 		"../../docs/db/2026-12-04-v0.1.0-vuln-sources-normalized.sql",
+		"../../docs/db/2026-12-05-v0.2.0-affected-products-ecosystem.sql",
 	}
 	for _, path := range scripts {
 		if _, err := pool.Exec(ctx, docsScriptBody(t, path)); err != nil {
