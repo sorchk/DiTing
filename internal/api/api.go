@@ -38,6 +38,7 @@ const (
 	codeInvalidRequest     = "invalid_request"
 	codeInvalidSetupToken  = "invalid_setup_token"
 	codeSetupNotConfigured = "setup_token_not_configured"
+	codeNotInitialized     = "setup_not_configured"
 	codeSetupDone          = "setup_already_completed"
 	codeInvalidCredentials = "invalid_credentials"
 	codeAccountLocked      = "account_locked"

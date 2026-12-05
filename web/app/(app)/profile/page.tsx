@@ -89,35 +89,31 @@ function ProfileContent() {
       <Card>
         <CardHeader>
           <CardTitle className="text-base">账号信息</CardTitle>
-          <CardDescription>账号信息由管理员维护，如需修改请联系系统管理员。</CardDescription>
+          <CardDescription>
+            谛听是单用户系统，只有下面这一个身份；显示名称可在初始化时指定。
+          </CardDescription>
         </CardHeader>
         <CardContent>
           <dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             <div>
-              <dt className="text-xs text-muted-foreground">用户名</dt>
-              <dd className="mt-1 font-mono text-sm">{user.username}</dd>
-            </div>
-            <div>
               <dt className="text-xs text-muted-foreground">显示名称</dt>
-              <dd className="mt-1 text-sm">{user.display_name || "-"}</dd>
-            </div>
-            <div>
-              <dt className="text-xs text-muted-foreground">邮箱</dt>
-              <dd className="mt-1 text-sm">{user.email || "-"}</dd>
-            </div>
-            <div>
-              <dt className="text-xs text-muted-foreground">角色</dt>
-              <dd className="mt-1">
-                <Badge variant="outline">{user.role === "admin" ? "管理员" : "普通用户"}</Badge>
-              </dd>
+              <dd className="mt-1 font-mono text-sm">{user.display_name || user.username || "DiTing"}</dd>
             </div>
             <div>
               <dt className="text-xs text-muted-foreground">OTP 已启用</dt>
               <dd className="mt-1 text-sm">{user.otp_enabled ? "是" : "否"}</dd>
             </div>
             <div>
+              <dt className="text-xs text-muted-foreground">Passkey 数量</dt>
+              <dd className="mt-1 text-sm">{user.passkey_count ?? 0}</dd>
+            </div>
+            <div>
               <dt className="text-xs text-muted-foreground">最近登录</dt>
               <dd className="mt-1 text-sm">{formatDateTime(user.last_login_at)}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted-foreground">密码更新于</dt>
+              <dd className="mt-1 text-sm">{formatDateTime(user.created_at)}</dd>
             </div>
           </dl>
         </CardContent>

@@ -8,7 +8,7 @@ import { Protected } from "@/components/protected";
 /** 同步运维页。 */
 export default function EtlAdminPage() {
   return (
-    <Protected adminOnly>
+    <Protected>
       <PendingPanel
         title="同步运维"
         description="管理漏洞数据源、查看回填进度与手工触发同步任务。"

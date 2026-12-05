@@ -310,6 +310,22 @@ func TestSetupAndLoginFlow(t *testing.T) {
 	}
 }
 
+// TestLoginBeforeSetupReportsNotInitialized 断言系统尚未初始化时，
+// 登录接口返回 setup_not_configured，前端据此引导用户去 /setup。
+func TestLoginBeforeSetupReportsNotInitialized(t *testing.T) {
+	e := newEnv(t)
+
+	rr := e.do(t, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"password": testAdminPass,
+	})
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("未初始化时登录应返回 404，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
+	}
+	if code := errorCode(t, rr); code != "setup_not_configured" {
+		t.Errorf("错误码 = %q，期望 setup_not_configured", code)
+	}
+}
+
 // TestSetupOnlyOnce 断言初始化只能做一次。
 func TestSetupOnlyOnce(t *testing.T) {
 	e := newEnv(t)

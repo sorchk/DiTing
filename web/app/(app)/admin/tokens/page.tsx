@@ -8,7 +8,7 @@ import { Protected } from "@/components/protected";
 /** MCP 令牌管理页。 */
 export default function McpTokensPage() {
   return (
-    <Protected adminOnly>
+    <Protected>
       <PendingPanel
         title="MCP 令牌"
         description="管理用于 MCP 接入的 Bearer 令牌：创建、设置有效期、吊销与查看最近使用时间。"

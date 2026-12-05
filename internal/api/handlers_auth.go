@@ -154,7 +154,7 @@ func (s *server) handleLogin(c *gin.Context) {
 		return
 	}
 	if !initialized {
-		respondError(c, http.StatusNotFound, codeSetupNotConfigured, "系统尚未初始化")
+		respondError(c, http.StatusNotFound, codeNotInitialized, "系统尚未初始化")
 		return
 	}
 

@@ -8,7 +8,7 @@ import { Protected } from "@/components/protected";
 /** 审计日志页。 */
 export default function AuditAdminPage() {
   return (
-    <Protected adminOnly>
+    <Protected>
       <PendingPanel
         title="审计日志"
         description="查询登录、改密、令牌与数据源变更等审计事件。"
