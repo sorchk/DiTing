@@ -15,11 +15,16 @@
    - **MCP 工具完整实现（M2-05）**：`search_vulnerabilities` 的 `enable_semantic` 真正生效（此前只校验不使用）；`tools/call` 的 `_meta` 回填本次检索的真实增强状态（`com.diting/enhancement-status` / `degraded` / `degraded-reason`），不再固定 `none`；工具调用审计补上 `duration_ms` 与结果数，满足「可查到令牌与耗时」。
    - **前端检索页（M2-08）**：查询面板增加「语义检索」开关，随请求传 `enable_semantic`；增强状态与降级原因沿用既有徽标与横幅展示。
    - **换维度重建（M2-09 / C8）**：新增 `diting embedding rebuild [--dim <维度>]`。重建会丢弃全部已有向量、把 `vulnerabilities.embedding` 改成 `vector(N)`、重建 HNSW 索引并把 `embedding_jobs` 重置为 pending；维度默认取系统设置 `embedding.dim`。重建全程用会话级 advisory lock 串行化，两个重建不会互相把索引删掉。服务启动时额外做维度一致性检查：设置/向量服务的维度与数据库列维度不一致时打印告警并提示重建命令（不拦启动，检索仍可降级为纯工程模式）。
+   - **同步运维接口（M3-04）**：`GET /api/v1/etl/sources`（仅 admin）返回各来源的启用状态、最近同步状态/时间/条数与最近一次同步的抓取-入库-失败计数；`POST /api/v1/etl/sources/{name}/sync` 手动触发同步，**异步**执行、接口立即返回 202，已在跑返回 409，未启用返回 400。触发与结果都会写审计事件（`etl.sync_start` / `etl.sync_end` / `etl.sync_failed`），详情里带 `trigger=manual`。
+   - **审计日志只读查询（M3-04 / D15）**：`GET /api/v1/audit-logs`（仅 admin）支持按用户、MCP 令牌、动作、时间范围过滤并分页（默认 50 条/页，上限 200）；列表用 LEFT JOIN 取用户名与令牌名，**用户或令牌被删除后记录仍然可查**。
+   - **健康检查**：`GET /healthz`（不鉴权，供反向代理与容器探针）返回 `status` 与数据库连通性，数据库不可用时返回 503。
+   - **前端运维与审计页（M3-04）**：`/admin/etl` 由占位页换成真实页面——数据源状态表（启用/最近状态/最近开始/最近成功/累计条数/最近一次结果）+ 手动同步按钮 + 失败原因横幅 + 向量回填进度卡片；`/admin/audit` 由占位页换成审计查询页——动作与时间范围过滤、事件表格、分页。
 
 2. 修复了什么问题
    - 修复 MCP 工具入参 `enable_semantic` / `enable_rerank` 解析后即被丢弃、语义检索开关形同虚设的问题。
    - 修复 MCP `_meta` 的增强状态被硬编码成 `none`、调用方永远看不到真实降级原因的问题。
    - 修复工具调用审计只记动作名、查不到耗时的问题。
+   - 修复同步状态列表只取 `sync_state`、导致「跑过同步但状态行缺失」的来源在运维页上完全不可见、也无法手动触发同步的问题（现在取 `sync_state` ∪ `sync_runs` ∪ 配置来源的并集）。
 
 3. 修改或优化了那些东西
    - **新增 CI 流水线（M0-05）**：`.github/workflows/ci.yml` 两条主线——后端（gofmt + go vet + 全量单元测试 + 构建）与前端（Radix 依赖检查 + ESLint + 类型检查 + 静态导出构建）。测试用 `pgvector/pgvector:pg16` 服务容器：绝大多数测试要在真实库里跑真实迁移与真实 SQL，缺数据库的 CI 等于什么都没检查；迁移 0007 起还需要 vector 扩展，扩展装在 public，与测试连接的 search_path 一致。
@@ -27,6 +32,7 @@
    - `internal/search/http.go` 增 `enable_semantic` 查询参数，REST 与 MCP 的入参语义保持一致。
    - 版本号升到 0.4.0（`cmd/diting/serve.go` 的 `appVersion` 与 MCP 兜底版本同步）。
    - README 更新能力概览、命令表与目录说明；新增迁移已应用到远程库 `public`（`diting migrate --allow-remote` 应用 1 个迁移）。
+   - README 新增「运维与审计」小节，列出运维与审计接口及其语义。
    - 实测：真实库 68 万条漏洞、`bge-m3`（1024 维），小批量回填 8 条约 3 秒、失败 0；`vector_dims(embedding)` = 1024，任务状态正确转为 `done`。全量回填按 ≥20 条/秒目标线折算约 9.5 小时起步，需另行执行。
 
 ### v0.3.1  2026-12-05

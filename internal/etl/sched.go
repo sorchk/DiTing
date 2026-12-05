@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -135,6 +136,49 @@ func (s *Scheduler) RunOnce(ctx context.Context) []SourceOutcome {
 		outcomes = append(outcomes, SourceOutcome{Source: source, Result: res, Err: runErr})
 	}
 	return outcomes
+}
+
+// RunSource 立即同步单个来源（运维界面手动触发）。
+//
+// 与 RunOnce 走同一套路径：同样的适配器工厂、同样的 advisory lock、同样的管线，
+// 只是范围限定在一个来源上。这样「手动触发」与「定时同步」不会走出两套行为。
+//
+// 拿不到锁时返回 Skipped=true 且不报错：说明另一个进程（或另一轮调度）
+// 正在同步这个来源，跳过是正确行为，不是失败。
+func (s *Scheduler) RunSource(ctx context.Context, source string) SourceOutcome {
+	source = strings.ToLower(strings.TrimSpace(source))
+	if source == "" {
+		return SourceOutcome{Err: fmt.Errorf("来源不能为空")}
+	}
+
+	adapters, err := s.factory(ctx)
+	if err != nil {
+		return SourceOutcome{Source: source, Err: fmt.Errorf("构造适配器失败：%w", err)}
+	}
+
+	var target Adapter
+	for _, adapter := range adapters {
+		if strings.EqualFold(adapter.Name(), source) {
+			target = adapter
+			break
+		}
+	}
+	if target == nil {
+		return SourceOutcome{Source: source, Err: fmt.Errorf("来源 %q 未启用或不受支持", source)}
+	}
+
+	release, locked, err := s.tryLock(ctx, source)
+	if err != nil {
+		return SourceOutcome{Source: source, Err: err}
+	}
+	if !locked {
+		return SourceOutcome{Source: source, Skipped: true}
+	}
+	defer release()
+
+	pipeline := NewPipeline(s.pool, []Adapter{target})
+	res, runErr := pipeline.Run(ctx, source)
+	return SourceOutcome{Source: source, Result: res, Err: runErr}
 }
 
 // tryLock 尝试获取某个来源的 advisory lock。

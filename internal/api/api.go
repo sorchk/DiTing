@@ -81,6 +81,14 @@ type Deps struct {
 	// MCP 走独立端点 POST /mcp，不在 REST 前缀内；
 	// 它用 Bearer Token 认证，不依赖会话，因此不受 CSRF 守卫约束。
 	MCPHandler http.Handler
+	// SyncTrigger 触发一次数据源同步（可为 nil）。
+	//
+	// 运维界面 POST /etl/sources/:name/sync 走它。要求实现是**异步**的：
+	// 函数返回即表示已受理，同步在后台继续（同步可能跑很久，
+	// HTTP 请求不该等它跑完）。互斥由 ETL 侧的 advisory lock 保证。
+	//
+	// actorID 是触发者（管理员），用于写入审计日志；可为 nil。
+	SyncTrigger func(source string, actorID *uuid.UUID) error
 }
 
 // server 持有全部依赖，并实现各接口的处理函数。
@@ -128,6 +136,16 @@ func NewRouter(deps Deps) *gin.Engine {
 	// 运维接口（M2-02 / §9）：向量回填进度。只读，仅 admin。
 	ops := v1.Group("/etl", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin())
 	ops.GET("/backfill", s.handleBackfillProgress)
+
+	// 运维接口（M3-04 / §9）：数据源同步状态与手动触发。仅 admin。
+	ops.GET("/sources", s.handleListETLSources)
+	ops.POST("/sources/:name/sync", s.handleTriggerETLSync)
+
+	// 审计日志只读查询（D15）。仅 admin。
+	v1.GET("/audit-logs", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin(), s.handleListAuditLogs)
+
+	// 健康检查：不做鉴权，供负载均衡与容器探针使用。
+	r.GET("/healthz", s.handleHealthz)
 
 	return r
 }

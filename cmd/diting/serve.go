@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/api"
@@ -116,6 +117,18 @@ func runServe(allowRemote bool) error {
 		AllowedOrigins: cfg.MCPAllowedOrigins,
 	})
 
+	// ETL 调度器（设计 §4.8）：进程内 ticker + advisory lock 互斥。
+	// 手动触发（运维界面 POST /etl/sources/:name/sync）复用同一个调度器，
+	// 保证「手动触发」与「定时同步」走同一条路径。
+	sched := etl.NewScheduler(pool, newAdapterFactory(cfg, settingsSvc), etl.SchedulerOptions{
+		Interval: func(ctx context.Context) time.Duration {
+			return etlInterval(ctx, settingsSvc, cfg.ETLSyncInterval)
+		},
+		Jitter: 30 * time.Second,
+		Logf:   logf,
+	})
+	go sched.Run(ctx)
+
 	router := api.NewRouter(api.Deps{
 		Pool:     pool,
 		Cfg:      cfg,
@@ -129,6 +142,11 @@ func runServe(allowRemote bool) error {
 			return token
 		},
 		MCPHandler: mcpHandler,
+		// 手动触发同步：立即返回，同步在后台跑（M3-04）。
+		SyncTrigger: func(source string, actorID *uuid.UUID) error {
+			go runManualSync(ctx, sched, recorder, source, actorID)
+			return nil
+		},
 	})
 
 	// 前端静态产物（设计 §5：单进程单端口，/* 归 embed.FS 托管）。
@@ -139,15 +157,6 @@ func runServe(allowRemote bool) error {
 		fmt.Println("未检测到前端静态产物（执行 make web-build 后重新编译可启用前端界面）")
 	}
 	router.NoRoute(gin.WrapH(web.Handler()))
-
-	sched := etl.NewScheduler(pool, newAdapterFactory(cfg, settingsSvc), etl.SchedulerOptions{
-		Interval: func(ctx context.Context) time.Duration {
-			return etlInterval(ctx, settingsSvc, cfg.ETLSyncInterval)
-		},
-		Jitter: 30 * time.Second,
-		Logf:   logf,
-	})
-	go sched.Run(ctx)
 
 	srv := &http.Server{
 		Addr:              cfg.BindAddr,
@@ -270,6 +279,54 @@ func etlInterval(ctx context.Context, svc *settings.Service, fallback time.Durat
 		return fallback
 	}
 	return d
+}
+
+// runManualSync 执行一次管理员手动触发的同步（运维界面 M3-04）。
+//
+// 与定时同步走同一个调度器，因此互斥（advisory lock）与失败语义完全一致。
+// 这里额外写审计：手动同步是人为操作，出问题时需要能查「谁在什么时候触发了哪个源」。
+func runManualSync(ctx context.Context, sched *etl.Scheduler, recorder *audit.Recorder, source string, actorID *uuid.UUID) {
+	recorder.Write(ctx, audit.Event{
+		UserID: actorID,
+		Action: audit.ActionETLSyncStart,
+		Detail: map[string]any{"source": source, "trigger": "manual"},
+	})
+
+	outcome := sched.RunSource(ctx, source)
+	switch {
+	case outcome.Skipped:
+		logf("手动同步：来源 %s 正在被其它进程同步，跳过", outcome.Source)
+		recorder.Write(ctx, audit.Event{
+			UserID: actorID,
+			Action: audit.ActionETLSyncEnd,
+			Detail: map[string]any{"source": outcome.Source, "skipped": true, "trigger": "manual"},
+		})
+	case outcome.Err != nil:
+		logf("手动同步：来源 %s 失败：%v", outcome.Source, outcome.Err)
+		recorder.Write(ctx, audit.Event{
+			UserID: actorID,
+			Action: audit.ActionETLSyncFailed,
+			Detail: map[string]any{
+				"source":  outcome.Source,
+				"error":   outcome.Err.Error(),
+				"trigger": "manual",
+			},
+		})
+	default:
+		logf("手动同步：来源 %s 完成（抓取 %d / 入库 %d / 失败 %d）",
+			outcome.Source, outcome.Result.Fetched, outcome.Result.Upserted, outcome.Result.Failed)
+		recorder.Write(ctx, audit.Event{
+			UserID: actorID,
+			Action: audit.ActionETLSyncEnd,
+			Detail: map[string]any{
+				"source":   outcome.Source,
+				"fetched":  outcome.Result.Fetched,
+				"upserted": outcome.Result.Upserted,
+				"failed":   outcome.Result.Failed,
+				"trigger":  "manual",
+			},
+		})
+	}
 }
 
 // logf 是服务端日志输出（带时间戳，避免依赖日志级别）。

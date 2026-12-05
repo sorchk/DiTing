@@ -89,3 +89,72 @@ export interface SetupPayload {
   email?: string;
   bootstrap_token?: string;
 }
+
+/** 数据源同步运行记录（GET /etl/sources 的 recent_run）。 */
+export interface ETLRun {
+  status: "running" | "ok" | "failed" | string;
+  started_at: string;
+  finished_at: string | null;
+  fetched: number;
+  upserted: number;
+  failed: number;
+  error: string;
+}
+
+/** 数据源同步状态（GET /etl/sources 的一项）。 */
+export interface ETLSource {
+  source: string;
+  enabled: boolean;
+  last_status: string;
+  last_error: string;
+  last_started_at: string | null;
+  last_success_at: string | null;
+  records_total: number;
+  running: boolean;
+  recent_run: ETLRun | null;
+}
+
+/** 数据源列表响应（GET /etl/sources）。 */
+export interface ETLSourcesResponse {
+  items: ETLSource[];
+}
+
+/** 手动触发同步的响应（POST /etl/sources/:name/sync）。 */
+export interface ETLSyncAcceptedResponse {
+  source: string;
+  status: string;
+}
+
+/** 向量回填进度（GET /etl/backfill）。 */
+export interface BackfillProgressResponse {
+  total: number;
+  pending: number;
+  processing: number;
+  done: number;
+  failed: number;
+  embedded: number;
+  model: string;
+  dim: number;
+  ready: boolean;
+}
+
+/** 审计记录（GET /audit-logs 的一项）。 */
+export interface AuditLogEntry {
+  id: number;
+  user_id: string | null;
+  username: string;
+  mcp_token_id: string | null;
+  token_name: string;
+  action: string;
+  detail: Record<string, unknown>;
+  ip: string;
+  created_at: string;
+}
+
+/** 审计日志分页响应（GET /audit-logs）。 */
+export interface AuditLogsResponse {
+  items: AuditLogEntry[];
+  total: number;
+  page: number;
+  page_size: number;
+}

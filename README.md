@@ -16,7 +16,8 @@
 | MCP 服务 | 自研 Streamable HTTP MCP（2026-07-28 规范，兼带 2025-11-25 兼容层） | ✅ |
 | 管理接口 | 用户、MCP 令牌、系统设置、审计 | ✅ |
 | 语义检索 | pgvector + Embedding（OpenAI 兼容）；未配置/故障/回填未完成时自动降级并标记原因 | ✅ M2，Rerank ⏳ M3 |
-| Web 前端 | Next.js 静态导出，由 Go 内嵌托管；登录、检索、用户管理可用 | ✅ |
+| 运维与审计 | 同步状态、手动触发同步、向量回填进度；审计日志按动作/时间只读查询 | ✅ M3-04 |
+| Web 前端 | Next.js 静态导出，由 Go 内嵌托管；登录、检索、用户管理、同步运维、审计日志可用 | ✅ |
 
 ## 架构
 
@@ -92,6 +93,20 @@ make build
 | `diting setup-token [--generate] [--allow-remote]` | 打印初始化令牌；库里没有时可生成一个 |
 | `diting admin reset-password <用户名> [--allow-remote]` | 本机破窗：重置指定用户密码并撤销其会话 |
 
+## 运维与审计
+
+管理端（仅管理员，前端 `/admin/etl` 与 `/admin/audit`）对应这些接口：
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /api/v1/etl/sources` | 各漏洞来源的启用状态、最近同步状态与条数、最近一次同步结果 |
+| `POST /api/v1/etl/sources/{name}/sync` | 手动触发某个来源的同步（异步，立即返回；已在跑则 409） |
+| `GET /api/v1/etl/backfill` | 向量回填进度（待处理/处理中/已完成/失败、模型与维度） |
+| `GET /api/v1/audit-logs` | 审计日志只读查询，可按动作与时间范围过滤、分页 |
+| `GET /healthz` | 健康检查，不鉴权，供反向代理与容器探针使用 |
+
+手动触发的同步会写审计事件（`etl.sync_start` / `etl.sync_end` / `etl.sync_failed`），可在审计页查到操作者与结果。
+
 ## 持续集成
 
 `.github/workflows/ci.yml` 定义两条主线，与本地 Makefile 一一对应：
@@ -112,6 +127,8 @@ internal/config/       配置加载与校验
 internal/store/        数据库连接与迁移执行器
 internal/domain/       领域模型、ID 归一、合并规则
 internal/etl/          ETL 管线与各来源适配器
+internal/embedding/    Embedding 客户端（OpenAI 兼容）
+internal/vector/       向量队列 worker、回填进度与换维度重建
 internal/search/       检索服务
 internal/auth/         密码哈希与会话
 internal/api/          REST 接口
