@@ -300,7 +300,7 @@ func generateSetupToken(ctx context.Context, pool *pgxpool.Pool) (string, error)
 		return "", err
 	}
 	svc := settings.New(pool, encKey)
-	if err := svc.Set(ctx, settings.KeySetupToken, raw, true, nil); err != nil {
+	if err := svc.Set(ctx, settings.KeySetupToken, raw, true); err != nil {
 		return "", err
 	}
 	return raw, nil

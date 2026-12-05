@@ -74,6 +74,14 @@ func runServe(allowRemote bool) error {
 	}
 	settingsSvc := settings.New(pool, encKey)
 
+	// 播种 system_settings 的键位元数据：键名、名称、类型、分组等以
+	// internal/settings/catalog.go 为唯一来源。播种只写元数据列，
+	// 不覆盖已有的值，也不改 is_secret。
+	if err := settingsSvc.EnsureCatalog(ctx); err != nil {
+		logf("初始化 system_settings 键位元数据失败：%v", err)
+		return fmt.Errorf("初始化 system_settings 键位元数据失败：%w", err)
+	}
+
 	// 首次启动（库里还没有用户）且未用环境变量配置令牌时，生成一个存进
 	// system_settings 并打印到日志：README 承诺的行为，也让 `diting setup-token`
 	// 与 /api/v1/setup 用的是同一个令牌来源。

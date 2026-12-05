@@ -17,41 +17,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// 设置项 key。取值与设计文档 §6.8 的清单一致。
-const (
-	KeyEmbeddingBaseURL = "embedding.base_url"
-	KeyEmbeddingAPIKey  = "embedding.api_key"
-	KeyEmbeddingModel   = "embedding.model"
-	KeyEmbeddingDim     = "embedding.dim"
-	KeyEmbeddingTimeout = "embedding.timeout"
-
-	KeyRerankBaseURL = "rerank.base_url"
-	KeyRerankAPIKey  = "rerank.api_key"
-	KeyRerankModel   = "rerank.model"
-	KeyRerankTimeout = "rerank.timeout"
-
-	KeyAIProxy = "ai.proxy"
-
-	KeyETLSyncInterval     = "etl.sync_interval"
-	KeyETLUserAgent        = "etl.user_agent"
-	KeyETLProxy            = "etl.proxy"
-	KeyETLAVDEnabled       = "etl.avd_enabled"
-	KeyETLAVDCrawlInterval = "etl.avd_crawl_interval"
-
-	// KeySetupToken 是初始化令牌（bootstrap token）的存储键。
-	//
-	// 设计文档 §7:518：SETUP_TOKEN 显式配置时优先用环境变量；
-	// 未配置时可用 `diting setup-token --generate` 生成并存到这张表。
-	KeySetupToken = "auth.setup_token"
-)
+// 键名常量与元数据统一放在 catalog.go，这里不再重复声明。
 
 // cacheTTL 是进程内缓存的有效期。
 const cacheTTL = 30 * time.Second
@@ -96,7 +70,9 @@ type encPayload struct {
 }
 
 // Get 读取一项设置。第二个返回值表示该项是否存在。
-// 敏感项返回解密后的明文（调用方负责不外泄）。
+//
+// 「未设置」用 JSON null 表达：键存在但值是 JSON null 时返回 (nil, true, nil)，
+// 键不存在时返回 (nil, false, nil)。敏感项返回解密后的明文（调用方负责不外泄）。
 func (s *Service) Get(ctx context.Context, key string) (any, bool, error) {
 	if v, ok := s.cached(key); ok {
 		return v.value, true, nil
@@ -114,6 +90,13 @@ func (s *Service) Get(ctx context.Context, key string) (any, bool, error) {
 		return nil, false, fmt.Errorf("读取设置 %s 失败：%w", key, err)
 	}
 
+	// 值是 JSON null 表示「未设置」。敏感项此时没有密文，不能解密
+	// （会报「密文长度不合法」），直接按未设置返回。
+	if isJSONNull(raw) {
+		s.store(key, nil, isSecret)
+		return nil, true, nil
+	}
+
 	val, err := s.decode(raw, isSecret)
 	if err != nil {
 		return nil, false, err
@@ -122,36 +105,131 @@ func (s *Service) Get(ctx context.Context, key string) (any, bool, error) {
 	return val, true, nil
 }
 
+// GetString 读取字符串类型的设置。第二个返回值表示该键是否存在。
+//
+// 键不存在时返回 ("", false, nil)。键存在但值是 JSON null（未设置）时返回
+// ("", true, nil)：值是零值，存在性仍是 true，与 Get 的语义一致。
+func (s *Service) GetString(ctx context.Context, key string) (string, bool, error) {
+	val, ok, err := s.Get(ctx, key)
+	if err != nil {
+		return "", false, err
+	}
+	if !ok {
+		return "", false, nil
+	}
+	if val == nil {
+		return "", true, nil
+	}
+	text, isString := val.(string)
+	if !isString {
+		return "", true, fmt.Errorf("设置 %s 不是字符串类型", key)
+	}
+	return text, true, nil
+}
+
+// GetBool 读取布尔类型的设置。第二个返回值表示该键是否存在。
+//
+// 键不存在时返回 (false, false, nil)。键存在但值是 JSON null（未设置）时返回
+// (false, true, nil)：值是零值，存在性仍是 true，与 Get 的语义一致。
+func (s *Service) GetBool(ctx context.Context, key string) (bool, bool, error) {
+	val, ok, err := s.Get(ctx, key)
+	if err != nil {
+		return false, false, err
+	}
+	if !ok {
+		return false, false, nil
+	}
+	if val == nil {
+		return false, true, nil
+	}
+	flag, isBool := val.(bool)
+	if !isBool {
+		return false, true, fmt.Errorf("设置 %s 不是布尔类型", key)
+	}
+	return flag, true, nil
+}
+
+// GetInt 读取整数类型的设置。第二个返回值表示该键是否存在。
+//
+// 键不存在时返回 (0, false, nil)。键存在但值是 JSON null（未设置）时返回
+// (0, true, nil)：值是零值，存在性仍是 true，与 Get 的语义一致。
+func (s *Service) GetInt(ctx context.Context, key string) (int, bool, error) {
+	val, ok, err := s.Get(ctx, key)
+	if err != nil {
+		return 0, false, err
+	}
+	if !ok {
+		return 0, false, nil
+	}
+	if val == nil {
+		return 0, true, nil
+	}
+	num, isNumber := val.(float64)
+	if !isNumber {
+		return 0, true, fmt.Errorf("设置 %s 不是数字类型", key)
+	}
+	return int(num), true, nil
+}
+
+// GetJSON 读取 JSON 类型的设置并反序列化到 into。
+//
+// 第二个返回值表示该键是否存在：键不存在时返回 (false, nil)，此时 into 不会被改动。
+// 键存在但值是 JSON null（未设置）时返回 (true, nil)，into 也不会被改动。
+func (s *Service) GetJSON(ctx context.Context, key string, into any) (bool, error) {
+	val, ok, err := s.Get(ctx, key)
+	if err != nil {
+		return false, err
+	}
+	if !ok || val == nil {
+		return ok, nil
+	}
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return false, fmt.Errorf("序列化设置 %s 失败：%w", key, err)
+	}
+	if err := json.Unmarshal(raw, into); err != nil {
+		return false, fmt.Errorf("解析设置 %s 失败：%w", key, err)
+	}
+	return true, nil
+}
+
 // Set 写入一项设置。secret 为真时按敏感项加密存储。
-func (s *Service) Set(ctx context.Context, key string, val any, secret bool, by *uuid.UUID) error {
+//
+// val 为 nil 表示「未设置」：一律写 JSON null，不做加密（没有明文可加密，
+// 也不能把 nil 变成 "<nil>" 这样的密文）。
+//
+// 元数据列取自 Catalog：命中 catalog 的键用 catalog 里的名称、类型、分组等；
+// 未命中的键按 key 的前缀推断分组，按值的 JSON 类型推断 value_type。
+func (s *Service) Set(ctx context.Context, key string, val any, secret bool) error {
 	var raw []byte
 	var err error
-	if secret {
+	switch {
+	case val == nil:
+		// 未设置：写 JSON null（value 列 NOT NULL，null 表示没有值）。
+		raw = []byte("null")
+	case secret:
 		text, ok := val.(string)
 		if !ok {
 			text = fmt.Sprintf("%v", val)
 		}
 		raw, err = s.encrypt(text)
-	} else {
+	default:
 		raw, err = json.Marshal(val)
 	}
 	if err != nil {
 		return err
 	}
 
-	var updatedBy *uuid.UUID
-	if by != nil {
-		updatedBy = by
-	}
+	meta := metaFor(key, val, secret)
 	_, err = s.pool.Exec(ctx,
-		`INSERT INTO system_settings (key, value, is_secret, updated_by, updated_at)
-		 VALUES ($1,$2,$3,$4,NOW())
+		`INSERT INTO system_settings (key, name, value, value_type, description, group_name, is_secret, is_readonly, sort_order, updated_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW())
 		 ON CONFLICT (key) DO UPDATE
 		   SET value = EXCLUDED.value,
 		       is_secret = EXCLUDED.is_secret,
-		       updated_by = EXCLUDED.updated_by,
 		       updated_at = NOW()`,
-		key, raw, secret, updatedBy)
+		key, meta.Name, raw, meta.ValueType, meta.Description, meta.Group,
+		secret, meta.IsReadonly, meta.SortOrder)
 	if err != nil {
 		return fmt.Errorf("写入设置 %s 失败：%w", key, err)
 	}
@@ -177,6 +255,14 @@ func (s *Service) All(ctx context.Context) (map[string]any, error) {
 			return nil, fmt.Errorf("读取设置列表失败：%w", err)
 		}
 		if isSecret {
+			// 敏感项没设置时没有密文，跳过解密（会报「密文长度不合法」）。
+			if isJSONNull(raw) {
+				out[key] = map[string]any{
+					"configured": false,
+					"hint":       "",
+				}
+				continue
+			}
 			val, err := s.decode(raw, true)
 			if err != nil {
 				return nil, err
@@ -206,20 +292,165 @@ func (s *Service) Invalidate() {
 	s.cache = make(map[string]cachedValue)
 }
 
-// Effective 返回生效值：优先取库中设置，没有设置时回落到环境变量默认值。
+// Items 返回全部（或指定分组的）设置项，含元数据与当前值。
+//
+// group 非空时只返回该分组。敏感项的 Value 被置为空串，改用 Configured
+// 与 Hint 表达；值是 JSON null 的敏感项不尝试解密（没有密文可解），
+// Configured 为 false、Hint 为空。
+func (s *Service) Items(ctx context.Context, group string) ([]Item, error) {
+	query := `SELECT key, name, value, value_type, default_value, description,
+	                 group_name, is_secret, is_readonly, sort_order, updated_at
+	          FROM system_settings`
+	args := []any{}
+	if group != "" {
+		query += ` WHERE group_name = $1`
+		args = append(args, group)
+	}
+	query += ` ORDER BY group_name, sort_order, key`
+
+	rows, err := s.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("读取设置列表失败：%w", err)
+	}
+	defer rows.Close()
+
+	items := []Item{}
+	for rows.Next() {
+		var it Item
+		var raw []byte
+		var defRaw []byte
+		var description *string
+		if err := rows.Scan(&it.Key, &it.Name, &raw, &it.ValueType, &defRaw,
+			&description, &it.Group, &it.IsSecret, &it.IsReadonly, &it.SortOrder,
+			&it.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("读取设置列表失败：%w", err)
+		}
+		if description != nil {
+			it.Description = *description
+		}
+		if len(defRaw) > 0 {
+			var def any
+			if err := json.Unmarshal(defRaw, &def); err != nil {
+				return nil, fmt.Errorf("解析设置 %s 的默认值失败：%w", it.Key, err)
+			}
+			it.DefaultValue = def
+		}
+
+		// 值是 JSON null 表示「未设置」。
+		isNull := isJSONNull(raw)
+		it.Configured = !isNull
+		if it.IsSecret {
+			// 敏感项且未设置：不能解密（没有密文），直接给空值与空提示。
+			if isNull {
+				it.Value = ""
+				it.Hint = ""
+				items = append(items, it)
+				continue
+			}
+			val, err := s.decode(raw, true)
+			if err != nil {
+				return nil, err
+			}
+			it.Value = ""
+			it.Hint = secretHint(val)
+			items = append(items, it)
+			continue
+		}
+
+		if !isNull {
+			val, err := s.decode(raw, false)
+			if err != nil {
+				return nil, err
+			}
+			it.Value = val
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取设置列表失败：%w", err)
+	}
+	return items, nil
+}
+
+// Delete 删除一个键。键不存在时不算错误。
+func (s *Service) Delete(ctx context.Context, key string) error {
+	if _, err := s.pool.Exec(ctx,
+		`DELETE FROM system_settings WHERE key = $1`, key); err != nil {
+		return fmt.Errorf("删除设置 %s 失败：%w", key, err)
+	}
+	s.Invalidate()
+	return nil
+}
+
+// EnsureCatalog 把 Catalog 里的键位元数据播种进库里。
+//
+// 冲突时只更新元数据列：绝不更新 value（避免覆盖已写入的真实值），
+// 也不更新 is_secret（避免把已加密的旧值当成明文，或反之）。
+// value 一律写 JSON null，表示「未设置」。
+func (s *Service) EnsureCatalog(ctx context.Context) error {
+	for key, meta := range Catalog {
+		var defRaw json.RawMessage
+		if meta.DefaultValue != nil {
+			encoded, err := json.Marshal(meta.DefaultValue)
+			if err != nil {
+				return fmt.Errorf("序列化设置 %s 的默认值失败：%w", key, err)
+			}
+			defRaw = encoded
+		}
+		if _, err := s.pool.Exec(ctx,
+			`INSERT INTO system_settings (key, name, value, value_type, default_value,
+			                              description, group_name, is_secret, is_readonly, sort_order)
+			 VALUES ($1,$2,'null'::jsonb,$3,$4,$5,$6,$7,$8,$9)
+			 ON CONFLICT (key) DO UPDATE
+			   SET name = EXCLUDED.name,
+			       value_type = EXCLUDED.value_type,
+			       default_value = EXCLUDED.default_value,
+			       description = EXCLUDED.description,
+			       group_name = EXCLUDED.group_name,
+			       is_readonly = EXCLUDED.is_readonly,
+			       sort_order = EXCLUDED.sort_order`,
+			key, meta.Name, meta.ValueType, defRaw, meta.Description, meta.Group,
+			meta.IsSecret, meta.IsReadonly, meta.SortOrder); err != nil {
+			return fmt.Errorf("初始化设置 %s 的元数据失败：%w", key, err)
+		}
+	}
+	s.Invalidate()
+	return nil
+}
+
+// Effective 返回生效值：优先取库中设置，其次取 catalog 里的默认值，
+// 最后回落到环境变量默认值。
 func (s *Service) Effective(ctx context.Context, key string, envDefault string) (string, error) {
 	val, ok, err := s.Get(ctx, key)
 	if err != nil {
 		return "", err
 	}
 	if !ok || val == nil {
-		return envDefault, nil
+		return s.defaultValue(key, envDefault)
 	}
 	switch v := val.(type) {
 	case string:
 		if v == "" {
-			return envDefault, nil
+			return s.defaultValue(key, envDefault)
 		}
+		return v, nil
+	case float64:
+		return fmt.Sprintf("%v", v), nil
+	case bool:
+		return fmt.Sprintf("%t", v), nil
+	default:
+		return s.defaultValue(key, envDefault)
+	}
+}
+
+// defaultValue 取 catalog 里声明的默认值，没有则回落环境变量默认值。
+func (s *Service) defaultValue(key string, envDefault string) (string, error) {
+	meta, ok := Catalog[key]
+	if !ok || meta.DefaultValue == nil {
+		return envDefault, nil
+	}
+	switch v := meta.DefaultValue.(type) {
+	case string:
 		return v, nil
 	case float64:
 		return fmt.Sprintf("%v", v), nil
@@ -228,6 +459,54 @@ func (s *Service) Effective(ctx context.Context, key string, envDefault string) 
 	default:
 		return envDefault, nil
 	}
+}
+
+// metaFor 取写入时使用的元数据：命中 catalog 的用 catalog 的，
+// 未命中的按 key 的前缀与值的 JSON 类型推断。
+func metaFor(key string, val any, secret bool) Meta {
+	if meta, ok := Catalog[key]; ok {
+		return meta
+	}
+	meta := Meta{
+		Name:         key,
+		ValueType:    valueTypeOf(val),
+		Group:        groupOf(key),
+		IsSecret:     secret,
+		IsReadonly:   false,
+		SortOrder:    0,
+		DefaultValue: nil,
+	}
+	return meta
+}
+
+// groupOf 按 key 的前缀段推断分组（如 embedding.api_key → embedding）。
+func groupOf(key string) string {
+	for i := 0; i < len(key); i++ {
+		if key[i] == '.' {
+			return key[:i]
+		}
+	}
+	return "system"
+}
+
+// valueTypeOf 按值的 JSON 类型推断 value_type。
+func valueTypeOf(val any) string {
+	switch val.(type) {
+	case string:
+		return ValueTypeString
+	case bool:
+		return ValueTypeBool
+	case float64, float32, int, int32, int64, uint, uint32, uint64, json.Number:
+		return ValueTypeNumber
+	default:
+		return ValueTypeJSON
+	}
+}
+
+// isJSONNull 判断 JSONB 原始字节是不是 JSON null。
+func isJSONNull(raw []byte) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed == "" || trimmed == "null"
 }
 
 // cached 读取缓存。
