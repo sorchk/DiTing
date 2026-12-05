@@ -36,11 +36,12 @@ func GenerateToken() (plaintext, hash string, err error) {
 	return plaintext, HashToken(plaintext), nil
 }
 
-// CreateToken 为指定用户创建一条 MCP 访问令牌，返回明文（此后不可再获取）。
+// CreateToken 创建一条 MCP 访问令牌，返回明文（此后不可再获取）。
 //
-// createdBy 必须是已存在的用户（外键约束）；令牌默认长期有效，
+// 单用户模式下系统只有一个用户，令牌天然属于本机，因此不再记录创建人
+// （mcp_tokens.created_by 列在收尾迁移里删除）。令牌默认长期有效，
 // 需要过期时间时由调用方另行设置（M1 未开放该参数）。
-func CreateToken(ctx context.Context, pool *pgxpool.Pool, name string, createdBy uuid.UUID) (string, uuid.UUID, error) {
+func CreateToken(ctx context.Context, pool *pgxpool.Pool, name string) (string, uuid.UUID, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return "", uuid.Nil, errors.New("令牌名称不能为空")
@@ -61,10 +62,10 @@ func CreateToken(ctx context.Context, pool *pgxpool.Pool, name string, createdBy
 
 	var id uuid.UUID
 	err = pool.QueryRow(ctx,
-		`INSERT INTO mcp_tokens (name, token_prefix, token_hash, created_by)
-		 VALUES ($1, $2, $3, $4)
+		`INSERT INTO mcp_tokens (name, token_prefix, token_hash)
+		 VALUES ($1, $2, $3)
 		 RETURNING id`,
-		name, prefix, hash, createdBy).Scan(&id)
+		name, prefix, hash).Scan(&id)
 	if err != nil {
 		return "", uuid.Nil, fmt.Errorf("写入令牌失败：%w", err)
 	}
@@ -76,7 +77,6 @@ type TokenSummary struct {
 	ID         uuid.UUID
 	Name       string
 	Prefix     string
-	CreatedBy  uuid.UUID
 	LastUsedAt *string
 	RevokedAt  *string
 	CreatedAt  string
@@ -85,7 +85,7 @@ type TokenSummary struct {
 // ListTokens 列出全部令牌（含已吊销），按创建时间倒序。
 func ListTokens(ctx context.Context, pool *pgxpool.Pool) ([]TokenSummary, error) {
 	rows, err := pool.Query(ctx,
-		`SELECT id, name, token_prefix, created_by,
+		`SELECT id, name, token_prefix,
 		        to_char(last_used_at, 'YYYY-MM-DD HH24:MI:SS'),
 		        to_char(revoked_at, 'YYYY-MM-DD HH24:MI:SS'),
 		        to_char(created_at, 'YYYY-MM-DD HH24:MI:SS')
@@ -99,7 +99,7 @@ func ListTokens(ctx context.Context, pool *pgxpool.Pool) ([]TokenSummary, error)
 	var out []TokenSummary
 	for rows.Next() {
 		var t TokenSummary
-		if err := rows.Scan(&t.ID, &t.Name, &t.Prefix, &t.CreatedBy,
+		if err := rows.Scan(&t.ID, &t.Name, &t.Prefix,
 			&t.LastUsedAt, &t.RevokedAt, &t.CreatedAt); err != nil {
 			return nil, fmt.Errorf("读取令牌列表失败：%w", err)
 		}

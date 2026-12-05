@@ -58,8 +58,12 @@ const (
 
 // Event 是一条审计事件。
 type Event struct {
-	// UserID 是触发事件的用户（系统触发时可为空）。
-	UserID *uuid.UUID
+	// Username 是触发事件的用户名。
+	//
+	// 单用户模式下系统只有一个用户（默认 DiTing）：用户操作写 DiTing，
+	// 系统触发（定时同步、CLI、迁移）留空即可，写入时统一记成 "system"。
+	// audit_logs.username 列是 NOT NULL，因此代码里显式赋值，不依赖列默认值。
+	Username string
 	// MCPTokenID 是触发事件时使用的 MCP 令牌（可为空）。
 	MCPTokenID *uuid.UUID
 	// Action 是动作名，取值见本包的 Action* 常量。
@@ -69,6 +73,9 @@ type Event struct {
 	// IP 是来源 IP，非法或空值写 NULL。
 	IP string
 }
+
+// systemUsername 是系统触发事件的审计主体名。
+const systemUsername = "system"
 
 // Recorder 写入审计日志。
 type Recorder struct {
@@ -82,7 +89,8 @@ func New(pool *pgxpool.Pool) *Recorder {
 
 // Write 写入一条审计记录。
 //
-// detail 为空时写入空 JSON 对象；IP 非法时写 NULL。
+// detail 为空时写入空 JSON 对象；IP 非法时写 NULL；
+// Username 为空时按系统触发处理，记成 "system"。
 func (r *Recorder) Write(ctx context.Context, e Event) error {
 	if r == nil || r.pool == nil {
 		return errors.New("审计记录器未配置数据库连接池")
@@ -96,9 +104,14 @@ func (r *Recorder) Write(ctx context.Context, e Event) error {
 		detail = map[string]any{}
 	}
 
-	const q = `INSERT INTO audit_logs (user_id, mcp_token_id, action, detail, ip)
+	username := strings.TrimSpace(e.Username)
+	if username == "" {
+		username = systemUsername
+	}
+
+	const q = `INSERT INTO audit_logs (username, mcp_token_id, action, detail, ip)
 	           VALUES ($1, $2, $3, $4::jsonb, $5)`
-	if _, err := r.pool.Exec(ctx, q, e.UserID, e.MCPTokenID, e.Action, detail, parseIP(e.IP)); err != nil {
+	if _, err := r.pool.Exec(ctx, q, username, e.MCPTokenID, e.Action, detail, parseIP(e.IP)); err != nil {
 		return fmt.Errorf("写入审计日志失败：%w", err)
 	}
 	return nil

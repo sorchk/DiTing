@@ -24,15 +24,12 @@ func newTokenPool(t *testing.T) *pgxpool.Pool {
 }
 
 // insertToken 写入一个令牌。
+//
+// 单用户模式下令牌不再归属某个用户，因此这里不建 users 行、
+// 也不写 created_by 列（users 表与该列最终都会被删除）。
 func insertToken(t *testing.T, pool *pgxpool.Pool, plain string, revoked bool, expired bool) uuid.UUID {
 	t.Helper()
 	ctx := context.Background()
-	var userID uuid.UUID
-	if err := pool.QueryRow(ctx,
-		`INSERT INTO users (username, password_hash) VALUES ($1,'x') RETURNING id`,
-		"admin-"+plain).Scan(&userID); err != nil {
-		t.Fatalf("写入用户失败：%v", err)
-	}
 	var expires *time.Time
 	if expired {
 		past := time.Now().Add(-time.Hour)
@@ -45,9 +42,9 @@ func insertToken(t *testing.T, pool *pgxpool.Pool, plain string, revoked bool, e
 	}
 	var id uuid.UUID
 	if err := pool.QueryRow(ctx,
-		`INSERT INTO mcp_tokens (name, token_prefix, token_hash, created_by, expires_at, revoked_at)
-		 VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-		"测试令牌", plain[:min(8, len(plain))], HashToken(plain), userID, expires, revokedAt).Scan(&id); err != nil {
+		`INSERT INTO mcp_tokens (name, token_prefix, token_hash, expires_at, revoked_at)
+		 VALUES ($1,$2,$3,$4,$5) RETURNING id`,
+		"测试令牌", plain[:min(8, len(plain))], HashToken(plain), expires, revokedAt).Scan(&id); err != nil {
 		t.Fatalf("写入令牌失败：%v", err)
 	}
 	return id
@@ -78,6 +75,28 @@ func TestDBTokenVerifier_ValidToken(t *testing.T) {
 	}
 	if lastUsed == nil {
 		t.Error("last_used_at 未更新")
+	}
+}
+
+// TestDBTokenVerifier_NoCreatedByColumn 断言校验令牌的查询不再引用 created_by 列。
+//
+// 该列在收尾迁移里会被物理删除，因此这里先在测试 schema 里删掉它，
+// 校验仍必须成功（说明 SELECT 里已无 created_by）。
+func TestDBTokenVerifier_NoCreatedByColumn(t *testing.T) {
+	pool := newTokenPool(t)
+	ctx := context.Background()
+
+	if _, err := pool.Exec(ctx, `ALTER TABLE mcp_tokens DROP COLUMN IF EXISTS created_by`); err != nil {
+		t.Fatalf("删除 created_by 列失败：%v", err)
+	}
+	insertToken(t, pool, "no-created-by-token", false, false)
+
+	info, err := NewDBTokenVerifier(pool).Verify(ctx, "no-created-by-token")
+	if err != nil {
+		t.Fatalf("校验令牌失败：%v", err)
+	}
+	if info.Name != "测试令牌" {
+		t.Errorf("令牌名称 = %q，期望 测试令牌", info.Name)
 	}
 }
 
