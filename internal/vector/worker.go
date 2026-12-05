@@ -359,6 +359,11 @@ type BackfillProgress struct {
 	Dim int `json:"dim"`
 }
 
+// Ready 判断回填是否完成（D19：pending 与 processing 都为 0 才算交付）。
+func (p BackfillProgress) Ready() bool {
+	return p.Pending == 0 && p.Processing == 0
+}
+
 // Progress 读取当前回填进度。
 func Progress(ctx context.Context, pool *pgxpool.Pool) (BackfillProgress, error) {
 	var p BackfillProgress

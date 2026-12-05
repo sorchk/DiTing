@@ -285,3 +285,16 @@ func TestNewWorkerRequiresClient(t *testing.T) {
 		t.Fatalf("未配置客户端时应返回 ErrNotConfigured，实际 %v", err)
 	}
 }
+
+// basisVectorLiteral 构造 n 维、第 0 维为 1 的 pgvector 文本字面量。
+func basisVectorLiteral(n int) string {
+	parts := make([]string, n)
+	for i := range parts {
+		if i == 0 {
+			parts[i] = "1"
+			continue
+		}
+		parts[i] = "0"
+	}
+	return "[" + strings.Join(parts, ",") + "]"
+}

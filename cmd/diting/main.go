@@ -41,6 +41,8 @@ const usageText = `谛听 diting —— 本地漏洞情报站
                     立即执行一轮来源同步（与定时调度同一套入口与游标）
   diting embedding backfill [--batch <条数>] [--workers <并发>] [--limit <条数>]
                     为一轮向量回填（把没有向量的漏洞加入待办队列并消费）
+  diting embedding rebuild [--dim <维度>]
+                    换维度重建（丢弃已有向量并重置待办队列，需重新回填）
   diting seed aliases
                     写入内置的人工产品别名种子
   diting mcp-token create --name <名称> [--user <用户名>]

@@ -27,6 +27,7 @@ import (
 const embeddingUsageText = `用法：
   diting embedding backfill [--batch <条数>] [--workers <并发>] [--limit <条数>]
                             [--allow-remote]
+  diting embedding rebuild [--dim <维度>] [--allow-remote]
 
 为一轮向量回填：把还没有向量的漏洞加入 embedding_jobs 待办队列，
 然后按批消费直到队列清空或达到 --limit。
@@ -43,6 +44,11 @@ const embeddingUsageText = `用法：
   - 失败重试上限 3 次，之后标记 failed 并记录原因，不阻塞其他记录（§6.3）；
   - 中途 Ctrl-C 不会丢进度：已完成的批次已写库，重新执行会从剩余队列继续；
   - 回填进度可用 GET /api/v1/etl/backfill 查看（D19）。
+
+rebuild 子命令用于「换维度重建」（M2-09 / C8）：
+  - 会丢弃全部已有向量并把 embedding_jobs 重置为 pending，需要重新跑一次 backfill；
+  - 维度默认取系统设置 embedding.dim（必须与向量服务实际输出维度一致）；
+  - 重建期间语义检索会降级为 embedding_rebuilding（由 embedding_jobs 未清空判定）。
 `
 
 // runEmbedding 分发 embedding 子命令。
@@ -54,6 +60,8 @@ func runEmbedding(args []string) error {
 	switch args[0] {
 	case "backfill":
 		return runEmbeddingBackfill(args[1:])
+	case "rebuild":
+		return runEmbeddingRebuild(args[1:])
 	case "help", "-h", "--help":
 		fmt.Print(embeddingUsageText)
 		return nil
@@ -205,6 +213,90 @@ func runEmbeddingBackfill(args []string) error {
 	if final.Pending > 0 {
 		fmt.Printf("仍有 %d 条待办未完成：可再次执行 diting embedding backfill 继续\n", final.Pending)
 	}
+	return nil
+}
+
+// runEmbeddingRebuild 执行换维度重建（M2-09 / C8）。
+//
+// 语义：丢弃全部已有向量 → 改列类型 → 重建 HNSW 索引 → 重置待办队列。
+// 重建后必须重新跑一次 diting embedding backfill 才会重新有向量。
+func runEmbeddingRebuild(args []string) error {
+	fs := flag.NewFlagSet("embedding rebuild", flag.ContinueOnError)
+	fs.Usage = func() { fmt.Fprint(fs.Output(), embeddingUsageText) }
+	dim := fs.Int("dim", 0, "目标向量维度（0 表示取系统设置 embedding.dim）")
+	allowRemote := fs.Bool("allow-remote", false, "允许在非本机数据库上重建（必须显式确认目标库）")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("配置校验失败：%w", err)
+	}
+
+	target, err := describeDatabaseTarget(cfg.DatabaseURL)
+	if err != nil {
+		return err
+	}
+	if !target.local && !*allowRemote {
+		return fmt.Errorf("拒绝在远程数据库 %s 上重建：如确认目标库无误，请显式加 --allow-remote", target.display())
+	}
+	fmt.Printf("目标数据库：%s\n", target.display())
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := store.Open(ctx, cfg.DatabaseURL)
+	if err != nil {
+		return fmt.Errorf("连接数据库失败：%w", err)
+	}
+	defer pool.Close()
+
+	// 维度优先用命令行，其次系统设置，最后环境变量。
+	targetDim := *dim
+	model := ""
+	if targetDim == 0 {
+		encKey, err := config.OTPEncryptionKey(os.Getenv)
+		if err != nil {
+			return fmt.Errorf("读取设置加密密钥失败：%w", err)
+		}
+		settingsSvc := settings.New(pool, encKey)
+		dimStr := effectiveSetting(ctx, settingsSvc, settings.KeyEmbeddingDim, strconv.Itoa(cfg.EmbeddingDim))
+		if model = effectiveSetting(ctx, settingsSvc, settings.KeyEmbeddingModel, cfg.EmbeddingModel); model == "" {
+			model = cfg.EmbeddingModel
+		}
+		parsed, err := strconv.Atoi(strings.TrimSpace(dimStr))
+		if err != nil || parsed <= 0 {
+			parsed = cfg.EmbeddingDim
+		}
+		targetDim = parsed
+	}
+
+	current, err := vector.CurrentDim(ctx, pool)
+	if err != nil {
+		return err
+	}
+	if current == targetDim {
+		fmt.Printf("库中维度已经是 %d，无需重建\n", targetDim)
+		return nil
+	}
+	fmt.Printf("维度重建：%d → %d（已有向量将被全部丢弃，需要重新回填）\n", current, targetDim)
+
+	if err := vector.Rebuild(ctx, pool, vector.RebuildOptions{
+		Dim:   targetDim,
+		Model: model,
+		Logf:  func(format string, args ...any) { fmt.Printf(format+"\n", args...) },
+	}); err != nil {
+		return err
+	}
+
+	progress, err := vector.Progress(ctx, pool)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("重建完成：维度 %d ｜ 总漏洞 %d / 待办 %d / 已嵌入 %d\n",
+		targetDim, progress.Total, progress.Pending, progress.Embedded)
+	fmt.Println("请执行 diting embedding backfill --allow-remote 重新生成向量")
 	return nil
 }
 

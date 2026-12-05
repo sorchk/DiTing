@@ -14,6 +14,7 @@
    - **降级标记（M2-04）**：未配置向量服务 → `embedding_not_configured`；服务异常 → `embedding_unavailable`；超时 → `embedding_timeout`；`embedding_jobs` 里还有 pending/processing（首次全量回填未完成）→ `embedding_rebuilding`。四种情况都只降级、不报错，结构化结果照常返回；`enhancement_status` 在语义生效时为 `embedding`。
    - **MCP 工具完整实现（M2-05）**：`search_vulnerabilities` 的 `enable_semantic` 真正生效（此前只校验不使用）；`tools/call` 的 `_meta` 回填本次检索的真实增强状态（`com.diting/enhancement-status` / `degraded` / `degraded-reason`），不再固定 `none`；工具调用审计补上 `duration_ms` 与结果数，满足「可查到令牌与耗时」。
    - **前端检索页（M2-08）**：查询面板增加「语义检索」开关，随请求传 `enable_semantic`；增强状态与降级原因沿用既有徽标与横幅展示。
+   - **换维度重建（M2-09 / C8）**：新增 `diting embedding rebuild [--dim <维度>]`。重建会丢弃全部已有向量、把 `vulnerabilities.embedding` 改成 `vector(N)`、重建 HNSW 索引并把 `embedding_jobs` 重置为 pending；维度默认取系统设置 `embedding.dim`。重建全程用会话级 advisory lock 串行化，两个重建不会互相把索引删掉。服务启动时额外做维度一致性检查：设置/向量服务的维度与数据库列维度不一致时打印告警并提示重建命令（不拦启动，检索仍可降级为纯工程模式）。
 
 2. 修复了什么问题
    - 修复 MCP 工具入参 `enable_semantic` / `enable_rerank` 解析后即被丢弃、语义检索开关形同虚设的问题。

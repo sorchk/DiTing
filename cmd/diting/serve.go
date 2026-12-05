@@ -25,6 +25,7 @@ import (
 	"github.com/diting/diting/internal/search"
 	"github.com/diting/diting/internal/settings"
 	"github.com/diting/diting/internal/store"
+	"github.com/diting/diting/internal/vector"
 	"github.com/diting/diting/internal/web"
 )
 
@@ -88,6 +89,23 @@ func runServe(allowRemote bool) error {
 	// 未配置、构造失败都不拦启动——检索自动降级为纯工程模式并标记 degraded（M2-04）。
 	embedClient := newEmbedder(ctx, cfg, settingsSvc)
 	searchSvc := search.NewWithEmbedder(pool, embedClient)
+
+	// 维度一致性检查（M2-09 / C8）：设置里的维度必须与库里的列维度一致，
+	// 否则写入会直接被 pgvector 拒掉（expected N dimensions），表现为整批回填失败。
+	// 这里只告警不拦启动：向量能力是可选的，不一致时用户仍可用纯工程检索。
+	if embedClient != nil {
+		dbDim, dimErr := vector.CurrentDim(ctx, pool)
+		switch {
+		case dimErr != nil:
+			fmt.Printf("警告：读取库中向量维度失败（%v），语义检索将降级\n", dimErr)
+		case dbDim == 0:
+			fmt.Println("警告：库中未记录向量维度（可能未执行 0007 迁移），语义检索将降级")
+		case dbDim != embedClient.Dim():
+			fmt.Printf("警告：向量维度不一致——设置/向量服务为 %d，数据库列为 %d；"+
+				"写入会被 pgvector 拒绝。请执行 diting embedding rebuild --dim %d --allow-remote 后重新回填\n",
+				embedClient.Dim(), dbDim, embedClient.Dim())
+		}
+	}
 
 	mcpHandler := mcp.NewHandler(mcp.Deps{
 		Search:         searchSvc,

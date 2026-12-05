@@ -83,6 +83,7 @@ make build
 | `diting migrate [--allow-remote]` | 执行数据库迁移 |
 | `diting sync [--source <来源>] [--ecosystems <列表>] [--allow-remote]` | 立即触发一次增量同步（与定时调度共用同一适配器与游标） |
 | `diting embedding backfill [--batch <条数>] [--workers <并发>] [--limit <条数>] [--allow-remote]` | 为一轮向量回填（补 embedded_at 为空的漏洞，可重入、可中断） |
+| `diting embedding rebuild [--dim <维度>] [--allow-remote]` | 换维度重建（丢弃已有向量、重置待办队列，需重新回填） |
 | `diting import cvelistv5 [--archive <路径> \| --url <资产地址>]` | 从 cvelistV5 全量归档导入 CVE 记录 |
 | `diting import cnnvd <文件或目录>` | 从官方 XML 包手工导入 CNNVD 记录 |
 | `diting seed aliases [--allow-remote]` | 写入内置的产品别名种子 |
