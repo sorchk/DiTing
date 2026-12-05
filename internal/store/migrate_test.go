@@ -809,6 +809,7 @@ func TestDocsDbScripts_MatchMigrations(t *testing.T) {
 		"../../docs/db/2026-12-04-v0.1.0-etl-settings.sql",
 		"../../docs/db/2026-12-04-v0.1.0-vuln-sources-normalized.sql",
 		"../../docs/db/2026-12-05-v0.2.0-affected-products-ecosystem.sql",
+		"../../docs/db/2026-12-05-v0.3.1-search-covering-indexes.sql",
 	}
 	for _, path := range scripts {
 		body := docsScriptBody(t, path)
@@ -907,6 +908,7 @@ func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
 		"../../docs/db/2026-12-04-v0.1.0-etl-settings.sql",
 		"../../docs/db/2026-12-04-v0.1.0-vuln-sources-normalized.sql",
 		"../../docs/db/2026-12-05-v0.2.0-affected-products-ecosystem.sql",
+		"../../docs/db/2026-12-05-v0.3.1-search-covering-indexes.sql",
 	}
 	for _, path := range scripts {
 		if _, err := pool.Exec(ctx, docsScriptBody(t, path)); err != nil {

@@ -791,6 +791,17 @@ type RawRecord struct {
 4. 返回每条记录的 `version_match`（exact / range / unknown）与命中的源编号列表。
 5. 默认只返回 `status = 'active'` 的记录；`include_withdrawn=true` 时一并返回 withdrawn / rejected 并在结果里标注状态（C2）。
 
+**结构化检索的实现口径（2026-12-05 性能改造后，与上面的步骤一一对应）**
+
+1. 候选产品：别名表命中（`alias_norm` 精确 + pg_trgm 的 `%` 运算符，阈值 0.3，通过 `SET LOCAL pg_trgm.similarity_threshold` 与代码阈值对齐）；别名表没命中时退回 `affected_products.product`（精确与 trigram 分两条查询，让 planner 分别用上 `idx_affected_product` 与 `idx_affected_product_trgm`）。
+2. 版本判定：**仍然只走 `version.Match`**（不另写一套字符串比较），但判定对象从"几十万行受影响产品"缩小到"去重后的版本元组"——受影响的版本信息分两种形态：精确版本行（`version_exact` 归一后非空，Match 只比精确版本）与区间版本行（`version_exact` 为空，走 `range_kind` + 起止 + `last_affected`）。判定通过的元组按同一个元组键带回 SQL 完成漏洞集合筛选。
+3. 排序与分页：默认 `cvss_v3_score DESC NULLS LAST, published_at DESC NULLS LAST, primary_id ASC`。
+4. **两段式取数**：产品维度且无关键字时，主查询只取排序需要的窄列（`id / primary_id / cvss_v3_score / published_at / status`），再按主键把当前页几十行的宽列（标题/等级/描述）回表补齐——避免为 20 条结果回表几万行漏洞记录。命中集合用 `v.id = ANY(ARRAY(...))` 而不是 JOIN，让 planner 走索引扫描而非 Hash Join + 全表扫。
+5. 漏洞 ID 过滤一律用 uuid 比较（`v.id = ANY($1::uuid[])`），不用 `v.id::text = ANY($1::text[])`——后者在 2.3 万个 ID 时要 65 秒。
+6. 配套的两个覆盖索引（迁移 `0006_search_covering_indexes`）：`idx_affected_product_vuln (product, vendor, vulnerability_id)` 让"候选产品 → 漏洞集合"这一步走 Index Only Scan；`idx_vuln_cover (id) INCLUDE (cvss_v3_score, published_at, primary_id, status)` 让"命中集合 → 排序取前 N"走 Index Only Scan。两者缺一不可。
+
+**实测（2026-12-05，真实库：vulnerabilities 65.7 万行 / affected_products 118 万行，40 个高频产品样本）**：改造前 P50=6.79s P95=7.58s；改造后（加覆盖索引）**P50=37ms P95=263ms**，满足 G2 的 P95 ≤500ms。基准用例见 `internal/search/live_latency_test.go`（`-tags live`）。
+
 **语义检索（可选）**
 
 - 查询文本 = `software_name + version`（或 keyword）→ Embedding REST → pgvector 余弦 top-K（K=50）→ 与结构化结果做加权融合（结构化命中优先，向量结果补充召回）→ 排序。
@@ -957,7 +968,8 @@ ETL_AVD_CRAWL_INTERVAL=24h
 - **R6 CNNVD 数据获取门槛（已消解为已知约束）**：站点接口需前端签名且 XML 包下载需权限，**不做逆向**；改为管理员手工获取官方 XML 包 + CLI 导入。风险转为"管理员拿不到包"——此时国内源数据缺失，但不影响三源主链路。
 - **R7 客户端兼容性**：Claude Desktop 当前版本若仅支持 legacy `initialize`，则 M1 验收中该项记为已知限制，并触发 legacy 兼容层立项评估（D3）。
 - **R8 HNSW 增量写入**：每日同步的写入延迟需 M2 压测，必要时调 `ef_construction`/`m` 或评估 IVFFlat。
-- **R9 中文关键字检索**：pg_trgm 对中文可用但索引较大；v1.0 不引入 zhparser，必要时再评估。
+- **R9 中文关键字检索**：pg_trgm 对中文可用但索引较大；v1.0 不引入 zhparser，必要时再评估。关键字路径的 `similarity(...) >` 谓词无法命中 GIN 表达式索引（实测 25 秒），当前保留计划约定的语义未改，达标依赖后续换策略（见 R15）。
+- **R15 检索延迟依赖索引形态（2026-12-05 实测，已消解）**：结构化检索的 P95 从 7.58 秒降到 263 毫秒靠的是三件事——trigram 谓词从 `similarity() >` 换成 `%`（前者不走 GIN）、漏洞 ID 过滤从 uuid 转文本比较换成 uuid 比较、以及两个覆盖索引（`idx_affected_product_vuln` 与 `idx_vuln_cover`）。**两个覆盖索引缺一不可**（实测：只有前者 P95=468ms，只有后者 P95=750ms，缺两个 P95=833ms）。后果：这两条是硬依赖，后续若调整表结构必须同步这两个索引，否则检索延迟会立刻退化回秒级；迁移 `0006_search_covering_indexes` 因此不能删。关键字（keyword-only）路径不在 PRD 的 500ms 验收线上（PRD 第 295 行只要求 `software_name + version`），其 `similarity() >` 谓词仍是慢路径，后续要改用可命中索引的写法或拆分检索策略。
 - **R10 Passkey 平台差异**：无用户名登录在不同浏览器/平台行为不一致，M1.5-09 实测。
 - **R11 单端口与前端打包**：前端产物随二进制发布，CI 需串好"前端构建 → Go 嵌入 → 二进制"流水线。
 - **R12 外部模型 API 与代理扩大出网面**（D16 / D20）：设置页允许把 Embedding/Rerank 指向外网并配代理，意味着查询文本会离开内网。缓解：令牌 AES-GCM 加密存储、只写不回显、审计只记是否变更、部署文档提示"内网敏感场景请把模型服务指向本地并留空代理"。

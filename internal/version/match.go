@@ -54,6 +54,18 @@ func Normalize(v string) string {
 	return s
 }
 
+// Parseable 判断版本串是否可解析（可用于版本判定）。
+//
+// 判定口径与 Match 内部完全一致：先 Normalize（去空白 + 剥一个前导 v），
+// 再按"非空、无空白、无 *、无独立通配段（x/X/any）、首段为数字"检查。
+//
+// 暴露这个判断是为了让调用方在"查询版本本身就不可解析"时提前知道：
+// 此时 Match 对任何受影响产品都会返回 KindUnknown（不过滤），
+// 调用方据此可以跳过整套版本过滤流程。
+func Parseable(v string) bool {
+	return parseable(Normalize(v))
+}
+
 // Compare 按点分段比较两个版本串：段内能解析为整数则按数值比较，否则按字符串字典序比较；
 // 段数不同时以 0 补齐缺失段后再比较。
 //

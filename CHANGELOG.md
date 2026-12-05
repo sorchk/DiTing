@@ -1,5 +1,26 @@
 # 变更日志
 
+### v0.3.1  2026-12-05
+
+修复结构化检索的延迟：真实数据量下 P95 从 7.58 秒降到 263 毫秒，满足 PRD「纯工程模糊匹配 P95 ≤500ms」的验收线。
+
+1. 添加了什么功能
+   - **检索覆盖索引迁移 `0006_search_covering_indexes`**：`affected_products (product, vendor, vulnerability_id)` 与 `vulnerabilities (id) INCLUDE (cvss_v3_score, published_at, primary_id, status)`。前者让「候选产品 → 命中漏洞集合」这一步走 Index Only Scan，后者让「命中集合 → 按 cvss 排序取前 N」走 Index Only Scan。**两个索引缺一不可**（实测：只有前者 P95=468ms，只有后者 P95=750ms，缺两个 P95=833ms）。对应升级脚本 `docs/db/2026-12-05-v0.3.1-search-covering-indexes.sql`。
+   - **真实数据检索延迟基准**：`internal/search/live_latency_test.go`（`-tags live`），从库里取 40 个高频产品做样本，逐个查询并断言 P95 ≤500ms。
+
+2. 修复了什么问题
+   - 修复检索延迟远超 PRD 验收线的问题：真实库（vulnerabilities 65.7 万行 / affected_products 118 万行）下 40 个高频产品样本实测 **P50=6.79s P95=7.58s MAX=7.64s**，远超 500ms。改造后 **P50=37ms P95=263ms**。根因有四处：
+     - **trigram 谓词不命中 GIN 索引**：`similarity(alias_norm, $1) > 0.3` 这种写法 pg_trgm 的 GIN 索引不支持，每次都退化成全表扫描。改用 `%` 运算符（语义与 `similarity() >` 等价，已实测命中集完全一致），并用 `SET LOCAL pg_trgm.similarity_threshold` 把阈值对齐到代码常量。
+     - **漏洞 ID 过滤把 uuid 转成了文本**：`v.id::text = ANY($1::text[])` 在 2.3 万个 ID 时要 65 秒（文本比较无法用主键索引）；改成 uuid 比较后降到 231 毫秒。
+     - **受影响产品的几十万行被整批拉回应用层**：原实现把候选产品下的所有受影响产品行读进 Go 再做版本判定。改为按「版本元组」去重后判定（精确版本行与区间版本行分开处理），判定结果按同一个元组键带回 SQL 完成筛选——版本判定仍然只走 `version.Match`，没有另写一套字符串比较。
+     - **结果集把宽列一起取回**：为 20 条结果回表几万行漏洞记录。改为两段式取数——主查询只取排序需要的窄列，再按主键把当前页几十行的宽列（标题/等级/描述）回表补齐。
+
+3. 修改或优化了那些东西
+   - `internal/version` 新增导出函数 `Parseable(v string) bool`，口径与 `Match` 内部完全一致；查询版本为空或不可解析时可直接跳过整套版本过滤（此时 `Match` 对任何受影响产品都返回「未知」，不过滤也不误过滤）。
+   - `internal/search` 的 `Get` 改为按 uuid 比较主键，不再用 `id::text` 全表扫。
+   - 关键字（keyword-only）检索的 `similarity(...) >` 谓词保持原语义未改（PRD 第 295 行的 500ms 验收线只针对 `software_name + version` 路径）；这条路径仍是慢路径，已在设计文档 §15.2 记为 R15 待办。
+   - 设计文档 §11 补上结构化检索的实现口径与实测数据，§15.2 补 R15（检索延迟依赖这两个覆盖索引，后续改表结构必须同步迁移 0006）。
+
 ### v0.3.0  2026-12-05
 
 补齐 M1 的前端部分：谛听现在有可用的 Web 界面（登录、漏洞检索、用户管理、个人中心改密），前端以静态产物内嵌进 Go 二进制，部署仍然只有一个可执行文件。
