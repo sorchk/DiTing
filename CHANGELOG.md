@@ -22,6 +22,7 @@
    - 修复工具调用审计只记动作名、查不到耗时的问题。
 
 3. 修改或优化了那些东西
+   - **新增 CI 流水线（M0-05）**：`.github/workflows/ci.yml` 两条主线——后端（gofmt + go vet + 全量单元测试 + 构建）与前端（Radix 依赖检查 + ESLint + 类型检查 + 静态导出构建）。测试用 `pgvector/pgvector:pg16` 服务容器：绝大多数测试要在真实库里跑真实迁移与真实 SQL，缺数据库的 CI 等于什么都没检查；迁移 0007 起还需要 vector 扩展，扩展装在 public，与测试连接的 search_path 一致。
    - `internal/api` 的 `Deps` 增 `Search` 字段：serve 装配时注入带向量客户端的检索服务，REST 与 MCP 共用同一个实例；未注入时退回按连接池构造的纯工程检索（测试与旧路径行为不变）。
    - `internal/search/http.go` 增 `enable_semantic` 查询参数，REST 与 MCP 的入参语义保持一致。
    - 版本号升到 0.4.0（`cmd/diting/serve.go` 的 `appVersion` 与 MCP 兜底版本同步）。

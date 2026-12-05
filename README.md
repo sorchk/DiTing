@@ -92,6 +92,18 @@ make build
 | `diting setup-token [--generate] [--allow-remote]` | 打印初始化令牌；库里没有时可生成一个 |
 | `diting admin reset-password <用户名> [--allow-remote]` | 本机破窗：重置指定用户密码并撤销其会话 |
 
+## 持续集成
+
+`.github/workflows/ci.yml` 定义两条主线，与本地 Makefile 一一对应：
+
+| 任务 | 内容 | 对应本地命令 |
+| --- | --- | --- |
+| 后端 | gofmt + `go vet` + 全量单元测试 + 构建 | `make lint` / `make test` / `make build` |
+| 前端 | Radix 依赖检查 + ESLint + 类型检查 + 静态导出构建 | `cd web && pnpm run check` |
+
+单元测试需要真实 PostgreSQL：绝大多数用例会在独立 schema 里跑真实迁移与真实 SQL。
+CI 用 `pgvector/pgvector:pg16` 服务容器并预装 `vector` 扩展（迁移 0007 起需要）。
+
 ## 目录结构
 
 ```
