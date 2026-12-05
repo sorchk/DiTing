@@ -207,7 +207,7 @@ func (h *Handler) writeInitialize(w http.ResponseWriter, req Request) {
 	}
 	version := h.Deps.ServerVersion
 	if version == "" {
-		version = "0.3.1"
+		version = "0.4.0"
 	}
 
 	w.Header().Set(HeaderSessionID, sid)
@@ -234,13 +234,14 @@ func (h *Handler) writeLegacyToolCall(w http.ResponseWriter, r *http.Request, re
 		return
 	}
 
+	start := time.Now()
 	res, rpcErr := executeTool(r.Context(), name, args, h.Deps)
 	if rpcErr != nil {
 		writeJSON(w, http.StatusOK, &Response{JSONRPC: "2.0", ID: req.ID, Error: rpcErr})
 		return
 	}
 
-	h.audit(r.Context(), info, req)
+	h.audit(r.Context(), info, req, start)
 
 	result := map[string]any{}
 	text := res.Text

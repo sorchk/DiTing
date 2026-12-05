@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -81,6 +82,13 @@ type AuditEvent struct {
 	Action     string
 	Detail     string
 	IP         string
+	// Duration 是本次工具调用的耗时（M2 验收要求审计可查耗时）。
+	Duration time.Duration
+	// ResultCount 是本次工具返回的条目数（get_vulnerability 记 1 或 0）。
+	ResultCount int
+	// Degraded / DegradedReason 记录本次调用的降级情况。
+	Degraded       bool
+	DegradedReason string
 }
 
 // AuditSink 记录审计事件。internal/audit.Recorder 满足该接口。
@@ -168,7 +176,7 @@ func discoverResponse(id json.RawMessage, deps Deps) *Response {
 	}
 	version := deps.ServerVersion
 	if version == "" {
-		version = "0.3.1"
+		version = "0.4.0"
 	}
 	return &Response{
 		JSONRPC: "2.0",
@@ -180,7 +188,7 @@ func discoverResponse(id json.RawMessage, deps Deps) *Response {
 			"capabilities":      map[string]any{"tools": map[string]any{"listChanged": false}},
 			"serverInfo":        ServerMeta(name, version),
 			MetaServerInfo:      ServerMeta(name, version),
-			"_meta":             mergeMeta(map[string]any{}, deps),
+			"_meta":             mergeMetaEnhancement(map[string]any{}, deps, nil),
 		},
 	}
 }
@@ -193,7 +201,7 @@ func toolsListResponse(id json.RawMessage, deps Deps) *Response {
 		Result: map[string]any{
 			"resultType": "complete",
 			"tools":      toolDefinitions(),
-			"_meta":      mergeMeta(map[string]any{}, deps),
+			"_meta":      mergeMetaEnhancement(map[string]any{}, deps, nil),
 		},
 	}
 }
@@ -210,6 +218,20 @@ type toolResult struct {
 	IsError bool
 	// Text 覆盖默认的文本内容（默认取 Payload 的 JSON）；仅 IsError 时用。
 	Text string
+	// Enhancement 是本次调用的检索增强状态，用于回填 _meta（M2-05）。
+	//
+	// 为 nil 时按「未生效增强」上报，与 M1 行为一致。
+	Enhancement *EnhancementState
+}
+
+// EnhancementState 是一次工具调用后的增强状态（§8.3 的 _meta 三个键）。
+type EnhancementState struct {
+	// Status 取值 none / embedding / embedding_rerank。
+	Status string
+	// Degraded 表示是否处于降级状态。
+	Degraded bool
+	// Reason 是降级原因（未降级时为空串）。
+	Reason string
 }
 
 // executeTool 执行一次工具调用。返回的 RPCError 非 nil 表示协议级错误
@@ -228,7 +250,14 @@ func executeTool(ctx context.Context, name string, args map[string]any, deps Dep
 		if err != nil {
 			return toolResult{}, &RPCError{Code: CodeInternal, Message: fmt.Sprintf("检索失败：%v", err)}
 		}
-		return toolResult{Payload: res}, nil
+		return toolResult{
+			Payload: res,
+			Enhancement: &EnhancementState{
+				Status:   res.EnhancementStatus,
+				Degraded: res.Degraded,
+				Reason:   res.DegradedReason,
+			},
+		}, nil
 
 	case ToolGetVulnerability:
 		id, err := stringArg(args, "id")
@@ -270,7 +299,7 @@ func toolsCallResponse(ctx context.Context, req Request, deps Deps) (*Response, 
 
 	result := map[string]any{
 		"resultType": "complete",
-		"_meta":      mergeMeta(map[string]any{}, deps),
+		"_meta":      mergeMetaEnhancement(map[string]any{}, deps, res.Enhancement),
 	}
 	text := res.Text
 	if res.Payload != nil {
@@ -293,8 +322,11 @@ func toolsCallResponse(ctx context.Context, req Request, deps Deps) (*Response, 
 	return &Response{JSONRPC: "2.0", ID: req.ID, Result: result}, nil
 }
 
-// mergeMeta 合并服务端元数据与增强状态元数据。
-func mergeMeta(base map[string]any, deps Deps) map[string]any {
+// mergeMetaEnhancement 合并服务端元数据与增强状态元数据。
+//
+// state 为 nil 时按「未生效增强」上报（discover / tools/list 与 M1 行为一致）；
+// tools/call 传入本次检索的真实增强状态（M2-05）。
+func mergeMetaEnhancement(base map[string]any, deps Deps, state *EnhancementState) map[string]any {
 	if base == nil {
 		base = map[string]any{}
 	}
@@ -304,12 +336,21 @@ func mergeMeta(base map[string]any, deps Deps) map[string]any {
 	}
 	version := deps.ServerVersion
 	if version == "" {
-		version = "0.3.1"
+		version = "0.4.0"
 	}
 	base[MetaServerInfo] = ServerMeta(name, version)
 	// 回显协商后的协议版本，客户端可直接确认双方版本一致。
 	base[MetaProtocolVersion] = ProtocolVersion
-	for k, v := range EnhancementMeta("none", false, "") {
+
+	status, degraded, reason := "none", false, ""
+	if state != nil {
+		if state.Status != "" {
+			status = state.Status
+		}
+		degraded = state.Degraded
+		reason = state.Reason
+	}
+	for k, v := range EnhancementMeta(status, degraded, reason) {
 		base[k] = v
 	}
 	return base

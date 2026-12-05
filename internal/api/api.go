@@ -17,6 +17,7 @@ import (
 	"github.com/diting/diting/internal/audit"
 	"github.com/diting/diting/internal/auth"
 	"github.com/diting/diting/internal/config"
+	"github.com/diting/diting/internal/search"
 )
 
 // 会话 Cookie 名称。
@@ -70,6 +71,11 @@ type Deps struct {
 	// 用户的情况下生成一个令牌存进 system_settings 并打印到日志，
 	// 之后可用 diting setup-token 再次打印。为 nil 时只认环境变量。
 	BootstrapToken func(ctx context.Context) string
+	// Search 是漏洞检索服务（可为 nil）。
+	//
+	// 为 nil 时 handlers 用 Pool 现场构造纯工程检索服务（M1 口径）；
+	// serve 装配时传入带向量客户端的实例，语义检索（M2）才会生效。
+	Search *search.Service
 	// MCPHandler 是 MCP 端点处理器（可为 nil）。
 	//
 	// MCP 走独立端点 POST /mcp，不在 REST 前缀内；
@@ -118,6 +124,10 @@ func NewRouter(deps Deps) *gin.Engine {
 
 	// 漏洞检索接口复用 internal/search 服务（Task 12）。
 	v1.POST("/vulnerabilities/search", s.requireAuth(), s.mustChangePasswordGuard(), s.handleSearch)
+
+	// 运维接口（M2-02 / §9）：向量回填进度。只读，仅 admin。
+	ops := v1.Group("/etl", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin())
+	ops.GET("/backfill", s.handleBackfillProgress)
 
 	return r
 }

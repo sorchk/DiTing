@@ -161,7 +161,7 @@ func searchQueryFromArgs(args map[string]any) (search.Query, error) {
 	if q.IncludeWithdrawn, err = optBool(args, "include_withdrawn"); err != nil {
 		return q, err
 	}
-	if _, err = optBool(args, "enable_semantic"); err != nil {
+	if q.EnableSemantic, err = optBool(args, "enable_semantic"); err != nil {
 		return q, err
 	}
 	if _, err = optBool(args, "enable_rerank"); err != nil {

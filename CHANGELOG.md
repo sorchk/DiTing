@@ -1,5 +1,32 @@
 # 变更日志
 
+### v0.4.0  2026-12-06
+
+补齐 M2 的向量能力：库里有向量列与 HNSW 索引、有可消费的向量队列与回填命令、检索能在纯工程结果上叠加语义召回，并在任何一环不可用时自动降级并显式标记原因。
+
+1. 添加了什么功能
+   - **向量列与维度迁移 `0007_embedding_vectors`**：`vulnerabilities` 增 `embedding vector(1024)` / `embedding_model` / `embedded_at` 三列，建 HNSW 索引 `idx_vuln_embedding`（`vector_cosine_ops`，m=16 / ef_construction=64），并新增 `embedding_meta` 表记录维度与模型口径（启动校验与换维度操作都以它为准）。对应升级脚本 `docs/db/2026-12-05-v0.4.0-embedding-vectors.sql`。另建 `idx_vuln_embedded_at` 支撑回填进度统计。
+   - **Embedding 客户端 `internal/embedding`**：OpenAI 兼容 `POST {base}/v1/embeddings`，Bearer 认证、按 `index` 还原输入顺序、逐条校验维度，超时与 HTTP 错误分别归类（`ErrTimeout` / `ErrDimensionMismatch` / 服务端错误原文透出）。地址与模型缺失时返回 `ErrNotConfigured`，不 panic。
+   - **向量待办 worker `internal/vector`**：按 `SELECT ... FOR UPDATE SKIP LOCKED` 取批（默认 32 条）、批量送向量服务、逐条写回；失败重试上限 3 次后标记 `failed` 并记录原因，不阻塞同批其他记录；整批失败统一回队而不是逐条放大故障。
+   - **向量回填命令 `diting embedding backfill`**：先把 `embedded_at IS NULL` 的漏洞补进待办队列（可重入，已算过的不重复排队），再按 `--batch` / `--workers` / `--limit` 消费，实时打印吞吐；支持 `Ctrl-C` 中断后继续。
+   - **运维接口 `GET /api/v1/etl/backfill`**（仅 admin）：返回 `total / pending / processing / done / failed / embedded / model / dim / ready`，`ready` 即「pending 与 processing 均为 0」（D19 的发布前检查口径）。
+   - **语义检索与融合（M2-03）**：`search.Query` 增 `EnableSemantic`，`search.Service` 增 `NewWithEmbedder`。查询文本取 `software_name + version`（或 keyword），走 pgvector `<=>` 余弦 top-50 召回；融合口径是**结构化命中优先、向量结果补充召回**——补充项追加到当页尾部且 `version_match` 标 `unknown`（没有经过版本判定就不声称命中）。
+   - **降级标记（M2-04）**：未配置向量服务 → `embedding_not_configured`；服务异常 → `embedding_unavailable`；超时 → `embedding_timeout`；`embedding_jobs` 里还有 pending/processing（首次全量回填未完成）→ `embedding_rebuilding`。四种情况都只降级、不报错，结构化结果照常返回；`enhancement_status` 在语义生效时为 `embedding`。
+   - **MCP 工具完整实现（M2-05）**：`search_vulnerabilities` 的 `enable_semantic` 真正生效（此前只校验不使用）；`tools/call` 的 `_meta` 回填本次检索的真实增强状态（`com.diting/enhancement-status` / `degraded` / `degraded-reason`），不再固定 `none`；工具调用审计补上 `duration_ms` 与结果数，满足「可查到令牌与耗时」。
+   - **前端检索页（M2-08）**：查询面板增加「语义检索」开关，随请求传 `enable_semantic`；增强状态与降级原因沿用既有徽标与横幅展示。
+
+2. 修复了什么问题
+   - 修复 MCP 工具入参 `enable_semantic` / `enable_rerank` 解析后即被丢弃、语义检索开关形同虚设的问题。
+   - 修复 MCP `_meta` 的增强状态被硬编码成 `none`、调用方永远看不到真实降级原因的问题。
+   - 修复工具调用审计只记动作名、查不到耗时的问题。
+
+3. 修改或优化了那些东西
+   - `internal/api` 的 `Deps` 增 `Search` 字段：serve 装配时注入带向量客户端的检索服务，REST 与 MCP 共用同一个实例；未注入时退回按连接池构造的纯工程检索（测试与旧路径行为不变）。
+   - `internal/search/http.go` 增 `enable_semantic` 查询参数，REST 与 MCP 的入参语义保持一致。
+   - 版本号升到 0.4.0（`cmd/diting/serve.go` 的 `appVersion` 与 MCP 兜底版本同步）。
+   - README 更新能力概览、命令表与目录说明；新增迁移已应用到远程库 `public`（`diting migrate --allow-remote` 应用 1 个迁移）。
+   - 实测：真实库 68 万条漏洞、`bge-m3`（1024 维），小批量回填 8 条约 3 秒、失败 0；`vector_dims(embedding)` = 1024，任务状态正确转为 `done`。全量回填按 ≥20 条/秒目标线折算约 9.5 小时起步，需另行执行。
+
 ### v0.3.1  2026-12-05
 
 修复结构化检索的延迟：真实数据量下 P95 从 7.58 秒降到 263 毫秒，满足 PRD「纯工程模糊匹配 P95 ≤500ms」的验收线。

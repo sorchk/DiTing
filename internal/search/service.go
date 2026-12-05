@@ -83,6 +83,11 @@ type Query struct {
 	PageSize int
 	// IncludeWithdrawn 为真时同时返回 withdrawn / rejected 记录。
 	IncludeWithdrawn bool
+	// EnableSemantic 为真时在结构化结果之上叠加语义召回（M2-03）。
+	//
+	// 未配置向量服务、服务不可用或回填未完成时不会失败，
+	// 而是回退纯工程结果并在 Result 上标记 degraded / degraded_reason（M2-04）。
+	EnableSemantic bool
 }
 
 // Item 是一条检索结果。
@@ -115,11 +120,20 @@ type Result struct {
 // Service 结构化检索服务。
 type Service struct {
 	pool *pgxpool.Pool
+	// embedder 为 nil 表示未配置语义检索（纯工程模式，M1 口径）。
+	embedder Embedder
 }
 
-// New 构造检索服务。
+// New 构造纯工程检索服务（无语义检索）。
 func New(pool *pgxpool.Pool) *Service {
 	return &Service{pool: pool}
+}
+
+// NewWithEmbedder 构造带语义检索的检索服务（M2）。
+//
+// embedder 为 nil 时等价于 New(pool)：语义检索一律降级为 embedding_not_configured。
+func NewWithEmbedder(pool *pgxpool.Pool, embedder Embedder) *Service {
+	return &Service{pool: pool, embedder: embedder}
 }
 
 // Search 执行一次结构化检索。
@@ -322,15 +336,22 @@ func (s *Service) Search(ctx context.Context, q Query) (Result, error) {
 		}
 	}
 
-	return Result{
+	res := Result{
 		Items:             items,
 		Total:             total,
 		Page:              page,
 		PageSize:          pageSize,
-		EnhancementStatus: "none",
+		EnhancementStatus: EnhancementNone,
 		Degraded:          false,
 		DegradedReason:    "",
-	}, nil
+	}
+
+	// 语义增强（M2-03 / M2-04）：只在调用方显式开启时生效；
+	// 任何失败都只降级、不报错——纯工程结果永远可用。
+	if q.EnableSemantic {
+		s.applySemanticEnhancement(ctx, q, &res)
+	}
+	return res, nil
 }
 
 // Get 按主键或规范 ID 查询单条漏洞。

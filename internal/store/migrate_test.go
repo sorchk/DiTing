@@ -253,9 +253,13 @@ func TestMigrate_CheckConstraints(t *testing.T) {
 	}
 }
 
-// TestMigrate_NoVectorColumnYet 断言 M1 尚未建向量三列：
-// embedding / embedding_model / embedded_at 由 M2 迁移按 EMBEDDING_DIM 建立（§6.6）。
-func TestMigrate_NoVectorColumnYet(t *testing.T) {
+// TestMigrate_VectorColumns 断言 M2 迁移（0007）建出了向量三列与维度记录（§6.6）。
+//
+// 这三列在 M1 里刻意不建（维度由 EMBEDDING_DIM 决定，M1 定不下来），
+// 由 0007_embedding_vectors 补齐；维度 1024 与部署所用 bge-m3 一致。
+func TestMigrate_VectorColumns(t *testing.T) {
+	testsupport.RequireVector(t)
+
 	pool := testsupport.NewTestDB(t)
 	ctx := context.Background()
 
@@ -265,9 +269,40 @@ func TestMigrate_NoVectorColumnYet(t *testing.T) {
 
 	cols := columnNames(t, pool, "vulnerabilities")
 	for _, c := range []string{"embedding", "embedding_model", "embedded_at"} {
-		if cols[c] {
-			t.Errorf("vulnerabilities 不应存在列 %s（该列属于 M2 迁移）", c)
+		if !cols[c] {
+			t.Errorf("vulnerabilities 缺少 M2 向量列 %s", c)
 		}
+	}
+
+	var typ string
+	if err := pool.QueryRow(ctx, `
+		SELECT format_type(a.atttypid, a.atttypmod)
+		  FROM pg_attribute a
+		  JOIN pg_class c ON c.oid = a.attrelid
+		 WHERE c.relname = 'vulnerabilities' AND a.attname = 'embedding'`).Scan(&typ); err != nil {
+		t.Fatalf("查询 embedding 列类型失败：%v", err)
+	}
+	if typ != "vector(1024)" {
+		t.Errorf("embedding 列类型应为 vector(1024)，实际 %s", typ)
+	}
+
+	// HNSW 索引必须存在，否则语义检索退化成全表扫描（§6.6）。
+	var indexDef string
+	if err := pool.QueryRow(ctx,
+		`SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_vuln_embedding'`).Scan(&indexDef); err != nil {
+		t.Fatalf("查询 idx_vuln_embedding 失败：%v", err)
+	}
+	if !strings.Contains(indexDef, "hnsw") || !strings.Contains(indexDef, "vector_cosine_ops") {
+		t.Errorf("idx_vuln_embedding 不是 HNSW 余弦索引：%s", indexDef)
+	}
+
+	// 维度记录：启动校验（§6.6）与换维度操作（M2-09）都依赖它。
+	var dim string
+	if err := pool.QueryRow(ctx, `SELECT value FROM embedding_meta WHERE key = 'dim'`).Scan(&dim); err != nil {
+		t.Fatalf("读取 embedding_meta.dim 失败：%v", err)
+	}
+	if dim != "1024" {
+		t.Errorf("embedding_meta.dim 应为 1024，实际 %s", dim)
 	}
 }
 
@@ -810,6 +845,7 @@ func TestDocsDbScripts_MatchMigrations(t *testing.T) {
 		"../../docs/db/2026-12-04-v0.1.0-vuln-sources-normalized.sql",
 		"../../docs/db/2026-12-05-v0.2.0-affected-products-ecosystem.sql",
 		"../../docs/db/2026-12-05-v0.3.1-search-covering-indexes.sql",
+		"../../docs/db/2026-12-05-v0.4.0-embedding-vectors.sql",
 	}
 	for _, path := range scripts {
 		body := docsScriptBody(t, path)
@@ -909,6 +945,7 @@ func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
 		"../../docs/db/2026-12-04-v0.1.0-vuln-sources-normalized.sql",
 		"../../docs/db/2026-12-05-v0.2.0-affected-products-ecosystem.sql",
 		"../../docs/db/2026-12-05-v0.3.1-search-covering-indexes.sql",
+		"../../docs/db/2026-12-05-v0.4.0-embedding-vectors.sql",
 	}
 	for _, path := range scripts {
 		if _, err := pool.Exec(ctx, docsScriptBody(t, path)); err != nil {

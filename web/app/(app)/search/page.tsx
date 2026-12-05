@@ -4,7 +4,7 @@
 //
 // 数据来源：POST /api/v1/vulnerabilities/search（internal/api/handlers_search.go），
 // 请求字段与 internal/search.Query 一致：software_name / version / keyword /
-// sort / page / page_size / include_withdrawn。
+// sort / page / page_size / include_withdrawn / enable_semantic。
 
 import { useCallback, useState } from "react";
 import { AlertTriangle, Loader2, RotateCcw, Search as SearchIcon } from "lucide-react";
@@ -77,6 +77,8 @@ interface SearchForm {
   sort: string;
   pageSize: string;
   includeWithdrawn: boolean;
+  /** 是否开启语义检索（M2-08）：未配置向量服务时后端降级为纯工程结果。 */
+  enableSemantic: boolean;
 }
 
 /** 初始表单状态。 */
@@ -87,6 +89,7 @@ const INITIAL_FORM: SearchForm = {
   sort: "cvss",
   pageSize: "20",
   includeWithdrawn: false,
+  enableSemantic: false,
 };
 
 /** 检索页主体。 */
@@ -109,6 +112,7 @@ function SearchWorkbench() {
           page: nextPage,
           page_size: Number(nextForm.pageSize),
           include_withdrawn: nextForm.includeWithdrawn,
+          enable_semantic: nextForm.enableSemantic,
         };
         const response = await apiPost<SearchResponse>("/vulnerabilities/search", payload);
         setResult(response);
@@ -260,6 +264,21 @@ function SearchWorkbench() {
                     onClick={() => setForm({ ...form, includeWithdrawn: !form.includeWithdrawn })}
                   >
                     {form.includeWithdrawn ? "包含已撤回" : "仅有效漏洞"}
+                  </Button>
+                </div>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="enable-semantic">语义检索</Label>
+                <div className="flex h-8 items-center">
+                  <Button
+                    type="button"
+                    id="enable-semantic"
+                    variant={form.enableSemantic ? "secondary" : "outline"}
+                    size="sm"
+                    onClick={() => setForm({ ...form, enableSemantic: !form.enableSemantic })}
+                    title="语义检索用向量召回补充纯工程结果；未配置向量服务时后端会自动降级并标记原因"
+                  >
+                    {form.enableSemantic ? "已开启" : "未开启"}
                   </Button>
                 </div>
               </div>

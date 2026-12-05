@@ -29,7 +29,7 @@ import (
 )
 
 // appVersion 是对外声明��服务版本（MCP serverInfo 与启动横幅共用）。
-const appVersion = "0.3.1"
+const appVersion = "0.4.0"
 
 // runServe 启动 HTTP 服务：REST + MCP 同一个端口，外加进程内 ETL 调度器。
 func runServe(allowRemote bool) error {
@@ -83,7 +83,11 @@ func runServe(allowRemote bool) error {
 
 	recorder := audit.New(pool)
 	sessions := auth.NewSessionManager(pool, cfg.SessionTTL)
-	searchSvc := search.New(pool)
+
+	// 语义检索（M2-03）：按当前设置构造向量客户端。
+	// 未配置、构造失败都不拦启动——检索自动降级为纯工程模式并标记 degraded（M2-04）。
+	embedClient := newEmbedder(ctx, cfg, settingsSvc)
+	searchSvc := search.NewWithEmbedder(pool, embedClient)
 
 	mcpHandler := mcp.NewHandler(mcp.Deps{
 		Search:         searchSvc,
@@ -99,6 +103,8 @@ func runServe(allowRemote bool) error {
 		Cfg:      cfg,
 		Sessions: sessions,
 		Audit:    recorder,
+		// 带向量客户端的检索服务：REST 与 MCP 共用同一个实例（§9「与工具共用 service」）。
+		Search: searchSvc,
 		// /setup 在 SETUP_TOKEN 未配置时要能读到系统设置里的令牌。
 		BootstrapToken: func(ctx context.Context) string {
 			token, _ := loadSetupToken(ctx, pool)
