@@ -1624,3 +1624,61 @@ func docsScriptBody(t *testing.T, path string) string {
 	}
 	return strings.Join(lines[1:], "\n")
 }
+
+// stripSQLCommentsAndBlanks 去掉 SQL 里的空行与整行注释，只保留可执行语句，
+// 用于比较两个 SQL 文件的「实际内容」是否一致。
+func stripSQLCommentsAndBlanks(s string) string {
+	var out []string
+	for _, line := range strings.Split(s, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "--") {
+			continue
+		}
+		out = append(out, trimmed)
+	}
+	return strings.Join(out, "\n")
+}
+
+// TestDocsScript_MatchesMigrationVerbatim 断言 docs/db 升级脚本与 Go 迁移文件
+// **逐字一致**（去掉空行与整行注释后比较）。
+//
+// 背景：TestDocsDbScripts_MatchMigrations 只比对列 / 约束 / 索引这类**结构**，
+// 看不出数据搬迁逻辑的漂移（例：把 docs 脚本里的 sign_count 改成 sign_count + 0
+// 结构不变，但搬迁出来的值就错了）。AGENTS.md §4 要求两处 DDL 一致，这里补上
+// 内容级看守。
+func TestDocsScript_MatchesMigrationVerbatim(t *testing.T) {
+	const migrationPath = "migrations/0006_single_user_settings.sql"
+	const docsPath = "../../docs/db/2026-12-05-v0.4.0-single-user-settings.sql"
+
+	migrationRaw, err := os.ReadFile(migrationPath)
+	if err != nil {
+		t.Fatalf("读取迁移文件 %s 失败：%v", migrationPath, err)
+	}
+
+	// docsScriptBody 会校验首行是 SET search_path 并去掉首行。
+	docsBody := docsScriptBody(t, docsPath)
+
+	got := stripSQLCommentsAndBlanks(docsBody)
+	want := stripSQLCommentsAndBlanks(string(migrationRaw))
+	if got != want {
+		t.Errorf("升级脚本 %s 与迁移 %s 内容不一致（去掉空行与注释后）\n--- 迁移 ---\n%s\n--- 升级脚本 ---\n%s",
+			docsPath, migrationPath, want, got)
+	}
+}
+
+// TestMigration_NoPublicQualifiedNames 断言迁移文件里不出现 public. 限定名。
+//
+// 背景：守卫写成 to_regclass('public.users') 而搬迁语句写 FROM users 时，
+// 两者口径不一致 —— 测试 schema 的 search_path 含 public，限定名会与搬迁语句
+// 指向不同的表。testsupport 的约定也是「一律用不带 schema 前缀的表名」。
+func TestMigration_NoPublicQualifiedNames(t *testing.T) {
+	const migrationPath = "migrations/0006_single_user_settings.sql"
+
+	raw, err := os.ReadFile(migrationPath)
+	if err != nil {
+		t.Fatalf("读取迁移文件 %s 失败：%v", migrationPath, err)
+	}
+	if body := stripSQLCommentsAndBlanks(string(raw)); strings.Contains(body, "public.") {
+		t.Errorf("迁移 %s 不应使用 public. 限定名（守卫与搬迁语句必须同口径）", migrationPath)
+	}
+}

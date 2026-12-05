@@ -36,6 +36,10 @@ WHERE name = '';
 --    取「第一个 admin」，没有 admin 时取最早创建的用户，保证不丢凭据。
 --    凭据按 user_id 过滤：别的用户的 passkey / 恢复码不能挂到系统账号下。
 --    搬迁在同一个 DO 块里完成，选人逻辑只有一份。
+--    守卫用非限定名 to_regclass('users')：迁移由 `diting migrate` 在应用库上执行，
+--    search_path 指向应用 schema，能命中的就是本库的表；测试库同理（测试 schema
+--    自身带 users 表）。**不要写成 public. 限定名**——测试 schema 的 search_path
+--    含 public，限定名会与搬迁语句口径不一致，且违反 testsupport 的约定。
 DO $$
 DECLARE
     v_user RECORD;
@@ -102,8 +106,9 @@ BEGIN
                 'sign_count', p.sign_count,
                 'transports', to_jsonb(p.transports),
                 'name', p.name,
-                'created_at', p.created_at::text,
-                'last_used_at', p.last_used_at::text
+                'created_at', to_char(p.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+                'last_used_at', CASE WHEN p.last_used_at IS NULL THEN 'null'::jsonb
+                                     ELSE to_jsonb(to_char(p.last_used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')) END
             ) ORDER BY p.created_at) FROM user_passkeys p WHERE p.user_id = v_user.id), '[]'::jsonb),
             'json', 'auth', FALSE, TRUE, 120)
         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
@@ -117,8 +122,9 @@ BEGIN
         VALUES ('auth.recovery_codes', 'auth.recovery_codes',
             COALESCE((SELECT jsonb_agg(jsonb_build_object(
                 'code_hash', r.code_hash,
-                'created_at', r.created_at::text,
-                'used_at', r.used_at::text
+                'created_at', to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+                'used_at', CASE WHEN r.used_at IS NULL THEN 'null'::jsonb
+                               ELSE to_jsonb(to_char(r.used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')) END
             ) ORDER BY r.created_at) FROM user_recovery_codes r WHERE r.user_id = v_user.id), '[]'::jsonb),
             'json', 'auth', FALSE, TRUE, 130)
         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
