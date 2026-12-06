@@ -180,7 +180,7 @@ func discoverResponse(id json.RawMessage, deps Deps) *Response {
 	}
 	version := deps.ServerVersion
 	if version == "" {
-		version = "0.5.0"
+		version = "0.6.0"
 	}
 	return &Response{
 		JSONRPC: "2.0",
@@ -340,7 +340,7 @@ func mergeMetaEnhancement(base map[string]any, deps Deps, state *EnhancementStat
 	}
 	version := deps.ServerVersion
 	if version == "" {
-		version = "0.5.0"
+		version = "0.6.0"
 	}
 	base[MetaServerInfo] = ServerMeta(name, version)
 	// 回显协商后的协议版本，客户端可直接确认双方版本一致。

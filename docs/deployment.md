@@ -183,9 +183,9 @@ cd /opt/diting && set -a && . ./.env && set +a
 
 令牌来源优先级：环境变量 `SETUP_TOKEN` > 系统设置里保存的令牌（`serve` 首启自动生成）。
 
-### 步骤 5：创建首个管理员
+### 步骤 5：初始化系统唯一账号
 
-初始化只在 `users` 表为空时可用：
+单用户模式下系统只有一个身份、显示名默认 **DiTing**，初始化只需设定密码（可同时指定显示名）：
 
 ```bash
 curl -sS -X POST http://127.0.0.1:9191/api/v1/setup \
@@ -193,13 +193,14 @@ curl -sS -X POST http://127.0.0.1:9191/api/v1/setup \
   -H 'X-DiTing-Request: 1' \
   -H "Origin: $PUBLIC_ORIGIN" \
   -H "X-Setup-Token: $TOKEN" \
-  -d '{"username":"admin","password":"<强密码>","display_name":"管理员"}'
+  -d '{"password":"<强密码>","display_name":"DiTing"}'
 ```
 
 - 令牌也可以放请求体的 `bootstrap_token` 字段。
 - `POST` 也在 CSRF 守卫范围内：**必须带 `X-DiTing-Request: 1` 头，且 `Origin`（或 `Referer`）等于 `PUBLIC_ORIGIN`**，否则返回 403。
-- 用户名/密码规则由服务端校验；密码用 Argon2id 存储。
+- 密码规则由服务端校验（至少 8 位），用 Argon2id 存储；显示名留空则用 **DiTing**。
 - 初始化令牌错误 → `403 invalid_setup_token`；系统已初始化 → `409 setup_done`。
+- 也可以在浏览器打开 `/setup` 页面完成同一件事。
 
 ### 步骤 6：启动服务
 
@@ -331,10 +332,10 @@ Go 进程只监听一个端口（默认 9191）。反代对外的端口（80/443
 
 | 手段 | 命令 | 作用 |
 | --- | --- | --- |
-| 打印初始化令牌 | `diting setup-token [--generate] [--allow-remote]` | 重新拿到初始化令牌（用于重新初始化或换管理员）。 |
-| 重置密码 | `diting admin reset-password <用户名> [--allow-remote]` | 本机破窗：重置指定用户密码，**并撤销其全部会话与未消费的 challenge**。新密码只显示一次。 |
+| 打印初始化令牌 | `diting setup-token [--generate] [--allow-remote]` | 重新拿到初始化令牌（用于重新初始化或重新设定密码）。 |
+| 重置密码 | `diting admin reset-password [--allow-remote]` | 本机破窗：重置系统唯一用户的密码，**并撤销其全部会话与未消费的 challenge**。新密码只显示一次。 |
 
-审计要点：这两条命令都会在库里留下痕迹——`reset-password` 写 `user.reset_password` 审计事件；`setup-token --generate` 写设置变更事件。
+审计要点：这两条命令都会在库里留下痕迹——`reset-password` 写 `user.reset_password` 审计事件（单用户模式下审计里的用户名固定为 DiTing）；`setup-token --generate` 写设置变更事件。
 
 ---
 
@@ -389,25 +390,23 @@ MCP 授权规范对 HTTP 传输是 **SHOULD** 遵循 OAuth 2.1 + RFC9728 元数�
 
 ## 9. 二次因子与恢复流程（当前状态）
 
-**现状说明（不要按 PRD 的「二次因子已完成」来预期）**：
-
 | 能力 | 状态 |
 | --- | --- |
 | 密码登录（Argon2id）、会话、限流 | ✅ 已上线 |
-| 管理员自助改密 | ✅ 已上线（`POST /api/v1/profile/password`） |
-| 管理员重置他人密码（临时密码一次显示 + 强制改密） | ✅ 已上线 |
-| TOTP 二步验证 + 恢复码 | ✅ 已上线（M1.5-01） |
-| 二次因子登录流程（challenge 表） | ✅ 已上线（M1.5-05） |
-| 个人中心 API 与界面 | ✅ 已上线（M1.5-06 / M1.5-07） |
-| Passkey 注册 / 验证 / 无用户名登录 | ⏳ **未实现**（M1.5-02～04） |
+| 自助改密 | ✅ 已上线（`POST /api/v1/profile/password`） |
+| 重置系统唯一用户的密码（临时密码一次显示 + 强制改密） | ✅ 已上线 |
+| TOTP 二步验证 + 恢复码 | ✅ 已上线（v0.6.0） |
+| 二次因子登录流程（challenge 表） | ✅ 已上线（v0.6.0） |
+| 个人中心 API 与界面 | ✅ 已上线（v0.6.0） |
+| Passkey 注册 / 验证 / 免密登录 | ⏳ **未实现** |
 
-数据库表（`auth_challenges` / `user_passkeys` / `user_recovery_codes`）在迁移 0001 建好，其中 `auth_challenges` 与 `user_recovery_codes` 已有业务逻辑在用，`user_passkeys` 仍然空着（等 Passkey）。
+单用户模式下没有 `users` / `user_passkeys` / `user_recovery_codes` 三张表（迁移 `0008_drop_users` 已删除）：认证状态统一存 `system_settings` 的 `auth.*` 键——`auth.otp_enabled`（是否启用动态口令）、`auth.otp_secret`（加密存放的 TOTP 密钥）、`auth.otp_confirmed_at`（确认时间）、`auth.recovery_codes`（恢复码摘要 JSON 数组）、`auth.passkeys`（Passkey 凭证 JSON 数组，预留）。登录用的 challenge 仍存在 `auth_challenges` 表里，但该表已无 `user_id` 列。
 
 因此当前的口径是：
 
 - **密码是主因子**；账号可以在个人中心自助启用 TOTP 动态口令，也可以不启用。
 - 启用 TOTP 后：登录需要「密码 + 动态口令或恢复码」；改密码、重新生成恢复码同样要过一次第二因子。
-- 恢复码一次性使用，只在启用/重新生成时展示一次；全部用尽后只能由管理员用 `diting admin reset-password` 破窗。
+- 恢复码一次性使用，只在启用/重新生成时展示一次；全部用尽后只能用 `diting admin reset-password` 破窗。
 - 破窗手段仍然是 §7 的 `diting admin reset-password`——启用二次因子不会关掉它。
 - Passkey 尚未上线，不要向用户承诺「可以用 Passkey 登录」。
 
@@ -685,7 +684,7 @@ curl -sS http://127.0.0.1:9191/healthz
 - [ ] `PUBLIC_ORIGIN` / `WEBAUTHN_RP_ORIGIN` / `WEBAUTHN_RP_ID` 三者一致且是域名不是 IP
 - [ ] TLS 已启用且 `SESSION_COOKIE_SECURE=true`
 - [ ] 初始化令牌已从 `.env` 移除或改成强随机值
-- [ ] 首个管理员密码已改过；演示账号已删除
+- [ ] 系统唯一账号的密码已改过
 - [ ] MCP 令牌按用途命名，明文已保存到客户端配置（**明文无法再查**）
 - [ ] 反代未信任任何 `X-Forwarded-For`（服务端也不信任）
 - [ ] 数据库账号权限最小化；`vector` 扩展由超级用户安装
