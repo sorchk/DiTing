@@ -1,5 +1,10 @@
 # 单用户模式与通用 KV 存储（system_settings）实施计划
 
+> **实施后记（2026-12-06）**：本计划已全部实施完成（T1–T9）。随后与 `feat/m1-backend`（M1.5 设置管理 / M2 向量能力 / M3 ETL·审计·合规导出）合并，合并带来的语义调整与最终口径记录在设计文档
+> `docs/superpowers/specs/2026-12-05-diting-single-user-kv-design.md` §15（版本号由 v0.4.0 顺延为 **v0.5.0**；设置目录与设置接口与 M1.5 合并；`requireAdmin` 单用户下恒放行；审计查询改按 `username`；`mcp_tokens.created_by` / `export_templates.created_by` 外键列随 0008 迁移删除）。
+> 计划正文保留原始任务编号与文件名（迁移 `0007_single_user_settings` / `0008_drop_users`，脚本 `2026-12-05-v0.4.0-*`）作为实施记录。
+
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use subagent-driven-development (recommended) or executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 把谛听从多用户改为单用户（唯一显示名 `DiTing`，登录只需密码，MFA 为可选加强），并把 `system_settings` 原地升级为承载全部系统状态的通用 KV 表（带名称/说明/默认值/类型/分组等元数据）。

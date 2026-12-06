@@ -37,36 +37,6 @@ export interface SetupResponse {
 }
 
 /** 设置项的值类型，与后端 system_settings.value_type 的 CHECK 约束一致。 */
-export type SettingsValueType = "string" | "number" | "bool" | "json";
-
-/**
- * 系统设置项（GET /settings 的元素）。
- *
- * 设置页按元数据自动渲染，不硬编码字段：
- * value_type 决定控件类型，is_secret 决定是否脱敏，is_readonly 决定是否禁用。
- */
-export interface SettingsItem {
-  key: string;
-  name: string;
-  description: string;
-  group: string;
-  value_type: SettingsValueType;
-  value: unknown;
-  default_value: unknown;
-  is_secret: boolean;
-  is_readonly: boolean;
-  sort_order: number;
-  /** 仅敏感项：是否已配置（值不是 JSON null）。 */
-  configured?: boolean;
-  /** 仅敏感项：末尾若干位的脱敏提示。 */
-  hint?: string;
-}
-
-/** 系统设置列表响应（GET /settings）。 */
-export interface SettingsListResponse {
-  items: SettingsItem[];
-}
-
 /** 检索请求体（POST /vulnerabilities/search）。 */
 export interface SearchPayload {
   software_name?: string;
@@ -109,3 +79,170 @@ export interface SetupPayload {
   display_name?: string;
   bootstrap_token?: string;
 }
+
+/** 数据源同步运行记录（GET /etl/sources 的 recent_run）。 */
+export interface ETLRun {
+  status: "running" | "ok" | "failed" | string;
+  started_at: string;
+  finished_at: string | null;
+  fetched: number;
+  upserted: number;
+  failed: number;
+  error: string;
+}
+
+/** 数据源同步状态（GET /etl/sources 的一项）。 */
+export interface ETLSource {
+  source: string;
+  enabled: boolean;
+  last_status: string;
+  last_error: string;
+  last_started_at: string | null;
+  last_success_at: string | null;
+  records_total: number;
+  running: boolean;
+  recent_run: ETLRun | null;
+}
+
+/** 数据源列表响应（GET /etl/sources）。 */
+export interface ETLSourcesResponse {
+  items: ETLSource[];
+}
+
+/** 手动触发同步的响应（POST /etl/sources/:name/sync）。 */
+export interface ETLSyncAcceptedResponse {
+  source: string;
+  status: string;
+}
+
+/** 向量回填进度（GET /etl/backfill）。 */
+export interface BackfillProgressResponse {
+  total: number;
+  pending: number;
+  processing: number;
+  done: number;
+  failed: number;
+  embedded: number;
+  model: string;
+  dim: number;
+  ready: boolean;
+}
+
+/** 审计记录（GET /audit-logs 的一项）。 */
+export interface AuditLogEntry {
+  id: number;
+  username: string;
+  mcp_token_id: string | null;
+  token_name: string;
+  action: string;
+  detail: Record<string, unknown>;
+  ip: string;
+  created_at: string;
+}
+
+/** 审计日志分页响应（GET /audit-logs）。 */
+export interface AuditLogsResponse {
+  items: AuditLogEntry[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+/** MCP 令牌（GET /mcp-tokens 的一项）。 */
+export interface MCPToken {
+  id: string;
+  name: string;
+  prefix: string;
+  creator: string;
+  last_used_at?: string;
+  revoked_at?: string;
+  created_at: string;
+  revoked: boolean;
+}
+
+/** MCP 令牌列表响应（GET /mcp-tokens）。 */
+export interface MCPTokenListResponse {
+  items: MCPToken[];
+}
+
+/** MCP 令牌创建响应（POST /mcp-tokens），token 是明文，只出现一次。 */
+export interface MCPTokenCreatedResponse {
+  id: string;
+  name: string;
+  token: string;
+}
+
+/** 系统设置项（GET /settings 的一项）。 */
+export interface SettingItem {
+  key: string;
+  label: string;
+  group: string;
+  type: string;
+  description: string;
+  read_only: boolean;
+  value?: string;
+  configured?: boolean;
+  hint?: string;
+  source?: string;
+}
+
+/** 系统设置列表响应（GET /settings）。 */
+export interface SettingsResponse {
+  items: SettingItem[];
+}
+
+/** 连通性测试响应（POST /settings/test）。 */
+export interface SettingsTestResponse {
+  target: string;
+  ok: boolean;
+  detail?: string;
+  message?: string;
+  latency_ms: number;
+}
+
+/** 导出字段映射模板（GET /export/templates 的一项）。 */
+export interface ExportTemplate {
+  id: string;
+  name: string;
+  format: string;
+  field_mapping: Record<string, string> | { target: string; field: string }[];
+  created_at: string;
+  updated_at: string;
+}
+
+/** 导出模板列表响应（GET /export/templates）。 */
+export interface ExportTemplatesResponse {
+  items: ExportTemplate[];
+}
+
+/** 导出模板响应（POST /export/templates）。 */
+export interface ExportTemplateResponse {
+  template: ExportTemplate;
+}
+
+/**
+ * 导出可引用的源字段目录（与后端 internal/export 的字段常量一一对应）。
+ *
+ * 这里只是后端字段的展示名，后端才是权威来源；
+ * 新增字段时两边都要改。
+ */
+export const EXPORT_FIELD_CATALOG: { value: string; label: string }[] = [
+  { value: "public_id", label: "公开编号" },
+  { value: "primary_id", label: "内部主键编号" },
+  { value: "title", label: "标题" },
+  { value: "description", label: "描述" },
+  { value: "severity", label: "等级" },
+  { value: "cvss_v3_score", label: "CVSS v3 分值" },
+  { value: "cvss_v4_score", label: "CVSS v4 分值" },
+  { value: "published_at", label: "发布时间" },
+  { value: "modified_at", label: "修改时间" },
+  { value: "status", label: "记录状态" },
+  { value: "vuln_type", label: "漏洞类型" },
+  { value: "cwe_ids", label: "CWE 编号" },
+  { value: "ref_urls", label: "参考链接" },
+  { value: "source_ids", label: "来源编号" },
+  { value: "cve_id", label: "CVE 编号" },
+  { value: "cnnvd_id", label: "CNNVD 编号" },
+  { value: "cnvd_id", label: "CNVD 编号" },
+  { value: "affected_products", label: "受影响产品" },
+];

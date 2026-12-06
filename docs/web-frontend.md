@@ -38,7 +38,7 @@ web/
 │       ├── layout.tsx       顶栏 + 用户菜单
 │       ├── search/page.tsx  漏洞检索
 │       ├── profile/page.tsx 个人中心（改密 / OTP / Passkey / 恢复码）
-│       └── admin/           管理页（tokens / etl / settings / audit）
+│       └── admin/           管理页（tokens / etl / settings / audit / export）
 ├── components/              自研组件（app-shell / protected / providers / pending-panel …）
 │   └── ui/                  shadcn 生成的组件
 ├── lib/                     api.ts（请求封装）、types.ts（接口类型）、format.ts（枚举文案）
@@ -104,10 +104,11 @@ make web-check      # 前端静态检查全集
 | `/login` | 已实现 | `POST /api/v1/auth/login`（`{password}`，单用户模式不填用户名） |
 | `/search` | 已实现 | `POST /api/v1/vulnerabilities/search` |
 | `/profile` | 部分实现 | `POST /api/v1/profile/password`；OTP/Passkey/恢复码待后端 |
-| `/admin/tokens` | 占位 | `GET/POST /api/v1/mcp-tokens`、`DELETE /api/v1/mcp-tokens/:id` |
-| `/admin/etl` | 占位 | `GET /api/v1/etl/sources`、`GET /api/v1/etl/backfill` |
-| `/admin/settings` | 部分实现 | `GET /api/v1/settings`（只读，按元数据渲染）；`PUT /api/v1/settings`、`POST /api/v1/settings/test` 待后端 |
-| `/admin/audit` | 占位 | `GET /api/v1/audit-logs` |
+| `/admin/tokens` | 已实现 | `GET/POST /api/v1/mcp-tokens`、`POST /api/v1/mcp-tokens/:id/revoke` |
+| `/admin/etl` | 已实现 | `GET /api/v1/etl/sources`、`POST /api/v1/etl/sources/:name/sync`、`GET /api/v1/etl/backfill` |
+| `/admin/settings` | 已实现 | `GET /api/v1/settings`（按元数据渲染）、`PATCH /api/v1/settings`（保存 / 清除单项）、`POST /api/v1/settings/test`（连通性测试） |
+| `/admin/audit` | 已实现 | `GET /api/v1/audit-logs`（按动作 / 时间 / 用户名只读查询） |
+| `/admin/export` | 已实现 | `POST /api/v1/export`、`GET/POST /api/v1/export/templates`、`DELETE /api/v1/export/templates/:id` |
 
 「占位」= 页面用 `components/pending-panel.tsx` 列出将要调用的接口，接口就绪后替换为真实实现。
 
@@ -139,6 +140,5 @@ make web-check      # 前端静态检查全集
 
 - 登录页的 OTP / Passkey / 恢复码三种方式（等后端 `/auth/login/otp`、`/auth/login/passkey/*`、`/auth/login/recovery`；后端已就位但返回 501 `not_implemented`）。
 - 个人中心的 OTP 二维码、Passkey 管理、恢复码重新生成（等 `/profile/otp/*`、`/profile/passkeys`、`/profile/recovery-codes`）。
-- 系统设置页的保存（等后端 `PUT /api/v1/settings` 与 `POST /api/v1/settings/test`；当前只读，按 `GET /api/v1/settings` 返回的元数据渲染）。
-- MCP 令牌管理、同步运维、审计日志三个管理页（等对应后端接口）。
+- 登录页与个人中心的二次因子入口（后端 `/auth/login/otp`、`/auth/login/passkey/*`、`/auth/login/recovery` 与 `/profile/otp/*`、`/profile/passkeys`、`/profile/recovery-codes` 已就位但返回 501 `not_implemented`）。
 - 语义检索 / Rerank 开关（M2 后端就绪后打开开关与降级提示）。

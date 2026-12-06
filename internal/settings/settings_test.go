@@ -523,13 +523,13 @@ func TestItems_ReturnsCatalogMetadata(t *testing.T) {
 	if !ok {
 		t.Fatalf("Items 未返回 %s，实际键位：%v", KeyAuthUsername, byKey)
 	}
-	if username.Name != "系统显示名" {
-		t.Errorf("%s 的 Name = %q，期望 系统显示名", KeyAuthUsername, username.Name)
+	if username.Label != "系统显示名" {
+		t.Errorf("%s 的 Label = %q，期望 系统显示名", KeyAuthUsername, username.Label)
 	}
 	if username.Group != "auth" {
 		t.Errorf("%s 的 Group = %q，期望 auth", KeyAuthUsername, username.Group)
 	}
-	if !username.IsReadonly {
+	if !username.ReadOnly {
 		t.Errorf("%s 应为只读项", KeyAuthUsername)
 	}
 

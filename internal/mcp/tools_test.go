@@ -176,3 +176,30 @@ func TestHandleJSONRPC_ToolsCall_InvalidArgumentType(t *testing.T) {
 		t.Fatalf("期望参数错误，实际 %+v", resp.Error)
 	}
 }
+
+// TestSearchQueryFromArgs_EnableFlags 断言 MCP 工具入参里的
+// enable_semantic / enable_rerank 会被真正解析进检索参数（此前只做校验、不生效）。
+func TestSearchQueryFromArgs_EnableFlags(t *testing.T) {
+	q, err := searchQueryFromArgs(map[string]any{
+		"software_name":   "nginx",
+		"enable_semantic": true,
+		"enable_rerank":   true,
+	})
+	if err != nil {
+		t.Fatalf("解析工具入参失败：%v", err)
+	}
+	if !q.EnableSemantic {
+		t.Error("enable_semantic 应解析为 true")
+	}
+	if !q.EnableRerank {
+		t.Error("enable_rerank 应解析为 true")
+	}
+
+	q, err = searchQueryFromArgs(map[string]any{"software_name": "nginx"})
+	if err != nil {
+		t.Fatalf("解析工具入参失败：%v", err)
+	}
+	if q.EnableSemantic || q.EnableRerank {
+		t.Errorf("未传开关时应为 false，实际 semantic=%v rerank=%v", q.EnableSemantic, q.EnableRerank)
+	}
+}

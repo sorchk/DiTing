@@ -10,13 +10,16 @@
 
 | 能力 | 说明 | 状态 |
 | --- | --- | --- |
-| 多源 ETL | cvelistV5 / NVD / OSV 每日增量同步（OSV 为全量快照包 + ETag 短路）；CNNVD 走手工导入 | ✅ |
-| 漏洞检索 | 结构化模糊 + 版本区间判定 + 排序分页 | ✅ |
+| 多源 ETL | cvelistV5 / NVD / OSV 每日增量同步（OSV 为全量快照包 + ETag 短路）；CNNVD 走手工导入；AVD 为默认关闭的可选补充源 | ✅ |
+| 漏洞检索 | 结构化模糊 + 版本区间判定 + 排序分页；真实数据量下 P95 263ms（目标 ≤500ms） | ✅ |
 | 账号与认证 | 单用户模式：显示名默认 DiTing，登录只需密码；会话、二次因子（待 M1.5） | 密码登录 ✅，TOTP/Passkey ⏳ |
 | MCP 服务 | 自研 Streamable HTTP MCP（2026-07-28 规范，兼带 2025-11-25 兼容层） | ✅ |
 | 管理接口 | MCP 令牌、系统设置（KV 元数据驱动）、审计 | ✅ |
-| 语义检索 / Rerank | pgvector + Embedding + Rerank | ⏳ M2 |
-| Web 前端 | Next.js 静态导出，由 Go 内嵌托管；初始化、登录、检索、设置页可用 | ✅ |
+| 语义检索 | pgvector + Embedding（OpenAI 兼容）；未配置/故障/回填未完成时自动降级并标记原因 | ✅ M2 |
+| 结果重排 | Cross-Encoder 重排（OpenAI 兼容 `/v1/rerank`）；未配置/超时/异常时保留原排序并标记原因 | ✅ M3-01 |
+| 运维与审计 | 同步状态、手动触发同步、向量回填进度；审计日志按动作/时间只读查询 | ✅ M3-04 |
+| 合规导出 | 按检索口径导出 CSV / Excel，字段映射可自定义并存成模板，编号可追溯 | ✅ M3-03 |
+| Web 前端 | Next.js 静态导出，由 Go 内嵌托管；初始化、登录、检索、令牌管理、系统设置、同步运维、审计日志、合规导出可用 | ✅ |
 
 ## 架构
 
@@ -83,6 +86,8 @@ make build
 | `diting serve [--allow-remote]` | 启动 HTTP 服务（REST + MCP 同端口，含 ETL 调度） |
 | `diting migrate [--allow-remote]` | 执行数据库迁移 |
 | `diting sync [--source <来源>] [--ecosystems <列表>] [--allow-remote]` | 立即触发一次增量同步（与定时调度共用同一适配器与游标） |
+| `diting embedding backfill [--batch <条数>] [--workers <并发>] [--limit <条数>] [--backoff <退避>] [--retry-failed] [--allow-remote]` | 向量回填（补 embedded_at 为空的漏洞，可重入、可中断；`--retry-failed` 把已判失败的记录重新排队） |
+| `diting embedding rebuild [--dim <维度>] [--allow-remote]` | 换维度重建（丢弃已有向量、重置待办队列，需重新回填） |
 | `diting import cvelistv5 [--archive <路径> \| --url <资产地址>]` | 从 cvelistV5 全量归档导入 CVE 记录 |
 | `diting import cnnvd <文件或目录>` | 从官方 XML 包手工导入 CNNVD 记录 |
 | `diting seed aliases [--allow-remote]` | 写入内置的产品别名种子 |
@@ -91,14 +96,70 @@ make build
 | `diting setup-token [--generate] [--allow-remote]` | 打印初始化令牌；系统未初始化时可生成一个 |
 | `diting admin reset-password [--allow-remote]` | 本机破窗：重置系统唯一用户（DiTing）的密码并撤销其会话 |
 
+## 运维与审计
+
+管理端（前端 `/admin/etl` 与 `/admin/audit`，单用户模式下对唯一用户开放）对应这些接口：
+
+| 接口 | 说明 |
+| --- | --- |
+| `GET /api/v1/etl/sources` | 各漏洞来源的启用状态、最近同步状态与条数、最近一次同步结果 |
+| `POST /api/v1/etl/sources/{name}/sync` | 手动触发某个来源的同步（异步，立即返回；已在跑则 409） |
+| `GET /api/v1/etl/backfill` | 向量回填进度（待处理/处理中/已完成/失败、模型与维度） |
+| `GET /api/v1/audit-logs` | 审计日志只读查询，可按动作与时间范围过滤、分页 |
+| `GET /healthz` | 健康检查，不鉴权，供反向代理与容器探针使用 |
+
+手动触发的同步会写审计事件（`etl.sync_start` / `etl.sync_end` / `etl.sync_failed`），可在审计页查到操作者与结果。
+
+## 管理端
+
+管理端页面与其对应接口（单用户模式下系统只有一个身份，管理端对唯一用户开放）：
+
+| 页面 | 接口 | 说明 |
+| --- | --- | --- |
+| `/admin/tokens` | `/api/v1/mcp-tokens` | MCP 令牌管理：列出、创建（**明文只显示一次**）、吊销 |
+| `/admin/settings` | `/api/v1/settings`、`/api/v1/settings/test` | 系统设置：分组展示、保存、清除单项、连通性测试 |
+| `/admin/etl` | `/api/v1/etl/*` | 同步运维：数据源状态、手动触发同步、向量回填进度 |
+| `/admin/audit` | `/api/v1/audit-logs` | 审计日志：按动作与时间范围只读查询 |
+| `/admin/export` | `/api/v1/export`、`/api/v1/export/templates` | 合规导出：按检索口径导出 CSV/Excel，字段映射可自定义并存成模板 |
+
+系统设置的取值口径是**库中设置优先、环境变量兜底**：`null` 表示清除该项、回到环境变量口径。
+敏感项（向量服务与重排服务的 API Key）存库加密，接口只回显「是否已配置」与末尾提示，不回显明文。
+向量维度（`embedding.dim`）只读——改维度必须走 `diting embedding rebuild` 重建（设计与实现见 docs/superpowers/specs）。
+
+## 合规导出
+
+`POST /api/v1/export` 按与检索一致的筛选条件导出漏洞清单：
+
+- 输出 CSV（带 UTF-8 BOM）或 Excel（.xlsx），流式输出，单次最多 50,000 行；
+- `columns` 指定导出列，支持对象 `{"目标列名": "源字段路径"}`（按目标列名排序，结果可复现）与数组 `[{"target": ..., "field": ...}]`（自定列顺序）；
+- `template_id` 引用已保存的字段映射模板（`GET/POST /api/v1/export/templates`、`DELETE /api/v1/export/templates/{id}`）；
+- `public_id` 是可对外使用的编号；带来源命名空间前缀的内部编号（`<来源>:<编号>`）在导出时取空，来源的源内编号另出 `source_ids` 列；
+- 导出行为写审计事件 `export.run`（含格式、行数、列清单与筛选条件）。
+
+字段对照建议（等保清单等模板不内置，部署方按需在导出模板里配置）见 `docs/deployment.md`。
+
+## 持续集成
+
+`.github/workflows/ci.yml` 定义两条主线，与本地 Makefile 一一对应：
+
+| 任务 | 内容 | 对应本地命令 |
+| --- | --- | --- |
+| 后端 | gofmt + `go vet` + 全量单元测试 + 构建 | `make lint` / `make test` / `make build` |
+| 前端 | Radix 依赖检查 + ESLint + 类型检查 + 静态导出构建 | `cd web && pnpm run check` |
+
+单元测试需要真实 PostgreSQL：绝大多数用例会在独立 schema 里跑真实迁移与真实 SQL。
+CI 用 `pgvector/pgvector:pg16` 服务容器并预装 `vector` 扩展（迁移 0007 起需要）。
+
 ## 目录结构
 
 ```
-cmd/diting/            命令行入口（serve / migrate / sync / import / seed / setup-token / admin）
+cmd/diting/            命令行入口（serve / migrate / sync / import / seed / setup-token / admin / embedding）
 internal/config/       配置加载与校验
 internal/store/        数据库连接与迁移执行器
 internal/domain/       领域模型、ID 归一、合并规则
 internal/etl/          ETL 管线与各来源适配器
+internal/embedding/    Embedding 客户端（OpenAI 兼容）
+internal/vector/       向量队列 worker、回填进度与换维度重建
 internal/search/       检索服务
 internal/auth/         密码哈希与会话
 internal/api/          REST 接口
@@ -113,6 +174,7 @@ docs/                  设计与计划文档、数据库升级脚本
 
 ## 文档
 
+- 部署文档：`docs/deployment.md`（内网运维独立上线手册：环境变量、反向代理、初始化与破窗、MCP 接入、磁盘预算、备份、故障排查、上线安全清单）
 - 设计文档：`docs/superpowers/specs/2026-12-04-diting-design.md`
 - 实施计划：`docs/superpowers/plans/2026-12-04-diting-m1-backend.md`
 - 开发说明：`docs/README-dev.md`

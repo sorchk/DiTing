@@ -362,6 +362,55 @@ func TestGet_ByPrimaryID(t *testing.T) {
 	}
 }
 
+func TestSearch_NullTitleAndDescriptionDoNotBreakQuery(t *testing.T) {
+	// ETL 侧把空的标题/描述写成 NULL（vulnerabilities.title / description 可空）。
+	// 检索若把它们直接扫进 string，遇到 NULL 会报
+	// "cannot scan NULL into *string"，整次检索 500 —— 真实库里 OSV 源有大量
+	// 无标题记录，实测 53614 条 title 为 NULL。
+	pool := newSearchPool(t)
+	ctx := context.Background()
+
+	seed(t, pool, vulnFixture{
+		PrimaryID: "GHSA-0000-null-t", Title: "", Description: "",
+		Severity: "medium", CVSS: f64(5.0),
+	})
+	seed(t, pool, vulnFixture{
+		PrimaryID: "GHSA-0000-null-t2", Title: "", Description: "只有描述",
+		Severity: "low", CVSS: f64(3.0),
+	})
+
+	svc := New(pool)
+	res, err := svc.Search(ctx, Query{SoftwareName: "nginx"})
+	if err != nil {
+		t.Fatalf("检索不应因 NULL 标题报错：%v", err)
+	}
+	if res.Total != 2 {
+		t.Fatalf("命中数 = %d，期望 2", res.Total)
+	}
+	for _, it := range res.Items {
+		if it.PrimaryID == "GHSA-0000-null-t" {
+			if it.Title != "" {
+				t.Errorf("NULL 标题应归一为空串，实际 %q", it.Title)
+			}
+			if it.Description != "" {
+				t.Errorf("NULL 描述应归一为空串，实际 %q", it.Description)
+			}
+		}
+	}
+
+	// 按主键取单条也要能处理 NULL。
+	it, ok, err := svc.Get(ctx, "GHSA-0000-null-t")
+	if err != nil {
+		t.Fatalf("按主键查询不应因 NULL 标题报错：%v", err)
+	}
+	if !ok {
+		t.Fatal("应查询到记录")
+	}
+	if it.Title != "" || it.Description != "" {
+		t.Errorf("NULL 应归一为空串，实际 title=%q desc=%q", it.Title, it.Description)
+	}
+}
+
 func TestSearch_KeywordOnly(t *testing.T) {
 	pool := newSearchPool(t)
 	ctx := context.Background()

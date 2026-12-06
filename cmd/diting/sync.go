@@ -23,7 +23,7 @@ const syncUsageText = `用法：
 立即执行一轮漏洞来源同步（与定时调度走同一套适配器与入库通道）。
 
 参数：
-  --source <来源>       只同步指定来源（cvelistv5 / nvd / osv）；
+  --source <来源>       只同步指定来源（cvelistv5 / nvd / osv / avd）；
                          不给时同步 ETL_SOURCES 里的全部来源
   --ecosystems <列表>   覆盖 ETL_OSV_ECOSYSTEMS（只影响 osv 来源），逗号分隔，
                          例如 --ecosystems npm,pypi
@@ -50,7 +50,7 @@ const syncUsageText = `用法：
 func runSync(args []string) error {
 	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
 	fs.Usage = func() { fmt.Fprint(fs.Output(), syncUsageText) }
-	source := fs.String("source", "", "只同步指定来源（cvelistv5 / nvd / osv）")
+	source := fs.String("source", "", "只同步指定来源（cvelistv5 / nvd / osv / avd）")
 	ecosystems := fs.String("ecosystems", "", "覆盖 ETL_OSV_ECOSYSTEMS（只影响 osv 来源）")
 	allowRemote := fs.Bool("allow-remote", false, "允许在非本机数据库上同步（必须显式确认目标库）")
 	if err := fs.Parse(args); err != nil {
@@ -72,11 +72,11 @@ func runSync(args []string) error {
 	// 用户只会看到"没有可同步的来源"这种绕远的提示。
 	for _, s := range effCfg.ETLSources {
 		switch strings.ToLower(strings.TrimSpace(s)) {
-		case "cvelistv5", "nvd", "osv":
+		case "cvelistv5", "nvd", "osv", "avd":
 		case "cnnvd":
 			return fmt.Errorf("来源 %q 不参与自动同步（官方接口需前端签名，见 docs/etl/cnnvd.md），请用 diting import cnnvd 手工导入", s)
 		default:
-			return fmt.Errorf("未知的 ETL 来源 %q（当前支持 cvelistv5 / nvd / osv）", s)
+			return fmt.Errorf("未知的 ETL 来源 %q（当前支持 cvelistv5 / nvd / osv / avd）", s)
 		}
 	}
 	if e := strings.TrimSpace(*ecosystems); e != "" {
@@ -115,9 +115,12 @@ func runSync(args []string) error {
 
 	// 与服务端调度同一条路径：同样的适配器、同样的 advisory lock、
 	// 同样的"单来源失败不阻塞其它来源"的语义。
-	sched := etl.NewScheduler(pool, newAdapterFactory(&effCfg, settingsSvc), etl.SchedulerOptions{
+	sched := etl.NewScheduler(pool, newAdapterFactory(&effCfg, settingsSvc, pool), etl.SchedulerOptions{
 		Logf: logf,
 	})
+
+	// 命令行触发是明确的人为意图：不受 AVD 这类可选源的抓取周期限制。
+	ctx = etl.WithManualTrigger(ctx)
 
 	fmt.Printf("开始同步（来源：%s）…\n", strings.Join(effCfg.ETLSources, ", "))
 	outcomes := sched.RunOnce(ctx)

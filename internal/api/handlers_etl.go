@@ -1,0 +1,218 @@
+// 本文件实现运维接口（设计文档 §9「M3-04 运维界面」）：
+//
+//	GET  /api/v1/etl/sources            列出数据源及同步状态
+//	POST /api/v1/etl/sources/:name/sync 手动触发某个来源的同步
+//
+// 语义说明：
+//   - 同步可能跑很久（NVD 首次全量要几十个窗口），因此手动触发是**异步**的：
+//     接口立即返回 202，进度通过 GET /etl/sources 观察（source.running 与 recent_run）。
+//   - 触发前先检查来源是否受支持、是否已经在跑，避免重复堆积。
+package api
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/diting/diting/internal/etl"
+	"github.com/diting/diting/internal/settings"
+)
+
+// etlSourceView 是数据源同步状态的对外视图（snake_case）。
+type etlSourceView struct {
+	// Source 是来源标识。
+	Source string `json:"source"`
+	// Enabled 表示该来源是否在当前配置里启用。
+	Enabled bool `json:"enabled"`
+	// LastStatus 是最近一次同步状态：ok / failed / running（从未同步过时为空）。
+	LastStatus string `json:"last_status"`
+	// LastError 是最近一次失败原因。
+	LastError string `json:"last_error"`
+	// LastStartedAt 是最近一次开始时间。
+	LastStartedAt *string `json:"last_started_at"`
+	// LastSuccessAt 是最近一次成功时间。
+	LastSuccessAt *string `json:"last_success_at"`
+	// RecordsTotal 是累计入库条数。
+	RecordsTotal int64 `json:"records_total"`
+	// Running 表示当前是否有一轮同步正在跑。
+	Running bool `json:"running"`
+	// RecentRun 是最近一次运行的统计。
+	RecentRun *etlRunView `json:"recent_run"`
+}
+
+// etlRunView 是一次同步运行的对外视图。
+type etlRunView struct {
+	// Status 是运行状态：running / ok / failed。
+	Status string `json:"status"`
+	// StartedAt 是开始时间。
+	StartedAt string `json:"started_at"`
+	// FinishedAt 是结束时间（进行中为空）。
+	FinishedAt *string `json:"finished_at"`
+	// Fetched 是抓取条数。
+	Fetched int `json:"fetched"`
+	// Upserted 是入库条数。
+	Upserted int `json:"upserted"`
+	// Failed 是失败条数。
+	Failed int `json:"failed"`
+	// Error 是失败原因。
+	Error string `json:"error"`
+}
+
+// etlSourcesResponse 是 GET /etl/sources 的响应体。
+type etlSourcesResponse struct {
+	// Items 是各来源的同步状态。
+	Items []etlSourceView `json:"items"`
+}
+
+// syncAcceptedResponse 是手动触发同步的响应体。
+type syncAcceptedResponse struct {
+	// Source 是被触发的来源。
+	Source string `json:"source"`
+	// Status 固定为 accepted，表示已受理并在后台执行。
+	Status string `json:"status"`
+}
+
+// handleListETLSources 列出数据源及同步状态（仅 admin）。
+func (s *server) handleListETLSources(c *gin.Context) {
+	enabled := s.enabledSources(c.Request.Context())
+
+	statuses, err := etl.ListSourceStatuses(c.Request.Context(), s.deps.Pool, enabled)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, codeInternal, "查询同步状态失败")
+		return
+	}
+
+	items := make([]etlSourceView, 0, len(statuses))
+	for _, st := range statuses {
+		items = append(items, newETLSourceView(st))
+	}
+	c.JSON(http.StatusOK, etlSourcesResponse{Items: items})
+}
+
+// handleTriggerETLSync 手动触发某个来源的同步（仅 admin）。
+//
+// 异步执行：立即返回 202，实际同步在后台跑。
+// 同一来源已有同步在跑时返回 409 —— 不是错误，但也不能重复排队。
+func (s *server) handleTriggerETLSync(c *gin.Context) {
+	name := strings.ToLower(strings.TrimSpace(c.Param("name")))
+	if name == "" {
+		respondError(c, http.StatusBadRequest, codeInvalidRequest, "来源不能为空")
+		return
+	}
+
+	if !containsSourceName(s.enabledSources(c.Request.Context()), name) {
+		respondError(c, http.StatusBadRequest, codeInvalidRequest,
+			"来源 "+name+" 未启用或不受支持（当前启用："+strings.Join(s.enabledSources(c.Request.Context()), "、")+"）")
+		return
+	}
+
+	if s.deps.SyncTrigger == nil {
+		respondError(c, http.StatusServiceUnavailable, codeInternal, "当前部署未启用同步触发器")
+		return
+	}
+
+	// 已在跑就不再触发：advisory lock 本身也会挡住，但那时返回的是「跳过」，
+	// 对运维来说没有「已在运行」这个明确提示更直观。
+	if s.sourceRunning(c, name) {
+		respondError(c, http.StatusConflict, codeInvalidRequest, "来源 "+name+" 正在同步中，请等待本轮完成")
+		return
+	}
+
+	if err := s.deps.SyncTrigger(name, currentUsernameOf(c)); err != nil {
+		respondError(c, http.StatusInternalServerError, codeInternal, "触发同步失败："+err.Error())
+		return
+	}
+
+	c.JSON(http.StatusAccepted, syncAcceptedResponse{Source: name, Status: "accepted"})
+}
+
+// sourceRunning 判断来源当前是否有一轮同步在跑。
+func (s *server) sourceRunning(c *gin.Context, name string) bool {
+	statuses, err := etl.ListSourceStatuses(c.Request.Context(), s.deps.Pool, nil)
+	if err != nil {
+		// 查不到状态时按「不在跑」处理：真正的互斥由 advisory lock 兜底。
+		return false
+	}
+	for _, st := range statuses {
+		if strings.EqualFold(st.Source, name) {
+			return st.Running
+		}
+	}
+	return false
+}
+
+// enabledSources 列出当前启用的来源。
+//
+// ETL_SOURCES 之外，AVD 由自己的开关控制（默认关闭，M3-02）：
+// 开关在系统设置里，改完立即生效，所以这里读设置而不是只读启动时的配置。
+func (s *server) enabledSources(ctx context.Context) []string {
+	enabled := append([]string(nil), s.deps.Cfg.ETLSources...)
+	if s.deps.Settings == nil {
+		return enabled
+	}
+	if v, err := s.deps.Settings.Effective(ctx, settings.KeyETLAVDEnabled, "false"); err == nil {
+		if strings.EqualFold(strings.TrimSpace(v), "true") && !containsSourceName(enabled, "avd") {
+			enabled = append(enabled, "avd")
+		}
+	}
+	return enabled
+}
+
+// containsSourceName 判断来源名是否已在列表里。
+func containsSourceName(list []string, name string) bool {
+	for _, item := range list {
+		if strings.EqualFold(strings.TrimSpace(item), name) {
+			return true
+		}
+	}
+	return false
+}
+
+// sourceEnabled 判断来源是否在当前配置里启用。
+func (s *server) sourceEnabled(name string) bool {
+	for _, src := range s.deps.Cfg.ETLSources {
+		if strings.EqualFold(strings.TrimSpace(src), name) {
+			return true
+		}
+	}
+	return false
+}
+
+// newETLSourceView 把内部状态结构转成对外视图。
+func newETLSourceView(st etl.SourceStatus) etlSourceView {
+	view := etlSourceView{
+		Source:       st.Source,
+		Enabled:      st.Enabled,
+		LastStatus:   st.LastStatus,
+		LastError:    st.LastError,
+		RecordsTotal: st.RecordsTotal,
+		Running:      st.Running,
+	}
+	if st.LastStartedAt != nil {
+		v := st.LastStartedAt.UTC().Format(time.RFC3339)
+		view.LastStartedAt = &v
+	}
+	if st.LastSuccessAt != nil {
+		v := st.LastSuccessAt.UTC().Format(time.RFC3339)
+		view.LastSuccessAt = &v
+	}
+	if st.RecentRun != nil {
+		run := etlRunView{
+			Status:    st.RecentRun.Status,
+			StartedAt: st.RecentRun.StartedAt.UTC().Format(time.RFC3339),
+			Fetched:   st.RecentRun.Fetched,
+			Upserted:  st.RecentRun.Upserted,
+			Failed:    st.RecentRun.Failed,
+			Error:     st.RecentRun.Error,
+		}
+		if st.RecentRun.FinishedAt != nil {
+			v := st.RecentRun.FinishedAt.UTC().Format(time.RFC3339)
+			run.FinishedAt = &v
+		}
+		view.RecentRun = &run
+	}
+	return view
+}

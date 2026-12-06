@@ -25,10 +25,25 @@ func NewAuditSink(recorder *audit.Recorder) AuditSink {
 }
 
 // Write 写一条 MCP 审计事件。
+//
+// detail 里带上耗时与结果数：M2 验收要求「工具调用审计可查到令牌与耗时」，
+// 令牌由 mcp_token_id 列承载，耗时放在 JSONB 的 duration_ms。
 func (s *recorderSink) Write(ctx context.Context, ev AuditEvent) error {
 	detail := map[string]any{}
 	if ev.Detail != "" {
 		detail["detail"] = ev.Detail
+	}
+	if ev.Duration > 0 {
+		detail["duration_ms"] = ev.Duration.Milliseconds()
+	}
+	if ev.ResultCount > 0 {
+		detail["result_count"] = ev.ResultCount
+	}
+	if ev.Degraded {
+		detail["degraded"] = true
+		if ev.DegradedReason != "" {
+			detail["degraded_reason"] = ev.DegradedReason
+		}
 	}
 	return s.recorder.Write(ctx, audit.Event{
 		Username:   ev.Username,

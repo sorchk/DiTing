@@ -1,6 +1,6 @@
 # 变更日志
 
-### v0.4.0  2026-12-05
+### v0.5.0  2026-12-06
 
 把谛听从「多用户」改成「单用户」：系统里只有一个身份，没有用户表、没有账号列表、登录也不用填用户名；账号状态（密码、锁定、OTP、Passkey、恢复码）统一放进 `system_settings` 这张通用 KV 表里，表的元数据由代码里的目录（catalog）提供，前端按元数据自动渲染设置页。
 
@@ -9,8 +9,9 @@
    - **元数据目录**：新增 `internal/settings/catalog.go`，登记全部 29 个键（auth / embedding / rerank / ai / etl 五组）的名称、说明、类型、只读标记与排序；服务启动时 `settings.EnsureCatalog` 把目录同步进表里，作为键位元数据的唯一来源。
    - **类型化读写**：新增 `GetString`/`GetBool`/`GetInt`/`GetJSON`/`Items`/`Delete`；值为 JSON null 的敏感项不会被误当成密文解密（不会出现「密文长度不合法」）。
    - **系统初始化页**（`web/app/setup/page.tsx`）：首次启动用初始化令牌设定显示名（默认 **DiTing**）与密码；已初始化的系统再访问会提示「系统已初始化」。
-   - **只读设置接口与设置页**：`GET /api/v1/settings` 返回按分组的键位元数据（字段全 snake_case，敏感项只给 `configured`/`hint`），前端 `/admin/settings` 按元数据自动渲染（字符串/数字/布尔/JSON 各对应一种控件，敏感项只显示输入框与提示，只读项禁用并说明来源）。
+   - **设置接口与设置页**：`GET /api/v1/settings` 返回按分组的键位元数据（字段全 snake_case，敏感项只给 `configured`/`hint`），`PATCH /api/v1/settings` 按 key 更新（null 表示清除该项、回到环境变量口径），`POST /api/v1/settings/test` 做 embedding / rerank 连通性测试；前端 `/admin/settings` 按元数据自动渲染（字符串/数字/布尔/JSON 各对应一种控件，敏感项只显示输入框与提示，只读项禁用并说明来源）。
    - **数据库迁移**：`0007_single_user_settings`（扩容 `system_settings` + 把 `users`/`user_passkeys`/`user_recovery_codes` 的数据搬进 `auth.*` 键 + 审计表加 `username` 列）、`0008_drop_users`（删除三张用户表并摘除用户外键约束），并提供对应的 `docs/db` 升级脚本与回滚脚本。
+   - **与 M2 向量能力合并**：本版本与 v0.4.0 的向量能力（语义检索、重排、合规导出、运维与审计页面）合并发布，两侧功能同时可用；迁移编号 0006/0007/0008 各有不同文件名、互不冲突。
 
 2. 修复了什么问题
    - 修复登录接口把「用户不存在」与「密码错误」区别对待的问题：单用户模式下登录只回 `invalid_credentials`，不再泄露账号是否存在。
@@ -18,11 +19,93 @@
    - 修复迁移脚本被 DBA 手工执行后再跑 `diting migrate` 会失败的问题：`0007` 里的改列语句与 `0008` 里的删表语句都改成先探测对象是否存在再执行。
 
 3. 修改或优化了那些东西
-   - **账号与会话**：删除 `users`、`user_passkeys`、`user_recovery_codes` 三张表以及 `/api/v1/users` 路由组、`requireAdmin` 中间件与前端用户管理页；会话不再携带用户 id；账号锁定与登录失败计数改读写 `auth.failed_login_attempts` / `auth.locked_until`（RFC3339 UTC），IP 维度限流逻辑不变。
+   - **账号与会话**：删除 `users`、`user_passkeys`、`user_recovery_codes` 三张表以及 `/api/v1/users` 路由组与前端用户管理页（`requireAdmin` 中间件保留但单用户模式下恒放行）；会话不再携带用户 id；账号锁定与登录失败计数改读写 `auth.failed_login_attempts` / `auth.locked_until`（RFC3339 UTC），IP 维度限流逻辑不变。
    - **登录与初始化接口**：`POST /api/v1/auth/login` 只收 `{password}`；`POST /api/v1/setup` 收 `{password,display_name,bootstrap_token}`；`GET /api/v1/auth/me` 返回 `username`/`display_name`/`must_change_password`/`otp_enabled`/`passkey_count`/`last_login_at`/`created_at`；二次因子四个接口（OTP / Passkey / 恢复码）已就位但返回 501 `not_implemented`，密钥与凭证的存储位已预留。
    - **命令行**：`diting admin reset-password` 不再接受用户名参数（重置系统唯一用户并撤销其会话）；`diting mcp-token create` 去掉 `--user` 参数；`diting setup-token` 的判据改为「系统是否已初始化」。
    - **前端**：登录页去掉用户名输入框；新增初始化页；个人中心去掉邮箱与角色徽章；导航去掉用户管理入口；`SessionUser` 类型随之调整。
    - 文档同步更新 README、PRD（2.3 认证与账号体系、5 数据库表结构）、前端说明文档与本次设计文档。
+### v0.4.0  2026-12-06
+
+补齐 M2 的向量能力：库里有向量列与 HNSW 索引、有可消费的向量队列与回填命令、检索能在纯工程结果上叠加语义召回，并在任何一环不可用时自动降级并显式标记原因。
+
+1. 添加了什么功能
+   - **向量列与维度迁移 `0007_embedding_vectors`**：`vulnerabilities` 增 `embedding vector(1024)` / `embedding_model` / `embedded_at` 三列，建 HNSW 索引 `idx_vuln_embedding`（`vector_cosine_ops`，m=16 / ef_construction=64），并新增 `embedding_meta` 表记录维度与模型口径（启动校验与换维度操作都以它为准）。对应升级脚本 `docs/db/2026-12-05-v0.4.0-embedding-vectors.sql`。另建 `idx_vuln_embedded_at` 支撑回填进度统计。
+   - **Embedding 客户端 `internal/embedding`**：OpenAI 兼容 `POST {base}/v1/embeddings`，Bearer 认证、按 `index` 还原输入顺序、逐条校验维度，超时与 HTTP 错误分别归类（`ErrTimeout` / `ErrDimensionMismatch` / 服务端错误原文透出）。地址与模型缺失时返回 `ErrNotConfigured`，不 panic。
+   - **向量待办 worker `internal/vector`**：按 `SELECT ... FOR UPDATE SKIP LOCKED` 取批（默认 32 条）、批量送向量服务、逐条写回；失败重试上限 3 次后标记 `failed` 并记录原因，不阻塞同批其他记录；整批失败统一回队而不是逐条放大故障。
+   - **向量回填命令 `diting embedding backfill`**：先把 `embedded_at IS NULL` 的漏洞补进待办队列（可重入，已算过的不重复排队），再按 `--batch` / `--workers` / `--limit` 消费，实时打印吞吐；支持 `Ctrl-C` 中断后继续。
+   - **运维接口 `GET /api/v1/etl/backfill`**（仅 admin）：返回 `total / pending / processing / done / failed / embedded / model / dim / ready`，`ready` 即「pending 与 processing 均为 0」（D19 的发布前检查口径）。
+   - **语义检索与融合（M2-03）**：`search.Query` 增 `EnableSemantic`，`search.Service` 增 `NewWithEmbedder`。查询文本取 `software_name + version`（或 keyword），走 pgvector `<=>` 余弦 top-50 召回；融合口径是**结构化命中优先、向量结果补充召回**——补充项追加到当页尾部且 `version_match` 标 `unknown`（没有经过版本判定就不声称命中）。
+   - **降级标记（M2-04）**：未配置向量服务 → `embedding_not_configured`；服务异常 → `embedding_unavailable`；超时 → `embedding_timeout`；`embedding_jobs` 里还有 pending/processing（首次全量回填未完成）→ `embedding_rebuilding`。四种情况都只降级、不报错，结构化结果照常返回；`enhancement_status` 在语义生效时为 `embedding`。
+   - **MCP 工具完整实现（M2-05）**：`search_vulnerabilities` 的 `enable_semantic` 真正生效（此前只校验不使用）；`tools/call` 的 `_meta` 回填本次检索的真实增强状态（`com.diting/enhancement-status` / `degraded` / `degraded-reason`），不再固定 `none`；工具调用审计补上 `duration_ms` 与结果数，满足「可查到令牌与耗时」。
+   - **前端检索页（M2-08）**：查询面板增加「语义检索」开关，随请求传 `enable_semantic`；增强状态与降级原因沿用既有徽标与横幅展示。
+   - **换维度重建（M2-09 / C8）**：新增 `diting embedding rebuild [--dim <维度>]`。重建会丢弃全部已有向量、把 `vulnerabilities.embedding` 改成 `vector(N)`、重建 HNSW 索引并把 `embedding_jobs` 重置为 pending；维度默认取系统设置 `embedding.dim`。重建全程用会话级 advisory lock 串行化，两个重建不会互相把索引删掉。服务启动时额外做维度一致性检查：设置/向量服务的维度与数据库列维度不一致时打印告警并提示重建命令（不拦启动，检索仍可降级为纯工程模式）。
+   - **同步运维接口（M3-04）**：`GET /api/v1/etl/sources`（仅 admin）返回各来源的启用状态、最近同步状态/时间/条数与最近一次同步的抓取-入库-失败计数；`POST /api/v1/etl/sources/{name}/sync` 手动触发同步，**异步**执行、接口立即返回 202，已在跑返回 409，未启用返回 400。触发与结果都会写审计事件（`etl.sync_start` / `etl.sync_end` / `etl.sync_failed`），详情里带 `trigger=manual`。
+   - **审计日志只读查询（M3-04 / D15）**：`GET /api/v1/audit-logs`（仅 admin）支持按用户、MCP 令牌、动作、时间范围过滤并分页（默认 50 条/页，上限 200）；列表用 LEFT JOIN 取用户名与令牌名，**用户或令牌被删除后记录仍然可查**。
+   - **健康检查**：`GET /healthz`（不鉴权，供反向代理与容器探针）返回 `status` 与数据库连通性，数据库不可用时返回 503。
+   - **前端运维与审计页（M3-04）**：`/admin/etl` 由占位页换成真实页面——数据源状态表（启用/最近状态/最近开始/最近成功/累计条数/最近一次结果）+ 手动同步按钮 + 失败原因横幅 + 向量回填进度卡片；`/admin/audit` 由占位页换成审计查询页——动作与时间范围过滤、事件表格、分页。
+   - **MCP 令牌管理接口（M1.5-08）**：`GET /api/v1/mcp-tokens` 列出令牌（含前缀、创建者、最近使用时间、吊销状态）；`POST /api/v1/mcp-tokens` 创建令牌，**明文只在创建响应里出现一次**（库里只存 SHA-256 摘要与可公开前缀）；`POST /api/v1/mcp-tokens/{id}/revoke` 吊销令牌。三者均仅 admin，创建与吊销都写审计事件（`mcp.token_create` / `mcp.token_revoke`）。
+   - **系统设置接口（M1.5-10）**：`GET /api/v1/settings` 返回设置目录（项目、说明、类型、生效值、来源）；`PATCH /api/v1/settings` 按 key 更新，**null 表示清除该项并回到环境变量口径**；`POST /api/v1/settings/test` 做连通性测试（`embedding` / `rerank`），真的发一次请求并回显维度与耗时。敏感项（`embedding.api_key` / `rerank.api_key`）存库加密，接口只回显「是否已配置」与末尾提示，**不回显明文**。设置项目录集中在 `internal/settings/catalog.go` 一处，后端只接受目录内的 key，`embedding.dim` 标记为只读（改维度必须走重建，C8）。
+   - **前端 MCP 令牌页与系统设置页（M1.5-08 / M1.5-10）**：`/admin/tokens` 由占位页换成真实页面——令牌列表（名称/前缀/创建者/最近使用/状态）+ 创建对话框 + 一次性展示明文的对话框（带复制按钮）；`/admin/settings` 由占位页换成按分组（向量服务/重排服务/AI 代理/数据同步）分组的设置表单，支持保存、清除单项与连通性测试。
+   - **向量任务失败退避（迁移 `0008_embedding_retry_backoff`）**：`embedding_jobs` 增 `available_at` 列，失败任务写入「下次可见时间」，退避未到期的任务不会被再次捞出。对应升级脚本 `docs/db/2026-12-06-v0.4.0-embedding-retry-backoff.sql`。
+   - **失败任务重排**：`diting embedding backfill --retry-failed` 把已判失败的记录（以及卡在 `processing` 超过 10 分钟的僵死记录）放回待办队列并清零重试次数；`--backoff` 控制退避时长（默认 10 秒）。
+   - **部署文档 `docs/deployment.md`（M3-05）**：一份让内网运维独立上线的完整手册——单端口单进程形态与资源基线、数据库与扩展前置条件（`pg_trgm` 必装、`vector` 需超级用户装）、完整环境变量清单（按服务/WebAuthn/数据库/MCP/AI/ETL 分组，标注默认值与是否必填）、首次部署八步（迁移 → 初始化令牌 → 建首个管理员 → 起服务 → 反代 → 验收）、Nginx 反代示例（含 SSE 需要的 `proxy_buffering off`）、固定域名与 WebAuthn 的硬约束、初始化令牌与 `diting admin reset-password` 两条破窗通道、MCP 静态 Bearer Token 的配置方式与「不是 OAuth 2.1」的说明、ETL 自动同步与 CNNVD 手工通道、语义检索配置与回填/重建操作、**实测磁盘预算**（整库 6.7GB，向量列 4.1KB/行、全量约 2.8GB，HNSW 索引预估 4–5.5GB，建议预留 25GB）、**审计表容量估算**（300–600B/行，按 100/1000/10000 条每天给出年/五年占用与归档 SQL）、备份恢复流程（含恢复后复查清单）、监控项、升级流程、故障排查表与上线安全清单。文档里对**尚未上线的部分直接写明现状**（TOTP/Passkey/恢复码未实现、AVD 适配器未实现故 `ETL_AVD_ENABLED` 当前无效、Rerank 功能未上线），不做模糊表述。
+
+   - **合规导出接口与界面（M3-03）**：`POST /api/v1/export`（仅 admin）按与检索一致的筛选条件导出漏洞清单，输出 CSV（带 UTF-8 BOM，Excel 直接打开不乱码）或 Excel（.xlsx，单表），**流式输出**（边读库边写，不把整份结果拼进内存），单次行数上限 50,000，**命中超过上限时明确报错并提示缩小筛选条件，不静默截断**（对外报送的清单少一段是事故）。筛选条件与检索共用同一套产品/版本口径，因此「检索得到就能导出」。导出行为写审计事件（`export.run`），详情含格式、行数与列清单。
+   - **导出字段自定义映射**：`columns` 支持两种形态——对象 `{"目标列名": "源字段路径"}`（列顺序按目标列名排序，保证同样输入得到同样输出）与数组 `[{"target": ..., "field": ...}]`（用户自定列顺序）。可映射的源字段共 18 个（公开编号、内部主键编号、标题、描述、等级、CVSS v3/v4 分值、发布时间、修改时间、记录状态、漏洞类型、CWE、参考链接、来源编号、CVE/CNNVD/CNVD 编号、受影响产品）。
+   - **编号可追溯**：`public_id` 遵循设计文档 §6.4 的裁定——**命名空间形态（`<来源>:<编号>`）不是公开编号，导出时取空**，其余原样给出；各来源的源内编号另出 `source_ids` 列（`来源:源内编号`），并单独给出 CVE/CNNVD/CNVD 编号列。
+   - **导出模板管理**：`export_templates` 表已有字段映射的落库位置，本次接上接口——`GET/POST /api/v1/export/templates` 列出与新建模板（同名冲突返回 409），`DELETE /api/v1/export/templates/{id}` 删除；导出时用 `template_id` 引用模板，模板里的字段映射与默认格式一并生效。
+   - **前端合规导出页**：`/admin/export` 新增——筛选表单（产品、版本、关键字、等级、发布时间区间、是否含已撤回）、输出格式切换、导出列勾选、模板选择与模板管理（新建/删除），导出结果直接作为文件下载。
+   - **AVD 数据源适配器（M3-02）**：`internal/etl/adapters/avd` 抓取阿里云漏洞库首页的公开列表（服务端渲染表格），只取列表页核心字段——AVD 编号、标题、CWE、发布日期、关联 CVE；有关联 CVE 时以 CVE 作为规范 ID，没有时回退到 AVD 编号（C1 回退链）。不引入 HTML DOM 解析依赖，按「行 → 单元格」正则取字段。
+   - **AVD 默认关闭、失败静默跳过**：按设计文档 §10 的定位，AVD 是可选补充源——抓取失败、站点返回非 200、页面结构变化导致解析不到记录，都**不报错、不影响其它来源**，本轮该源贡献 0 条；但「静默」不等于「不可见」，失败原因会写进 `sync_state.cursor` 的 `avd_note`，运维在来源状态里能看到。开关在系统设置里（`etl.avd_enabled` / 环境变量 `ETL_AVD_ENABLED`），抓取周期独立可配（`etl.avd_crawl_interval`，默认 24h）。
+   - **AVD 抓取周期与手动触发**：定时调度按抓取周期决定这一轮是否打扰对方站点；管理员在运维界面手动点同步、或 `diting sync --source avd` 时**不受周期限制**（用上下文标记 `etl.WithManualTrigger` 区分手动与定时两条路径）。运维来源列表也会把开启后的 AVD 列出来并允许手动触发。
+   - **AVD 说明文档 `docs/etl/avd.md`**：写清它为什么默认关闭、怎么打开、抓到哪些字段、失败会怎样，以及站点分页列表有反爬保护（只有首页可稳定抓取）这个已知限制。
+   - **重排服务客户端 `internal/rerank`**：OpenAI 兼容 `POST {base}/v1/rerank`（地址已带 `/v1` 时只追加 `/rerank`），请求体 `{"model","query","documents"}`，响应 `{"results":[{"index","relevance_score"}]}`；返回的分数与传入文档**顺序一一对应**（调用方不需要理解服务端的 index 字段）。地址或模型缺失时返回 `ErrNotConfigured`，超时归类为 `ErrTimeout`，HTTP 错误带上服务端原文。地址、令牌、模型、超时、代理优先取系统设置，缺失时回落到环境变量（`RERANK_BASE_URL` / `RERANK_API_KEY` / `RERANK_MODEL` / `RERANK_TIMEOUT`）。
+   - **重排接入检索（M3-01）**：`search.Query` 增 `EnableRerank`，`search.Service` 增 `NewWithEnhancers(pool, embedder, reranker)`。重排**只对当页候选**做排序，不改变 `total` 语义，也不引入第二套排序逻辑：按分数降序稳定重排（同分保持原序，避免刷新时顺序乱跳）。送入模型的文档是「标题 + 描述」并截断到 512 字符，查询文本与语义检索同口径（`software_name + version` + `keyword`）。
+   - **重排降级标记**：未配置重排服务 → `rerank_not_configured`；超时 → `rerank_timeout`；服务端异常或分数条数对不上 → `rerank_error`。三种情况都只降级、**保留原排序**并照常返回结果，绝不让检索整体失败。`enhancement_status` 在只有重排生效时为 `rerank`，语义与重排都生效时为 `embedding_rerank`。
+   - **重排的 3 秒硬上限**：检索侧对重排调用强制 3 秒超时（设计文档 G3）。设置页的 `rerank.timeout` 只影响连通性测试与客户端自身超时，两者取更短者生效——超过 3 秒的重排对同步检索没有意义，宁可保留原排序并降级。
+   - **REST 与 MCP 口径一致**：`POST /api/v1/vulnerabilities/search` 支持请求体与查询参数 `enable_rerank`；MCP 工具入参 `enable_rerank` 真正生效（此前只校验不使用）。
+   - **前端检索页（M3-01）**：查询面板增加「结果重排」开关；增强状态徽标补齐「语义检索 / 结果重排 / 语义检索 + 结果重排」，降级横幅改为按原因显示中文说明（不再直接显示英文原因码）。
+2. 修复了什么问题
+   - 修复 MCP 工具入参 `enable_semantic` / `enable_rerank` 解析后即被丢弃、两个增强开关形同虚设的问题。
+   - 修复 MCP `_meta` 的增强状态被硬编码成 `none`、调用方永远看不到真实降级原因的问题。
+   - 修复工具调用审计只记动作名、查不到耗时的问题。
+   - 修复同步状态列表只取 `sync_state`、导致「跑过同步但状态行缺失」的来源在运维页上完全不可见、也无法手动触发同步的问题（现在取 `sync_state` ∪ `sync_runs` ∪ 配置来源的并集）。
+   - **修复向量回填把「上游短暂抖动」当成「永久失败」的问题**：全量回填实测中向量服务偶发返回 503（upstream connection failed），旧口径下失败任务立即回到待办，下一轮又被捞出，三次重试在几秒内耗尽 → **整批 32 条记录被判成 failed**（一次抖动报废一批数据）。现在失败任务带退避时间，不会立刻重试；`--retry-failed` 可把已判失败的记录捞回来重排。
+   - **修复失败任务重排后仍被判死的问题**：重排与全量入队现在会把 `attempts` 清零（此前只改状态，重试次数已用尽的记录会被立刻再次判死，永远出不了队列）。
+
+   - 导出行的可空字段（描述、等级、CWE、参考链接等）在 SQL 侧统一 `coalesce` 成空串，扫描不再因 NULL 中断整批导出。
+   - 修复源码里几处注释出现乱码字符（U+FFFD 替换字符）的问题：`cmd/diting/serve.go`、`internal/api/handlers_audit.go`、`docs/superpowers/plans/2026-12-05-diting-single-user-settings.md` 与 `.superpowers/sdd/2026-12-04-diting-m1-backend/progress.md`。
+3. 修改或优化了那些东西
+   - **新增 CI 流水线（M0-05）**：`.github/workflows/ci.yml` 两条主线——后端（gofmt + go vet + 全量单元测试 + 构建）与前端（Radix 依赖检查 + ESLint + 类型检查 + 静态导出构建）。测试用 `pgvector/pgvector:pg16` 服务容器：绝大多数测试要在真实库里跑真实迁移与真实 SQL，缺数据库的 CI 等于什么都没检查；迁移 0007 起还需要 vector 扩展，扩展装在 public，与测试连接的 search_path 一致。
+   - `internal/api` 的 `Deps` 增 `Search` 字段：serve 装配时注入带向量客户端的检索服务，REST 与 MCP 共用同一个实例；未注入时退回按连接池构造的纯工程检索（测试与旧路径行为不变）。
+   - `internal/search/http.go` 增 `enable_semantic` 查询参数，REST 与 MCP 的入参语义保持一致。
+   - 版本号升到 0.4.0（`cmd/diting/serve.go` 的 `appVersion` 与 MCP 兜底版本同步）。
+   - README 更新能力概览、命令表与目录说明；新增迁移已应用到远程库 `public`（`diting migrate --allow-remote` 应用 1 个迁移）。
+   - README 新增「运维与审计」小节，列出运维与审计接口及其语义。
+   - 实测：真实库 68 万条漏洞、`bge-m3`（1024 维），小批量回填 8 条约 3 秒、失败 0；`vector_dims(embedding)` = 1024，任务状态正确转为 `done`。全量回填按 ≥20 条/秒目标线折算约 9.5 小时起步，需另行执行。
+   - **回填吞吐实测**：500 条 / 6 秒 ≈ **92.8 条/秒**，远超 D19 的 ≥20 条/秒目标线；回填期间向量服务有 503 抖动，退避与重排机制因此补上。
+   - `internal/settings` 增设置目录（`catalog.go`）：15 个设置项的 key、名称、分组、类型、说明与只读标记集中一处，前后端共用同一份口径，后端拒绝目录外的 key。
+
+### v0.3.1  2026-12-05
+
+修复结构化检索的延迟：真实数据量下 P95 从 7.58 秒降到 263 毫秒，满足 PRD「纯工程模糊匹配 P95 ≤500ms」的验收线。
+
+1. 添加了什么功能
+   - **检索覆盖索引迁移 `0006_search_covering_indexes`**：`affected_products (product, vendor, vulnerability_id)` 与 `vulnerabilities (id) INCLUDE (cvss_v3_score, published_at, primary_id, status)`。前者让「候选产品 → 命中漏洞集合」这一步走 Index Only Scan，后者让「命中集合 → 按 cvss 排序取前 N」走 Index Only Scan。**两个索引缺一不可**（实测：只有前者 P95=468ms，只有后者 P95=750ms，缺两个 P95=833ms）。对应升级脚本 `docs/db/2026-12-05-v0.3.1-search-covering-indexes.sql`。
+   - **真实数据检索延迟基准**：`internal/search/live_latency_test.go`（`-tags live`），从库里取 40 个高频产品做样本，逐个查询并断言 P95 ≤500ms。
+
+2. 修复了什么问题
+   - 修复检索延迟远超 PRD 验收线的问题：真实库（vulnerabilities 65.7 万行 / affected_products 118 万行）下 40 个高频产品样本实测 **P50=6.79s P95=7.58s MAX=7.64s**，远超 500ms。改造后 **P50=37ms P95=263ms**。根因有四处：
+     - **trigram 谓词不命中 GIN 索引**：`similarity(alias_norm, $1) > 0.3` 这种写法 pg_trgm 的 GIN 索引不支持，每次都退化成全表扫描。改用 `%` 运算符（语义与 `similarity() >` 等价，已实测命中集完全一致），并用 `SET LOCAL pg_trgm.similarity_threshold` 把阈值对齐到代码常量。
+     - **漏洞 ID 过滤把 uuid 转成了文本**：`v.id::text = ANY($1::text[])` 在 2.3 万个 ID 时要 65 秒（文本比较无法用主键索引）；改成 uuid 比较后降到 231 毫秒。
+     - **受影响产品的几十万行被整批拉回应用层**：原实现把候选产品下的所有受影响产品行读进 Go 再做版本判定。改为按「版本元组」去重后判定（精确版本行与区间版本行分开处理），判定结果按同一个元组键带回 SQL 完成筛选——版本判定仍然只走 `version.Match`，没有另写一套字符串比较。
+     - **结果集把宽列一起取回**：为 20 条结果回表几万行漏洞记录。改为两段式取数——主查询只取排序需要的窄列，再按主键把当前页几十行的宽列（标题/等级/描述）回表补齐。
+
+3. 修改或优化了那些东西
+   - `internal/version` 新增导出函数 `Parseable(v string) bool`，口径与 `Match` 内部完全一致；查询版本为空或不可解析时可直接跳过整套版本过滤（此时 `Match` 对任何受影响产品都返回「未知」，不过滤也不误过滤）。
+   - `internal/search` 的 `Get` 改为按 uuid 比较主键，不再用 `id::text` 全表扫。
+   - 关键字（keyword-only）检索的 `similarity(...) >` 谓词保持原语义未改（PRD 第 295 行的 500ms 验收线只针对 `software_name + version` 路径）；这条路径仍是慢路径，已在设计文档 §15.2 记为 R15 待办。
+   - 设计文档 §11 补上结构化检索的实现口径与实测数据，§15.2 补 R15（检索延迟依赖这两个覆盖索引，后续改表结构必须同步迁移 0006）。
 
 ### v0.3.0  2026-12-05
 

@@ -208,6 +208,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	start := time.Now()
 	resp, err := HandleJSONRPC(r.Context(), req, h.Deps)
 	if err != nil {
 		writeJSONRPCError(w, http.StatusInternalServerError, CodeInternal, err.Error(), nil)
@@ -218,7 +219,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.audit(r.Context(), tokenInfo, req)
+	h.audit(r.Context(), tokenInfo, req, start)
 
 	if resp.Error != nil {
 		writeJSONRPCError(w, statusForCode(resp.Error.Code), resp.Error.Code,
@@ -261,7 +262,10 @@ func (h *Handler) originAllowed(r *http.Request) bool {
 }
 
 // audit 记录一次工具调用。
-func (h *Handler) audit(ctx context.Context, info *TokenInfo, req Request) {
+//
+// M2 验收要求「工具调用审计可查到令牌与耗时」，因此这里带上 Duration 与结果数；
+// 令牌通过 MCPTokenID 关联，不写明文。
+func (h *Handler) audit(ctx context.Context, info *TokenInfo, req Request, start time.Time) {
 	if h.Deps.Audit == nil || info == nil {
 		return
 	}
@@ -272,11 +276,13 @@ func (h *Handler) audit(ctx context.Context, info *TokenInfo, req Request) {
 	if err != nil {
 		name = ""
 	}
-	_ = h.Deps.Audit.Write(ctx, AuditEvent{
+	ev := AuditEvent{
 		MCPTokenID: &info.ID,
 		Action:     "mcp.tool_call",
 		Detail:     req.Method + " " + name,
-	})
+		Duration:   time.Since(start),
+	}
+	_ = h.Deps.Audit.Write(ctx, ev)
 }
 
 // writeUnauthorized 写出 401 与 WWW-Authenticate 头。

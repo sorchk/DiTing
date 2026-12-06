@@ -75,6 +75,34 @@ M1 收尾后补做了一轮 OSV 链路的实测与修复，产出 v0.2.0：
 第二轮同步 2.26 秒、0 条（全 304 短路）。同时确认 **OSV 不存在增量包**（`modified.zip` 等全部
 404），"ETag 短路"是当前唯一可行的增量机制 —— PRD 第 21 行的"OSV GCS 增量包"表述需要修订。
 
+## 收尾补做二（2026-12-05，v0.3.1）：检索延迟
+
+M1 验收项"纯工程检索 P95 ≤500ms"在真实数据量下并不成立，补做一轮检索性能改造：
+
+**实测基线**（真实库：vulnerabilities 65.7 万行 / affected_products 118 万行，40 个高频产品
+样本，`internal/search/live_latency_test.go`）：**P50=6.79s P95=7.58s MAX=7.64s**。
+
+**四处根因**（都是"写法上看着对、planner 上完全走不到索引"那一类）：
+
+1. `similarity(alias_norm, $1) > 0.3` 不受 pg_trgm 的 GIN 索引支持 → 全表扫描。改用 `%`
+   运算符（已实测与 `similarity() >` 阈值 的命中集完全一致），阈值用
+   `SET LOCAL pg_trgm.similarity_threshold` 对齐到代码常量。
+2. `v.id::text = ANY($1::text[])` 把 uuid 转成文本比较，用不了主键索引 → 2.3 万个 ID 要
+   65 秒。改成 uuid 比较后 231 毫秒。
+3. 受影响产品的几十万行被整批拉回应用层做版本判定。改为按"版本元组"去重后判定
+   （精确版本行与区间版本行分开处理），判定结果按同一元组键带回 SQL 完成筛选；
+   版本判定仍然只走 `version.Match`。
+4. 为 20 条结果回表几万行漏洞记录取宽列。改为两段式取数：主查询只取排序窄列，
+   再按主键补当前页几十行的宽列。
+
+**配套两个覆盖索引**（迁移 `0006_search_covering_indexes`）：`affected_products
+(product, vendor, vulnerability_id)` 与 `vulnerabilities (id) INCLUDE (cvss_v3_score,
+published_at, primary_id, status)`。**缺一不可**：只有前者 P95=468ms，只有后者 P95=750ms，
+缺两个 P95=833ms，两个都有 P95=281ms。
+
+**改造后**：**P50=42ms P95=281ms MAX=356ms**，达标。设计文档 §11 已补实现口径，
+§15.2 补 R15（这两个索引是硬依赖，后续改表结构必须同步迁移 0006）。
+
 ---
 
 ## Global Constraints

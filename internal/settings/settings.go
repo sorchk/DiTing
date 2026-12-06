@@ -4,7 +4,12 @@
 //   - 设置项存放在 system_settings 表，value 为 JSONB；
 //   - 敏感项（is_secret）用 AES-GCM 加密后入库，密钥复用 OTP_ENCRYPTION_KEY；
 //   - 读取带 30s 进程内缓存，写入后立即失效；
-//   - 对外只回显 secret 是否已配置与末尾若干位提示，绝不回显明文。
+//   - 对外只回显 secret 是否已配置与末尾若干位提示，绝不回显明文；
+//   - 键位元数据（名称、类型、分组、说明、默认值、排序）由 catalog.go 声明，
+//     库里只存元数据与值，EnsureCatalog 在服务启动时把两者对齐。
+//
+// 单用户模式下，认证状态（显示名、密码哈希、锁定时间、TOTP 密钥、
+// Passkey、恢复码）同样存放在这张表里，键名见 auth 组。
 package settings
 
 import (
@@ -198,7 +203,7 @@ func (s *Service) GetJSON(ctx context.Context, key string, into any) (bool, erro
 // val 为 nil 表示「未设置」：一律写 JSON null，不做加密（没有明文可加密，
 // 也不能把 nil 变成 "<nil>" 这样的密文）。
 //
-// 元数据列取自 Catalog：命中 catalog 的键用 catalog 里的名称、类型、分组等；
+// 元数据列取自 catalog：命中 catalog 的键用 catalog 里的名称、类型、分组等；
 // 未命中的键按 key 的前缀推断分组，按值的 JSON 类型推断 value_type。
 func (s *Service) Set(ctx context.Context, key string, val any, secret bool) error {
 	var raw []byte
@@ -228,8 +233,8 @@ func (s *Service) Set(ctx context.Context, key string, val any, secret bool) err
 		   SET value = EXCLUDED.value,
 		       is_secret = EXCLUDED.is_secret,
 		       updated_at = NOW()`,
-		key, meta.Name, raw, meta.ValueType, meta.Description, meta.Group,
-		secret, meta.IsReadonly, meta.SortOrder)
+		key, meta.Label, raw, meta.ValueType, meta.Description, meta.Group,
+		secret, meta.ReadOnly, meta.SortOrder)
 	if err != nil {
 		return fmt.Errorf("写入设置 %s 失败：%w", key, err)
 	}
@@ -297,9 +302,11 @@ func (s *Service) Invalidate() {
 // group 非空时只返回该分组。敏感项的 Value 被置为空串，改用 Configured
 // 与 Hint 表达；值是 JSON null 的敏感项不尝试解密（没有密文可解），
 // Configured 为 false、Hint 为空。
+//
+// 名称、界面类型、说明、只读标记、排序与默认值取自 catalog；
+// 值、是否已配置、提示与最后更新时间取自库里。
 func (s *Service) Items(ctx context.Context, group string) ([]Item, error) {
-	query := `SELECT key, name, value, value_type, default_value, description,
-	                 group_name, is_secret, is_readonly, sort_order, updated_at
+	query := `SELECT key, value, value_type, is_secret, is_readonly, sort_order, updated_at
 	          FROM system_settings`
 	args := []any{}
 	if group != "" {
@@ -316,30 +323,29 @@ func (s *Service) Items(ctx context.Context, group string) ([]Item, error) {
 
 	items := []Item{}
 	for rows.Next() {
-		var it Item
+		var key string
 		var raw []byte
-		var defRaw []byte
-		var description *string
-		if err := rows.Scan(&it.Key, &it.Name, &raw, &it.ValueType, &defRaw,
-			&description, &it.Group, &it.IsSecret, &it.IsReadonly, &it.SortOrder,
-			&it.UpdatedAt); err != nil {
+		var valueType string
+		var isSecret bool
+		var isReadonly bool
+		var sortOrder int
+		var updatedAt time.Time
+		if err := rows.Scan(&key, &raw, &valueType, &isSecret, &isReadonly,
+			&sortOrder, &updatedAt); err != nil {
 			return nil, fmt.Errorf("读取设置列表失败：%w", err)
 		}
-		if description != nil {
-			it.Description = *description
-		}
-		if len(defRaw) > 0 {
-			var def any
-			if err := json.Unmarshal(defRaw, &def); err != nil {
-				return nil, fmt.Errorf("解析设置 %s 的默认值失败：%w", it.Key, err)
-			}
-			it.DefaultValue = def
-		}
+
+		it := metaFor(key, nil, isSecret)
+		it.ValueType = valueType
+		it.IsSecret = isSecret
+		it.ReadOnly = isReadonly
+		it.SortOrder = sortOrder
+		it.UpdatedAt = updatedAt
 
 		// 值是 JSON null 表示「未设置」。
 		isNull := isJSONNull(raw)
 		it.Configured = !isNull
-		if it.IsSecret {
+		if isSecret {
 			// 敏感项且未设置：不能解密（没有密文），直接给空值与空提示。
 			if isNull {
 				it.Value = ""
@@ -372,7 +378,9 @@ func (s *Service) Items(ctx context.Context, group string) ([]Item, error) {
 	return items, nil
 }
 
-// Delete 删除一个键。键不存在时不算错误。
+// Delete 删除一项设置，使该项回到「环境变量默认值」口径。
+//
+// 项不存在时不算错误（幂等）：界面上「清除」就是删掉库里的那一条。
 func (s *Service) Delete(ctx context.Context, key string) error {
 	if _, err := s.pool.Exec(ctx,
 		`DELETE FROM system_settings WHERE key = $1`, key); err != nil {
@@ -382,18 +390,21 @@ func (s *Service) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
-// EnsureCatalog 把 Catalog 里的键位元数据播种进库里。
+// EnsureCatalog 把 catalog 里的键位元数据播种进库里。
 //
 // 冲突时只更新元数据列：绝不更新 value（避免覆盖已写入的真实值），
 // 也不更新 is_secret（避免把已加密的旧值当成明文，或反之）。
 // value 一律写 JSON null，表示「未设置」。
+//
+// auth 组的内部项（密码哈希、TOTP 密钥、Passkey 等）也在这里播种，
+// 但它们不出现在设置页目录里。
 func (s *Service) EnsureCatalog(ctx context.Context) error {
-	for key, meta := range Catalog {
+	for _, item := range allCatalogItems() {
 		var defRaw json.RawMessage
-		if meta.DefaultValue != nil {
-			encoded, err := json.Marshal(meta.DefaultValue)
+		if item.DefaultValue != nil {
+			encoded, err := json.Marshal(item.DefaultValue)
 			if err != nil {
-				return fmt.Errorf("序列化设置 %s 的默认值失败：%w", key, err)
+				return fmt.Errorf("序列化设置 %s 的默认值失败：%w", item.Key, err)
 			}
 			defRaw = encoded
 		}
@@ -409,12 +420,11 @@ func (s *Service) EnsureCatalog(ctx context.Context) error {
 			       group_name = EXCLUDED.group_name,
 			       is_readonly = EXCLUDED.is_readonly,
 			       sort_order = EXCLUDED.sort_order`,
-			key, meta.Name, meta.ValueType, defRaw, meta.Description, meta.Group,
-			meta.IsSecret, meta.IsReadonly, meta.SortOrder); err != nil {
-			return fmt.Errorf("初始化设置 %s 的元数据失败：%w", key, err)
+			item.Key, item.Label, item.ValueType, defRaw, item.Description, item.Group,
+			item.IsSecret, item.ReadOnly, item.SortOrder); err != nil {
+			return fmt.Errorf("初始化设置 %s 的元数据失败：%w", item.Key, err)
 		}
 	}
-	s.Invalidate()
 	return nil
 }
 
@@ -445,7 +455,7 @@ func (s *Service) Effective(ctx context.Context, key string, envDefault string) 
 
 // defaultValue 取 catalog 里声明的默认值，没有则回落环境变量默认值。
 func (s *Service) defaultValue(key string, envDefault string) (string, error) {
-	meta, ok := Catalog[key]
+	meta, ok := CatalogItem(key)
 	if !ok || meta.DefaultValue == nil {
 		return envDefault, nil
 	}
@@ -461,22 +471,25 @@ func (s *Service) defaultValue(key string, envDefault string) (string, error) {
 	}
 }
 
-// metaFor 取写入时使用的元数据：命中 catalog 的用 catalog 的，
+// metaFor 取写入与展示时使用的元数据：命中 catalog 的用 catalog 的，
 // 未命中的按 key 的前缀与值的 JSON 类型推断。
-func metaFor(key string, val any, secret bool) Meta {
-	if meta, ok := Catalog[key]; ok {
+func metaFor(key string, val any, secret bool) Item {
+	if meta, ok := CatalogItem(key); ok {
 		return meta
 	}
-	meta := Meta{
-		Name:         key,
-		ValueType:    valueTypeOf(val),
-		Group:        groupOf(key),
-		IsSecret:     secret,
-		IsReadonly:   false,
-		SortOrder:    0,
-		DefaultValue: nil,
+	valueType := ValueTypeJSON
+	if val != nil {
+		valueType = valueTypeOfValue(val)
+	} else if secret {
+		valueType = ValueTypeString
 	}
-	return meta
+	return Item{
+		Key:       key,
+		Label:     key,
+		ValueType: valueType,
+		Group:     groupOf(key),
+		IsSecret:  secret,
+	}
 }
 
 // groupOf 按 key 的前缀段推断分组（如 embedding.api_key → embedding）。
@@ -489,8 +502,8 @@ func groupOf(key string) string {
 	return "system"
 }
 
-// valueTypeOf 按值的 JSON 类型推断 value_type。
-func valueTypeOf(val any) string {
+// valueTypeOfValue 按值的 JSON 类型推断 value_type。
+func valueTypeOfValue(val any) string {
 	switch val.(type) {
 	case string:
 		return ValueTypeString

@@ -54,6 +54,10 @@ const (
 	ActionETLRecordWithdrawn = "etl.record_withdrawn"
 	ActionETLRecordRekey     = "etl.record_rekey"
 	ActionETLRecordMerge     = "etl.record_merge"
+
+	// 导出动作。
+	ActionExportRun      = "export.run"
+	ActionExportTemplate = "export.template_update"
 )
 
 // Event 是一条审计事件。

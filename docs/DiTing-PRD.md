@@ -31,7 +31,7 @@ AVD 可选补充源	P2	通过网页抓取聚合阿里云 AVD（https://avd.aliyu
 多维度排序与分页	P1	默认按 CVSS v3 评分降序；支持按发布时间、漏洞类型排序；单页条数可配置。
 索引策略	P1	默认 HNSW（余弦距离）；M2 阶段压测增量写入性能，若每日同步延迟超标则评估 IVFFlat 备选。
 2.3 认证与账号体系
-谛听自 v0.4.0 起采用**单用户模式**：系统只有一个身份，不设用户表、不做账号注册与角色区分，显示名默认 **DiTing**。账号状态（用户名、密码哈希、OTP 开关、Passkey、恢复码、锁定状态等）统一存放在 `system_settings` 的 `auth.*` 键里；登录只需第一因子密码。
+谛听自 v0.5.0 起采用**单用户模式**：系统只有一个身份，不设用户表、不做账号注册与角色区分，显示名默认 **DiTing**。账号状态（用户名、密码哈希、OTP 开关、Passkey、恢复码、锁定状态等）统一存放在 `system_settings` 的 `auth.*` 键里；登录只需第一因子密码。
 功能点	优先级	描述与验收标准
 系统初始化	P0	首次启动未初始化时，用初始化令牌完成一次初始化：设定显示名（默认 DiTing）与密码，密码用 Argon2id 哈希写入 `auth.password_hash`，并置 `auth.must_change_password = TRUE`。已完成初始化后该接口返回 409 `setup_already_completed`。
 用户密码认证	P0	第一因子必选。密码使用 Argon2id 哈希存储。登录只需密码，不填用户名；成功后下发 HttpOnly Cookie 会话。未初始化时登录返回 404 `setup_not_configured`。
@@ -90,7 +90,7 @@ AI 推理	本地独立服务	Embedding/Rerank 通过 Xinference/FlagEmbedding �
 
 5. 数据库表结构（核心新增/变更）
 sql
--- 说明：自 v0.4.0 起本系统为单用户模式，不再有 users / user_passkeys / user_recovery_codes 三张表。
+-- 说明：自 v0.5.0 起本系统为单用户模式，不再有 users / user_passkeys / user_recovery_codes 三张表。
 -- 账号状态统一存放在 system_settings 的 auth.* 键里（键名见下表），并由 internal/settings/catalog.go
 -- 提供展示元数据（名称、说明、类型、只读标记、排序）。
 

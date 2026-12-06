@@ -48,6 +48,8 @@ type searchRequest struct {
 	Page             *int    `json:"page"`
 	PageSize         *int    `json:"page_size"`
 	IncludeWithdrawn *bool   `json:"include_withdrawn"`
+	EnableSemantic   *bool   `json:"enable_semantic"`
+	EnableRerank     *bool   `json:"enable_rerank"`
 }
 
 // searchItemView 是单条检索结果的对外视图。
@@ -77,11 +79,12 @@ type searchResponse struct {
 
 // searchService 返回检索服务实例。
 //
-// 说明：Deps 目前还没有 Search 字段（新增依赖字段需要改 internal/api/api.go，
-// 不在本次允许改动的文件范围内），因此这里用 Deps.Pool 构造 internal/search 的服务，
-// 仍然复用既有检索逻辑、不重复实现。
-// 后续若在 Deps 中补上 Search 字段，只需把这一行换成 return s.deps.Search 即可。
+// 优先用注入的 Search（serve 装配时带向量客户端，M2 语义检索才生效）；
+// 测试或未注入时退回按连接池构造的纯工程检索，行为与 M1 一致。
 func (s *server) searchService() *search.Service {
+	if s.deps.Search != nil {
+		return s.deps.Search
+	}
 	return search.New(s.deps.Pool)
 }
 
@@ -188,6 +191,12 @@ func mergeSearchQuery(values url.Values, body *searchRequest) (search.Query, str
 		}
 		if body.IncludeWithdrawn != nil {
 			merged.Set(search.ParamIncludeWithdrawn, strconv.FormatBool(*body.IncludeWithdrawn))
+		}
+		if body.EnableSemantic != nil {
+			merged.Set(search.ParamEnableSemantic, strconv.FormatBool(*body.EnableSemantic))
+		}
+		if body.EnableRerank != nil {
+			merged.Set(search.ParamEnableRerank, strconv.FormatBool(*body.EnableRerank))
 		}
 	}
 

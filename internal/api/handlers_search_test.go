@@ -620,3 +620,55 @@ func TestHandleSearch_QueryParamsOnly(t *testing.T) {
 		t.Errorf("version_match = %q，期望 range", resp.Items[0].VersionMatch)
 	}
 }
+
+// TestHandleSearch_EnableRerankDegrades 断言开启重排但未配置重排服务时，
+// 检索仍然返回 200，并按 M3-01 的口径标记降级原因 rerank_not_configured。
+func TestHandleSearch_EnableRerankDegrades(t *testing.T) {
+	e := newSearchEnv(t)
+
+	seedSearchFixture(t, e.pool, searchFixture{
+		PrimaryID: "CVE-2024-9101",
+		Title:     "nginx 远程代码执行",
+		CVSS:      searchFloat(9.1),
+	})
+
+	rr := e.search(t, searchTestPath, `{"software_name":"nginx","enable_rerank":true}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("开启重排应返回 200，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
+	}
+	resp := decodeSearchResponse(t, rr)
+	if !resp.Degraded {
+		t.Fatalf("未配置重排服务时应标记降级，实际响应 %s", rr.Body.String())
+	}
+	if resp.DegradedReason != "rerank_not_configured" {
+		t.Fatalf("降级原因 = %q，期望 %q", resp.DegradedReason, "rerank_not_configured")
+	}
+	if len(resp.Items) == 0 {
+		t.Fatal("降级时仍应返回纯工程结果")
+	}
+}
+
+// TestHandleSearch_EnableRerankQueryParam 断言 URL 查询参数也能开启重排。
+func TestHandleSearch_EnableRerankQueryParam(t *testing.T) {
+	e := newSearchEnv(t)
+
+	seedSearchFixture(t, e.pool, searchFixture{
+		PrimaryID: "CVE-2024-9102",
+		Title:     "nginx 拒绝服务",
+		CVSS:      searchFloat(7.5),
+	})
+
+	req := httptest.NewRequest(http.MethodPost, searchTestPath+"?enable_rerank=1", bytes.NewReader([]byte(`{"software_name":"nginx"}`)))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: e.cookie})
+	rr := httptest.NewRecorder()
+	e.router.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("查询参数开启重排应返回 200，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
+	}
+	resp := decodeSearchResponse(t, rr)
+	if resp.DegradedReason != "rerank_not_configured" {
+		t.Fatalf("降级原因 = %q，期望 %q", resp.DegradedReason, "rerank_not_configured")
+	}
+}

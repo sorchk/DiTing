@@ -3,7 +3,7 @@
 - 日期：2026-12-05
 - 状态：待评审（已过两轮 builder check 与一次表名确认，修正记录见 §14）
 - 取代：`docs/superpowers/specs/2026-12-04-diting-design.md` 中与多用户相关的部分（§6.1、§6.8、§7、§9、§12 及附录 A 的同步项）
-- 影响版本：v0.4.0（次版本号：整模块重构）
+- 影响版本：**v0.5.0**（次版本号：整模块重构；原定 v0.4.0，因与 M2 向量能力合并发布而顺延，见 §15）
 - **承载 KV 语义的表：`system_settings`（沿用现有表，原地扩列，不新建表、不搬数据）**
 
 ---
@@ -458,7 +458,7 @@ func (s *Service) Delete(ctx context.Context, key string) error
 - `diting admin reset-password <用户名> [--allow-remote]` → `diting admin reset-password [--allow-remote]`：不再接受用户名参数（单用户），改为重置 `system_settings` 的 `auth.password_hash`；仍置 `auth.must_change_password = true`、清零失败计数与锁定、撤销全部会话与**全部未消费的 challenge**（`cmd/diting/admin.go:174` 原为 `WHERE user_id = $1`，删列后改为无条件 `WHERE consumed_at IS NULL`）、写审计 `auth.password_reset_cli`。
 - `diting setup-token [--generate]`：**表与键名都不变**（`auth.setup_token` 本来就在 `system_settings` 里），只需把 `svc.Set(ctx, settings.KeySetupToken, raw, true, nil)`（`cmd/diting/admin.go:303`）改成新签名 `svc.Set(ctx, settings.KeySetupToken, raw, true)`，命令行为不变。
 - `diting mcp-token`：`resolveTokenOwner`（`cmd/diting/cmdtoken.go:225`）删除（`created_by` 列已删），创建令牌时不再解析归属用户。
-- `serve.go`：`bootstrapSetupToken`（`cmd/diting/serve.go:169`）的「是否已初始化」判据从 `SELECT count(*) FROM users` 改为「`system_settings` 里 `auth.password_hash` 是否存在且值非 JSON null」；`appVersion`（`serve.go:32`）同步为 `v0.4.0`。
+- `serve.go`：`bootstrapSetupToken`（`cmd/diting/serve.go:169`）的「是否已初始化」判据从 `SELECT count(*) FROM users` 改为「`system_settings` 里 `auth.password_hash` 是否存在且值非 JSON null」；`appVersion`（`serve.go:32`）同步为 `v0.5.0`。
 
 ### 6.5 审计
 
@@ -524,13 +524,13 @@ func (s *Service) Delete(ctx context.Context, key string) error
 | 认证 | `POST /auth/logout`、`GET /auth/me` | 已实现 | `GET /auth/me` 返回体见 §6.3 |
 | 个人中心 | `POST/PATCH /profile/password` | 已实现 | 改为读写 `system_settings` |
 | 个人中心 | `GET /profile`、`POST /profile/otp/setup`、`/profile/otp/confirm`、`/profile/otp/disable`、`GET/POST /profile/passkeys`、`POST /profile/passkeys/options`、`POST /profile/passkeys/verify`、`DELETE /profile/passkeys/{id}`、`POST /profile/recovery-codes` | 本轮（骨架） | 未实现时返回 `501` |
-| 系统设置 | `GET /settings` | 本轮（已实现） | 按 `group_name` 返回 `system_settings` 的元数据与值（敏感项只回显 `configured` + `hint`），字段全 snake_case |
-| 系统设置 | `PUT /settings`、`POST /settings/test` | 后续 | 批量写入可编辑键 / 连通性测试；本轮前端设置页为只读 |
-| MCP 令牌 | `GET /mcp-tokens`、`POST /mcp-tokens`、`DELETE /mcp-tokens/{id}` | 后续 | 后端目前只有 `internal/mcp/tokens.go` 的底层能力，无 HTTP 端点 |
+| 系统设置 | `GET /settings` | 本轮（已实现） | 按分组返回 `system_settings` 的元数据与值（敏感项只回显 `configured` + `hint`），字段全 snake_case |
+| 系统设置 | `PATCH /settings`、`POST /settings/test` | 本轮（已实现，与 M2 合并） | 按 key 更新（`null` 表示清除该项、回到环境变量口径）/ embedding 与 rerank 连通性测试 |
+| MCP 令牌 | `GET /mcp-tokens`、`POST /mcp-tokens`、`POST /mcp-tokens/{id}/revoke` | 已实现（与 M1.5 合并） | 单用户模式下去掉 `created_by` 外键列，审计以 `username` 标识操作者 |
 | 检索 | `POST /vulnerabilities/search` | 已实现 | 与 MCP 工具共用 service |
-| 导出 | `POST /export`、`GET/POST /export/templates`、`DELETE /export/templates/{id}` | 后续 | M3 |
-| 运维 | `GET /etl/sources`、`POST /etl/sources/{name}/sync`、`GET /etl/backfill`、`GET /healthz` | 后续 | M2 |
-| 审计 | `GET /audit-logs` | 后续 | 目前**没有后端实现**（前端 `web/app/(app)/admin/audit/page.tsx` 是占位页）；本轮只把 `audit_logs.username` 列改好 |
+| 导出 | `POST /export`、`GET/POST /export/templates`、`DELETE /export/templates/{id}` | 已实现（与 M3 合并） | 模板不再记录 `created_by` 外键 |
+| 运维 | `GET /etl/sources`、`POST /etl/sources/{name}/sync`、`GET /etl/backfill`、`GET /healthz` | 已实现（与 M2/M3 合并） | 触发同步的操作者从 `actorID *uuid.UUID` 改为 `actor string`（用户名） |
+| 审计 | `GET /audit-logs` | 已实现（与 M3 合并） | 查询参数由 `user_id`（uuid）改为 `username`；SQL 去掉 `LEFT JOIN users`，直接读 `audit_logs.username` |
 
 **删除**：`GET/POST /users`、`PATCH /users/{id}`、`POST /users/{id}/reset-password` 整组删除。
 
@@ -541,31 +541,33 @@ func (s *Service) Delete(ctx context.Context, key string) error
   "items": [
     {
       "key": "embedding.base_url",
-      "name": "Embedding 服务地址",
+      "label": "向量服务地址",
       "description": "OpenAI 兼容的 Embedding 接口地址",
       "group": "embedding",
-      "value_type": "string",
+      "type": "string",
+      "read_only": false,
       "value": "https://api.example.com/v1",
-      "default_value": "",
-      "is_secret": false,
-      "is_readonly": false,
-      "sort_order": 10
+      "source": "database"
     },
     {
       "key": "embedding.api_key",
-      "name": "Embedding API Key",
+      "label": "向量服务令牌",
       "group": "embedding",
-      "value_type": "string",
-      "value": "",
-      "is_secret": true,
+      "type": "secret",
+      "read_only": false,
       "configured": true,
       "hint": "…ab12",
-      "is_readonly": false,
-      "sort_order": 20
+      "source": "database"
     }
   ]
 }
 ```
+
+> **合并后的口径（2026-12-06）**：设置接口与 M1.5 的设置管理页面合并，最终采用「界面词表 + 库列词表」双层设计——
+> `type` 是界面词表（`string` / `secret` / `int` / `duration` / `bool` / `json`），决定控件与校验；
+> `value_type` 是库列词表（`string` / `number` / `bool` / `json`），受 `system_settings.value_type` 的 CHECK 约束；
+> 由 `valueTypeOf(uiType)` 固定映射（`int` → `number`、`bool` → `bool`、`json` → `json`、其余 → `string`）。
+> 目录（`internal/settings/catalog.go`）是唯一来源：`auth` 组的敏感项（`auth.password_hash`、`auth.setup_token` 等）只进内部目录、不进设置页。
 
 ---
 
@@ -594,7 +596,7 @@ WebAuthn 仍直接用浏览器原生 `navigator.credentials`（`create` / `get` 
 - `docs/superpowers/specs/2026-12-04-diting-design.md`：§6.1 换成单用户表结构、§6.3 的 `export_templates` 去掉 `created_by`、§6.8 的 `system_settings` 段落改写为「通用 KV 表 + 元数据列」、§7 换成改造后的认证流程、§9 换成新接口表、§12 删掉 `/admin/users`、附录 A 的 PRD 同步条目更新。
 - `docs/DiTing-PRD.md`：第 5 节（账号与权限）改写为单用户模式；涉及「多用户」「角色」的需求条目同步修订。
 - `docs/db/2026-12-05-v0.4.0-single-user-settings.sql`：升级脚本（与迁移 0006 一致）；`docs/db/2026-12-05-v0.4.0-single-user-settings-rollback.sql`：回滚脚本。
-- `CHANGELOG.md`：新增 `### v0.4.0 2026-12-05` 段落，按「添加了什么功能 / 修复了什么问题 / 修改或优化了那些东西」三段式。
+- `CHANGELOG.md`：新增 `### v0.5.0 2026-12-06` 段落，按「添加了什么功能 / 修复了什么问题 / 修改或优化了那些东西」三段式。
 - `README.md`：登录说明、部署说明里涉及「初始化创建管理员账号」的描述改为单用户流程；`diting admin reset-password` 用法更新。
 - `docs/web-frontend.md`：页面清单去掉 `/admin/users`、新增 `/setup`；接口对应关系更新。
 
@@ -602,9 +604,9 @@ WebAuthn 仍直接用浏览器原生 `navigator.credentials`（`create` / `get` 
 
 ## 11. 版本号与里程碑
 
-- 版本：v0.3.0 → **v0.4.0**（次版本号：整模块重构，符合 AGENTS.md §5）。
+- 版本：v0.3.0 → **v0.5.0**（次版本号：整模块重构，符合 AGENTS.md §5）。原定 v0.4.0，但 M2 向量能力分支也使用 v0.4.0，合并发布时把本设计顺延为 v0.5.0（见 §15）。
 - 里程碑位置：本设计属于 M1.5（多因子认证完整实现）的前置改造——M1.5 的 OTP/Passkey 实现要落在新的存储模型上，先把模型改掉再实现因子。
-- 推送远程时需：升级版本号、添加 `v0.4.0` tag、提交中文提交信息。
+- 推送远程时需：升级版本号、添加 `v0.5.0` tag、提交中文提交信息。
 
 ---
 
@@ -641,7 +643,7 @@ WebAuthn 仍直接用浏览器原生 `navigator.credentials`（`create` / `get` 
 - `internal/settings/catalog.go`（键名常量与元数据）。
 - `internal/auth/passkey.go`、`internal/auth/recovery.go`。
 - `internal/store/migrations/0007_single_user_settings.sql`、`internal/store/migrations/0008_drop_users.sql`。
-- `docs/db/2026-12-05-v0.4.0-single-user-settings.sql`、`docs/db/2026-12-05-v0.4.0-single-user-settings-rollback.sql`、`docs/db/2026-12-05-v0.4.0-drop-users.sql`。
+- `docs/db/2026-12-05-v0.4.0-single-user-settings.sql`、`docs/db/2026-12-05-v0.4.0-single-user-settings-rollback.sql`、`docs/db/2026-12-05-v0.4.0-drop-users.sql`（脚本文件名沿用 v0.4.0 前缀，与已发布的 v0.4.0 向量能力脚本并存）。
 - `web/app/setup/page.tsx`。
 
 **删除文件**
@@ -668,7 +670,7 @@ WebAuthn 仍直接用浏览器原生 `navigator.credentials`（`create` / `get` 
 | `internal/mcp/audit_sink.go` | `:34` `UserID: ev.UserID` → `Username: ev.Username` |
 | `cmd/diting/admin.go` | `runAdminResetPassword` 去用户名参数；`:170`/`:174` 撤销语句改无条件；`:303` 的 `svc.Set` 改新签名（`:236`/`:271` 读 setup token 不变） |
 | `cmd/diting/cmdtoken.go` | 删 `resolveTokenOwner`（`:225`）及其调用 |
-| `cmd/diting/serve.go` | `bootstrapSetupToken`（`:169`）判据改 `auth.password_hash`；`appVersion`（`:32`）→ `v0.4.0` |
+| `cmd/diting/serve.go` | `bootstrapSetupToken`（`:169`）判据改 `auth.password_hash`；`appVersion`（`:32`）→ `v0.5.0` |
 | `internal/store/migrate_test.go` | `:26`、`:51-53` 的表与列断言更新 |
 | `internal/api/api_test.go`、`internal/api/smoke_test.go`、`internal/api/handlers_profile_test.go`、`internal/mcp/*_test.go`、`internal/auth/*_test.go`、`cmd/diting/admin_test.go` | 随实现同步 |
 | `web/lib/types.ts` | 类型调整（见 §9） |
@@ -729,3 +731,23 @@ WebAuthn 仍直接用浏览器原生 `navigator.credentials`（`create` / `get` 
 | 26 | **实施发现：登录前未初始化要用独立的错误码** | 沿用 `setup_token_not_configured` 会与「初始化令牌不正确」混淆。新增 `setup_not_configured`：登录时系统未初始化 → 404 `setup_not_configured`；`POST /setup` 令牌不对 → 403 `setup_token_not_configured` → §8 |
 
 已核对无误的部分：文档引用的全部 Go 符号与列名（`users.go:14/64/68`、`api.go:132/246/268`、`session.go:156`、`ratelimit.go:17-28`、`settings.go:30-53`、`recorder.go:62`、`admin.go:100/236/271/303`、`cmdtoken.go:225`、`serve.go:169`）；`users` 表列名（`0001_auth.sql:22-33`）；`system_settings` 现有 DDL（`0003_etl_settings.sql:61-67`：`key`/`value JSONB NOT NULL`/`is_secret`/`updated_by`/`updated_at`）；迁移机制（每迁移独立事务，`migrate.go:204-224`）；迁移文件名规范（`migrate.go:37`）；`POST /setup` 当前公开（`api.go:97`）；IP 限流依赖 `audit_logs.detail->>'failed'`（`ratelimit.go:126`）不受删列影响；Argon2id 与 CSRF 策略不变；`internal/settings` 的调用点（`cmd/diting/admin.go:234/236/270/271/302/303`、`cmd/diting/serve.go:75/199/202/239`、`cmd/diting/sync.go:114`）。
+
+
+---
+
+## 15. 与 M1.5 / M2 / M3 的合并（2026-12-06）
+
+本设计（单用户模式 + 通用 KV 存储）与 `feat/m1-backend` 分支（M1.5 设置管理、M2 向量能力、M3 ETL / 审计 / 合规导出）在 2026-12-06 合并，合并带来一批语义调整，均已在本设计内同步：
+
+| # | 合并带来的问题 | 处理 |
+|---|---|---|
+| 27 | **版本号撞车**：两个分支都用 v0.4.0 | M2 向量能力保留 v0.4.0（2026-12-06），本设计顺延为 **v0.5.0**（2026-12-06）；`appVersion` 与 MCP 兜底版本号同步 → §11 |
+| 28 | **设置目录两份**：`internal/settings/catalog.go` 原本两份（我方 29 键 map + 集成侧 15 键 slice） | 统一为一份 slice + 一份内部 `authCatalog`；`Type`（界面词表）与 `ValueType`（库列词表）分层，`valueTypeOf()` 固定映射 → §5.2、§8 |
+| 29 | **设置接口形状不一致**：我方只读 GET、集成侧 GET/PATCH/test | 采用集成侧完整实现（GET/PATCH/test），字段名以集成侧为准；`auth` 组敏感项只进内部目录、不进设置页 → §8 |
+| 30 | **`settings.Set` 的 `by *uuid.UUID` 参数**：集成侧会写 `updated_by` 列，而该列已被本设计的 0008 迁移删除 | `Set` 统一为 4 参 `Set(ctx, key, value, secret)`，不再写 `updated_by` → §6.1 |
+| 31 | **`requireAdmin` 依赖 `users.role`** | 单用户模式下系统只有一个身份，`requireAdmin` 保留但恒放行（区分管理类路由的语义标记）→ §6.3 |
+| 32 | **审计查询依赖 `LEFT JOIN users`** | `audit.Query` 去掉 `UserID *uuid.UUID`，改 `Username string`；SQL 直接读 `audit_logs.username`，过滤参数由 `user_id` 改为 `username` → §5.4、§8 |
+| 33 | **`mcp_tokens.created_by` / `export_templates.created_by` 外键列** | 两列已被 0008 迁移删除；令牌与导出模板不再记录创建者外键，审计以 `username` 标识 → §5.4 |
+| 34 | **触发同步的 `actorID *uuid.UUID`** | 改为 `actor string`（用户名）；`audit.Event` 的 `UserID` 字段在合并前已改为 `Username` → §6.3 |
+| 35 | **迁移编号双方都用 0007 / 0008** | 迁移 version 取「文件名去掉 `.sql`」全串（`internal/store/migrate.go:41`），同号不同名互不冲突；排序为 `0007_embedding_vectors` < `0007_single_user_settings` < `0008_drop_users` < `0008_embedding_retry_backoff`，互不依赖 → §5.5 |
+| 36 | **集成侧测试大量依赖 `users` 表** | 全部改为单用户口径：不建用户行、会话不带用户、`NewLimiter` 传 settings 服务、`SyncTrigger` 用字符串操作者 → §12 |

@@ -72,6 +72,26 @@ func CreateToken(ctx context.Context, pool *pgxpool.Pool, name string) (string, 
 	return plaintext, id, nil
 }
 
+// RevokeToken 吊销一条令牌。
+//
+// 吊销后该令牌立即失效（校验时 revoked_at IS NULL 才通过）。
+// 重复吊销不算错误：界面上「吊销」是幂等操作。
+func RevokeToken(ctx context.Context, pool *pgxpool.Pool, id uuid.UUID) error {
+	if pool == nil {
+		return errors.New("未配置数据库连接池")
+	}
+	tag, err := pool.Exec(ctx,
+		`UPDATE mcp_tokens SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL`, id)
+	if err != nil {
+		return fmt.Errorf("吊销令牌失败：%w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		// 行不存在或已吊销：都视为「已经是吊销状态」，不报错。
+		return nil
+	}
+	return nil
+}
+
 // TokenSummary 是令牌的公开信息（不含任何可用于认证的内容）。
 type TokenSummary struct {
 	ID         uuid.UUID

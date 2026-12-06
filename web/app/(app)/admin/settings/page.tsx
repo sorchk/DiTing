@@ -1,13 +1,17 @@
 "use client";
 
-// 系统设置页：按后端返回的元数据自动渲染。
+// 系统设置（仅管理员）：检索增强、代理与数据同步参数。
 //
-// system_settings 是通用 KV 表，每一项自带名称、说明、类型、分组、
-// 敏感与只读标记，因此这里不硬编码字段，而是按 value_type 选控件。
-// 写入接口（PUT /settings）本轮尚未实现，保存按钮保持禁用。
+// 对应接口：
+//   GET   /api/v1/settings        列出设置项（敏感项只回显是否已配置）
+//   PATCH /api/v1/settings        更新设置（null 表示清除该项，回落环境变量）
+//   POST  /api/v1/settings/test   连通性测试（embedding / rerank）
+//
+// 设置项目录由后端给出（internal/settings/catalog.go），前端只按 group 分组展示，
+// 不在前端硬编码具体项，避免两边目录不一致。
 
-import { useEffect, useMemo, useState } from "react";
-import { Loader2, Save, Settings2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Loader2, Plug, Save } from "lucide-react";
 import { toast } from "sonner";
 
 import { Protected } from "@/components/protected";
@@ -16,32 +20,76 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
-import { apiGet, errorMessage } from "@/lib/api";
-import type { SettingsItem, SettingsListResponse } from "@/lib/types";
+import { apiGet, apiPatch, apiPost, errorMessage } from "@/lib/api";
+import type { SettingItem, SettingsResponse, SettingsTestResponse } from "@/lib/types";
 
-/** 分组的中文名与说明。 */
-const GROUP_LABELS: Record<string, { label: string; description: string }> = {
-  auth: { label: "认证", description: "系统唯一用户的账号状态与凭据。" },
-  embedding: { label: "向量模型", description: "漏洞描述向量化所用的嵌入模型服务。" },
-  rerank: { label: "重排模型", description: "检索结果重排所用的模型服务。" },
-  ai: { label: "AI 代理", description: "大模型调用所经过的代理地址。" },
-  etl: { label: "数据同步", description: "漏洞情报同步任务的行为参数。" },
+/** 分组标题与说明。 */
+const GROUP_META: Record<string, { title: string; description: string }> = {
+  auth: { title: "认证", description: "单用户模式下的账号状态，只读展示。" },
+  embedding: { title: "向量服务", description: "语义检索的向量模型接入参数。" },
+  rerank: { title: "重排服务", description: "检索结果重排（rerank）服务接入参数。" },
+  ai: { title: "AI 代理", description: "访问外部服务时使用的代理。" },
+  etl: { title: "数据同步", description: "漏洞数据抓取与同步参数。" },
 };
 
-/** 设置页主体。 */
-function SettingsContent() {
-  const [items, setItems] = useState<SettingsItem[] | null>(null);
-  const [loading, setLoading] = useState(true);
+/** 分组展示顺序。 */
+const GROUP_ORDER = ["auth", "embedding", "rerank", "ai", "etl"];
+
+/** 设置项类型是布尔。 */
+function isBoolItem(item: SettingItem): boolean {
+  return item.type === "bool";
+}
+
+/** 设置项类型是敏感项。 */
+function isSecretItem(item: SettingItem): boolean {
+  return item.type === "secret";
+}
+
+/** 系统设置页主体。 */
+function SettingsAdmin() {
+  const [items, setItems] = useState<SettingItem[]>([]);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState<string | null>(null);
+
+  const fetchItems = useCallback(async (): Promise<SettingItem[]> => {
+    const response = await apiGet<SettingsResponse>("/settings");
+    return response.items ?? [];
+  }, []);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const data = await fetchItems();
+      setItems(data);
+      const next: Record<string, string> = {};
+      for (const item of data) {
+        next[item.key] = item.value ?? "";
+      }
+      setDrafts(next);
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setLoading(false);
+    }
+  }, [fetchItems]);
 
   useEffect(() => {
     let active = true;
 
     void (async () => {
       try {
-        const result = await apiGet<SettingsListResponse>("/settings");
-        if (active) setItems(result.items ?? []);
+        const data = await fetchItems();
+        if (!active) return;
+        setItems(data);
+        const next: Record<string, string> = {};
+        for (const item of data) {
+          next[item.key] = item.value ?? "";
+        }
+        setDrafts(next);
       } catch (error) {
         if (active) toast.error(errorMessage(error));
       } finally {
@@ -52,183 +100,228 @@ function SettingsContent() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [fetchItems]);
 
-  // 按分组归拢，组内按 sort_order 排序。
+  /** 按分组归拢设置项。 */
   const groups = useMemo(() => {
-    if (!items) return [];
-    const map = new Map<string, SettingsItem[]>();
+    const map = new Map<string, SettingItem[]>();
     for (const item of items) {
       const bucket = map.get(item.group) ?? [];
       bucket.push(item);
       map.set(item.group, bucket);
     }
-    return Array.from(map.entries())
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([group, list]) => ({
-        group,
-        meta: GROUP_LABELS[group] ?? { label: group, description: "" },
-        list: list.sort((x, y) => x.sort_order - y.sort_order),
-      }));
+    return Array.from(map.entries()).sort(
+      (a, b) => GROUP_ORDER.indexOf(a[0]) - GROUP_ORDER.indexOf(b[0]),
+    );
   }, [items]);
 
-  function updateDraft(key: string, value: string) {
+  /** 更新草稿。 */
+  const setDraft = useCallback((key: string, value: string) => {
     setDrafts((prev) => ({ ...prev, [key]: value }));
-  }
+  }, []);
 
-  if (loading) {
-    return (
-      <div className="flex items-center gap-2 py-12 text-sm text-muted-foreground">
-        <Loader2 className="size-4 animate-spin" aria-hidden />
-        正在读取系统设置…
-      </div>
-    );
-  }
+  /** 保存某个分组里被改动的项。 */
+  const saveGroup = useCallback(
+    async (group: string) => {
+      const groupItems = items.filter((item) => item.group === group);
+      const values: Record<string, string | boolean | null> = {};
 
-  return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-end justify-between gap-3">
-        <div className="space-y-1">
-          <h1 className="text-2xl font-semibold tracking-tight">系统设置</h1>
-          <p className="text-sm text-muted-foreground">
-            全部设置项存放在同一张 KV 表里，页面按后端元数据自动渲染。
-          </p>
-        </div>
-        <Button disabled title="保存接口（PUT /api/v1/settings）尚未实现">
-          <Save className="size-4" aria-hidden />
-          保存
-        </Button>
-      </div>
+      for (const item of groupItems) {
+        if (item.read_only) continue;
+        const draft = drafts[item.key] ?? "";
 
-      <div className="rounded-lg border border-dashed p-3 text-xs text-muted-foreground">
-        保存接口（PUT /api/v1/settings）本轮尚未实现，因此本页只读；如需修改请在服务端用
-        <code className="mx-1 rounded bg-muted px-1">diting admin</code> 子命令或直接改配置后重启。
-      </div>
+        if (isBoolItem(item)) {
+          const current = item.value === "true";
+          if (draft !== (current ? "true" : "false")) {
+            values[item.key] = draft === "true";
+          }
+          continue;
+        }
 
-      {groups.map(({ group, meta, list }) => (
-        <Card key={group}>
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <Settings2 className="size-4 text-muted-foreground" aria-hidden />
-              {meta.label}
-              <Badge variant="outline" className="font-mono text-xs">
-                {group}
-              </Badge>
-            </CardTitle>
-            {meta.description ? <CardDescription>{meta.description}</CardDescription> : null}
-          </CardHeader>
-          <CardContent className="space-y-5">
-            {list.map((item) => (
-              <SettingRow
-                key={item.key}
-                item={item}
-                value={drafts[item.key] ?? defaultInputValue(item)}
-                onChange={(next) => updateDraft(item.key, next)}
-              />
-            ))}
-          </CardContent>
-        </Card>
-      ))}
-    </div>
+        if (isSecretItem(item)) {
+          // 敏感项：空输入表示「不改动」，保持原值。
+          if (draft !== "") values[item.key] = draft;
+          continue;
+        }
+
+        if (draft !== (item.value ?? "")) {
+          values[item.key] = draft;
+        }
+      }
+
+      if (Object.keys(values).length === 0) {
+        toast.info("没有需要保存的改动");
+        return;
+      }
+
+      setSaving(true);
+      try {
+        await apiPatch("/settings", { values });
+        toast.success("设置已保存");
+        await load();
+      } catch (error) {
+        toast.error(errorMessage(error));
+      } finally {
+        setSaving(false);
+      }
+    },
+    [drafts, items, load],
   );
-}
 
-/** 单个设置项的输入框初值。 */
-function defaultInputValue(item: SettingsItem): string {
-  if (item.value === null || item.value === undefined) return "";
-  if (typeof item.value === "boolean") return item.value ? "true" : "false";
-  if (typeof item.value === "object") return JSON.stringify(item.value);
-  return String(item.value);
-}
+  /** 清除某一项（回到环境变量口径）。 */
+  const clearItem = useCallback(
+    async (item: SettingItem) => {
+      setSaving(true);
+      try {
+        await apiPatch("/settings", { values: { [item.key]: null } });
+        toast.success(`已清除「${item.label}」`);
+        await load();
+      } catch (error) {
+        toast.error(errorMessage(error));
+      } finally {
+        setSaving(false);
+      }
+    },
+    [load],
+  );
 
-/** 单个设置项的行。 */
-function SettingRow({
-  item,
-  value,
-  onChange,
-}: {
-  item: SettingsItem;
-  value: string;
-  onChange: (next: string) => void;
-}) {
-  const disabled = item.is_readonly;
+  /** 连通性测试。 */
+  const runTest = useCallback(async (target: string) => {
+    setTesting(target);
+    try {
+      const response = await apiPost<SettingsTestResponse>("/settings/test", { target });
+      if (response.ok) {
+        toast.success(`${response.detail ?? "连通正常"}（${response.latency_ms} ms）`);
+      } else {
+        toast.error(response.message || "连通失败");
+      }
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setTesting(null);
+    }
+  }, []);
 
   return (
-    <div className="space-y-2 border-t pt-4 first:border-t-0 first:pt-0">
-      <div className="flex flex-wrap items-center gap-2">
-        <Label htmlFor={`setting-${item.key}`}>{item.name || item.key}</Label>
-        <code className="rounded bg-muted px-1 font-mono text-xs text-muted-foreground">
-          {item.key}
-        </code>
-        {item.is_secret ? <Badge variant="secondary">敏感</Badge> : null}
-        {disabled ? <Badge variant="outline">只读</Badge> : null}
-      </div>
-
-      {item.description ? (
-        <p className="text-xs text-muted-foreground">{item.description}</p>
-      ) : null}
-
-      {item.is_secret ? (
-        <div className="flex items-center gap-3">
-          <Input
-            id={`setting-${item.key}`}
-            type="password"
-            value={value}
-            disabled={disabled}
-            onChange={(event) => onChange(event.target.value)}
-            placeholder={item.configured ? "已配置，留空表示不修改" : "尚未配置"}
-          />
-          {item.configured ? (
-            <span className="shrink-0 text-xs text-muted-foreground">
-              已配置{item.hint ? `（${item.hint}）` : ""}
-            </span>
-          ) : (
-            <span className="shrink-0 text-xs text-muted-foreground">尚未配置</span>
-          )}
+    <div className="flex flex-col gap-6">
+      {loading ? (
+        <div className="flex flex-col gap-3">
+          <Skeleton className="h-32 w-full" />
+          <Skeleton className="h-32 w-full" />
+          <Skeleton className="h-32 w-full" />
         </div>
-      ) : item.value_type === "bool" ? (
-        <div className="flex items-center gap-2">
-          <Switch
-            id={`setting-${item.key}`}
-            checked={value === "true"}
-            disabled={disabled}
-            onCheckedChange={(checked) => onChange(checked ? "true" : "false")}
-          />
-          <span className="text-xs text-muted-foreground">{value === "true" ? "已启用" : "未启用"}</span>
-        </div>
-      ) : item.value_type === "number" ? (
-        <Input
-          id={`setting-${item.key}`}
-          type="number"
-          value={value}
-          disabled={disabled}
-          onChange={(event) => onChange(event.target.value)}
-          className="max-w-xs"
-        />
-      ) : item.value_type === "json" ? (
-        <Input
-          id={`setting-${item.key}`}
-          value={value}
-          disabled={disabled}
-          onChange={(event) => onChange(event.target.value)}
-          className="font-mono text-xs"
-          placeholder="{}"
-        />
       ) : (
-        <Input
-          id={`setting-${item.key}`}
-          value={value}
-          disabled={disabled}
-          onChange={(event) => onChange(event.target.value)}
-          className="max-w-xl"
-        />
-      )}
+        groups.map(([group, groupItems]) => {
+          const meta = GROUP_META[group] ?? { title: group, description: "" };
+          const testable = group === "embedding" || group === "rerank";
 
-      {disabled ? (
-        <p className="text-xs text-muted-foreground">
-          该项由系统维护，请通过命令行或初始化流程修改。
-        </p>
-      ) : null}
+          return (
+            <Card key={group}>
+              <CardHeader>
+                <div className="flex items-center justify-between gap-4">
+                  <div>
+                    <CardTitle>{meta.title}</CardTitle>
+                    <CardDescription>{meta.description}</CardDescription>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {testable ? (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        disabled={testing !== null}
+                        onClick={() => void runTest(group)}
+                      >
+                        {testing === group ? (
+                          <Loader2 className="size-4 animate-spin" />
+                        ) : (
+                          <Plug className="size-4" />
+                        )}
+                        测试连通
+                      </Button>
+                    ) : null}
+                    <Button size="sm" disabled={saving} onClick={() => void saveGroup(group)}>
+                      {saving ? (
+                        <Loader2 className="size-4 animate-spin" />
+                      ) : (
+                        <Save className="size-4" />
+                      )}
+                      保存
+                    </Button>
+                  </div>
+                </div>
+              </CardHeader>
+              <CardContent>
+                <div className="flex flex-col gap-5">
+                  {groupItems.map((item) => {
+                    const draft = drafts[item.key] ?? "";
+
+                    return (
+                      <div key={item.key} className="flex flex-col gap-2">
+                        <div className="flex items-center gap-2">
+                          <Label htmlFor={`setting-${item.key}`}>{item.label}</Label>
+                          {item.read_only ? (
+                            <Badge variant="secondary">只读</Badge>
+                          ) : null}
+                          {isSecretItem(item) && item.configured ? (
+                            <Badge className="bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                              已配置
+                            </Badge>
+                          ) : null}
+                          {item.source === "env" ? (
+                            <Badge variant="outline">来自环境变量</Badge>
+                          ) : null}
+                        </div>
+
+                        {item.description ? (
+                          <p className="text-muted-foreground text-sm">{item.description}</p>
+                        ) : null}
+
+                        <div className="flex items-center gap-2">
+                          {isBoolItem(item) ? (
+                            <Switch
+                              id={`setting-${item.key}`}
+                              checked={draft === "true"}
+                              disabled={item.read_only || saving}
+                              onCheckedChange={(checked) => setDraft(item.key, checked ? "true" : "false")}
+                            />
+                          ) : (
+                            <Input
+                              id={`setting-${item.key}`}
+                              className="max-w-xl"
+                              type={isSecretItem(item) ? "password" : "text"}
+                              value={draft}
+                              disabled={item.read_only || saving}
+                              placeholder={
+                                isSecretItem(item) && item.configured
+                                  ? `已配置（尾号 ${item.hint ?? ""}），留空表示不改动`
+                                  : "未配置"
+                              }
+                              onChange={(event) => setDraft(item.key, event.target.value)}
+                            />
+                          )}
+
+                          {item.source === "database" && !item.read_only ? (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={saving}
+                              onClick={() => void clearItem(item)}
+                            >
+                              清除
+                            </Button>
+                          ) : null}
+                        </div>
+
+                        <p className="text-muted-foreground font-mono text-xs">{item.key}</p>
+                      </div>
+                    );
+                  })}
+                </div>
+              </CardContent>
+            </Card>
+          );
+        })
+      )}
     </div>
   );
 }
@@ -237,7 +330,7 @@ function SettingRow({
 export default function SettingsAdminPage() {
   return (
     <Protected>
-      <SettingsContent />
+      <SettingsAdmin />
     </Protected>
   );
 }

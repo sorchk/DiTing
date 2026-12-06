@@ -1,0 +1,123 @@
+name: CI
+
+# CI 定义（M0-05）。
+#
+# 两条主线，与本地 Makefile 的 lint / test / web-check 一一对应：
+#   - backend：gofmt + go vet + 单元测试（需要带 pgvector 的 PostgreSQL）
+#   - frontend：Radix 依赖检查 + ESLint + 类型检查 + 静态导出构建
+#
+# 为什么测试必须带数据库：绝大多数测试不是纯函数测试——它们在独立 schema 里
+# 跑真实迁移与真实 SQL（检索、ETL、认证、设置、MCP、向量）。没有数据库这些
+# 测试会全部 t.Skip，CI 就变成了「什么都没检查」的空跑。
+#
+# 为什么需要 pgvector：M2 之后的迁移会建 vector(1024) 列与 HNSW 索引，
+# 缺扩展时迁移直接失败。因此这里用 pgvector 官方镜像，并在测试前建扩展。
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+# 同一分支的新提交取消旧运行，避免浪费额度。
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GO_VERSION: "1.27"
+  NODE_VERSION: "24"
+  PGPASSWORD: diting
+
+jobs:
+  backend:
+    name: 后端 lint + 测试
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        # pgvector 官方镜像：带 vector 扩展，测试与迁移都能直接用。
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: diting
+          POSTGRES_PASSWORD: diting
+          POSTGRES_DB: diting
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U diting -d diting"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: 安装 pgvector 扩展
+        # 迁移 0007 需要 vector 类型。测试账号是超级用户，可以自己建扩展；
+        # 扩展装在 public，测试连接的 search_path 是 "<测试 schema>, public"。
+        run: |
+          for i in $(seq 1 30); do
+            if pg_isready -h 127.0.0.1 -p 5432 -U diting -d diting; then break; fi
+            sleep 2
+          done
+          PGPASSWORD=diting psql -h 127.0.0.1 -p 5432 -U diting -d diting \
+            -v ON_ERROR_STOP=1 \
+            -c "CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;" \
+            -c "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;"
+
+      - name: 格式与静态检查
+        run: make lint
+
+      - name: 单元测试
+        env:
+          DATABASE_URL: postgres://diting:diting@127.0.0.1:5432/diting
+          DITING_TEST_DATABASE_URL: postgres://diting:diting@127.0.0.1:5432/diting
+          # 测试不需要真实向量服务：向量化用例自己起 httptest 服务，
+          # 环境里留空即可（留空时走「未配置 → 降级」这条路径）。
+          EMBEDDING_BASE_URL: ""
+          EMBEDDING_API_KEY: ""
+          EMBEDDING_MODEL: ""
+          EMBEDDING_DIM: "1024"
+          OTP_ENCRYPTION_KEY: "0000000000000000000000000000000000000000000000000000000000000000"
+          PUBLIC_ORIGIN: http://127.0.0.1:9191
+          WEBAUTHN_RP_ORIGIN: http://127.0.0.1:9191
+          SETUP_TOKEN: ci-setup-token
+        run: make test
+
+      - name: 构建二进制
+        run: make build
+
+  frontend:
+    name: 前端检查 + 构建
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: 安装 pnpm
+        run: corepack enable && corepack prepare pnpm@11.24.0 --activate
+
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 静态检查（Radix + ESLint + 类型）
+        run: pnpm run check:radix && pnpm run lint && pnpm run typecheck
+
+      - name: 构建静态产物
+        run: pnpm run build

@@ -4,7 +4,7 @@
 //
 // 数据来源：POST /api/v1/vulnerabilities/search（internal/api/handlers_search.go），
 // 请求字段与 internal/search.Query 一致：software_name / version / keyword /
-// sort / page / page_size / include_withdrawn。
+// sort / page / page_size / include_withdrawn / enable_semantic / enable_rerank。
 
 import { useCallback, useState } from "react";
 import { AlertTriangle, Loader2, RotateCcw, Search as SearchIcon } from "lucide-react";
@@ -42,6 +42,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { apiPost, errorMessage } from "@/lib/api";
 import {
+  DEGRADED_REASON_LABELS,
   ENHANCEMENT_STATUS_LABELS,
   SEVERITY_CLASSES,
   SEVERITY_LABELS,
@@ -77,6 +78,10 @@ interface SearchForm {
   sort: string;
   pageSize: string;
   includeWithdrawn: boolean;
+  /** 是否开启语义检索（M2-08）：未配置向量服务时后端降级为纯工程结果。 */
+  enableSemantic: boolean;
+  /** 是否开启重排（M3-01）：未配置重排服务时后端保留原排序并标记降级原因。 */
+  enableRerank: boolean;
 }
 
 /** 初始表单状态。 */
@@ -87,6 +92,8 @@ const INITIAL_FORM: SearchForm = {
   sort: "cvss",
   pageSize: "20",
   includeWithdrawn: false,
+  enableSemantic: false,
+  enableRerank: false,
 };
 
 /** 检索页主体。 */
@@ -109,6 +116,8 @@ function SearchWorkbench() {
           page: nextPage,
           page_size: Number(nextForm.pageSize),
           include_withdrawn: nextForm.includeWithdrawn,
+          enable_semantic: nextForm.enableSemantic,
+          enable_rerank: nextForm.enableRerank,
         };
         const response = await apiPost<SearchResponse>("/vulnerabilities/search", payload);
         setResult(response);
@@ -166,7 +175,8 @@ function SearchWorkbench() {
           <div>
             <p className="font-medium">检索结果已降级</p>
             <p className="text-xs text-muted-foreground">
-              {result.degraded_reason || "部分数据源不可用，结果可能不完整。"}
+              {labelOf(DEGRADED_REASON_LABELS, result.degraded_reason) ||
+                "部分数据源不可用，结果可能不完整。"}
             </p>
           </div>
         </div>
@@ -260,6 +270,36 @@ function SearchWorkbench() {
                     onClick={() => setForm({ ...form, includeWithdrawn: !form.includeWithdrawn })}
                   >
                     {form.includeWithdrawn ? "包含已撤回" : "仅有效漏洞"}
+                  </Button>
+                </div>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="enable-rerank">结果重排</Label>
+                <div className="flex h-8 items-center">
+                  <Button
+                    type="button"
+                    id="enable-rerank"
+                    variant={form.enableRerank ? "secondary" : "outline"}
+                    size="sm"
+                    onClick={() => setForm({ ...form, enableRerank: !form.enableRerank })}
+                    title="用重排模型对当前结果重新排序；未配置重排服务时后端保留原排序并标记降级原因"
+                  >
+                    {form.enableRerank ? "已开启" : "未开启"}
+                  </Button>
+                </div>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="enable-semantic">语义检索</Label>
+                <div className="flex h-8 items-center">
+                  <Button
+                    type="button"
+                    id="enable-semantic"
+                    variant={form.enableSemantic ? "secondary" : "outline"}
+                    size="sm"
+                    onClick={() => setForm({ ...form, enableSemantic: !form.enableSemantic })}
+                    title="语义检索用向量召回补充纯工程结果；未配置向量服务时后端会自动降级并标记原因"
+                  >
+                    {form.enableSemantic ? "已开启" : "未开启"}
                   </Button>
                 </div>
               </div>
