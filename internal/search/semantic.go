@@ -56,6 +56,11 @@ type Embedder interface {
 // semanticTopK 是语义召回条数（§11：pgvector 余弦 top-K，K=50）。
 const semanticTopK = 50
 
+// semanticEfSearch 是语义召回时的 hnsw.ef_search 取值。
+// 取 100 而不是默认的 40：实测 recall@50 从 0.607 提升到 0.750、recall@10 到 1.000，
+// 代价是 P95 从 13ms 升到 16.6ms（详见 docs/perf/hnsw-benchmark.md）。
+const semanticEfSearch = 100
+
 // semanticCandidate 是一条语义召回的候选。
 type semanticCandidate struct {
 	vulnID     string
@@ -94,7 +99,20 @@ func (s *Service) semanticSearch(ctx context.Context, q Query) ([]semanticCandid
 
 	// 余弦距离用 pgvector 的 <=> 运算符，配合 HNSW 索引（vector_cosine_ops）。
 	// 排序用「距离升序」= 相似度降序；同时只取有向量的行（向量未就绪不参与）。
-	rows, err := s.pool.Query(ctx, `
+	//
+	// hnsw.ef_search 默认 40 时 recall@50 只有 0.607，语义召回会漏掉一批真邻居；
+	// 实测（docs/perf/hnsw-benchmark.md）ef_search=100 时 recall@10=1.000、
+	// recall@50=0.750，P95 16.6ms，仍远低于 M2 的 800ms 验收线，故这里显式提高。
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("%w: 开启语义召回事务失败: %v", errEmbeddingUnavailable, err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET LOCAL hnsw.ef_search = "+strconv.Itoa(semanticEfSearch)); err != nil {
+		return nil, fmt.Errorf("%w: 设置 hnsw.ef_search 失败: %v", errEmbeddingUnavailable, err)
+	}
+
+	rows, err := tx.Query(ctx, `
 		SELECT v.id::text, v.embedding <=> $1::vector AS distance
 		  FROM vulnerabilities v
 		 WHERE v.embedding IS NOT NULL

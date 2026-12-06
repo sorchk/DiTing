@@ -24,6 +24,11 @@
 //  3. 漏洞 ID 过滤一律用 uuid 比较（v.id = ANY($1::uuid[])），
 //     不用 v.id::text = ANY($1::text[])——后者无法用主键索引，
 //     实测 2.3 万个 ID 要 65 秒。
+//  4. 关键字过滤用 ILIKE 子串包含，而不是 similarity() > 阈值：
+//     后者既误杀（整段文本与关键字的相似度要超过 0.15，实际几乎不成立，
+//     真库实测 product='nginx' 的 491 条漏洞加上关键字后只剩 4 条），
+//     又走不了索引（真库实测全表扫描 25 秒）。ILIKE 能命中 trigram 索引，
+//     真库实测 22ms（见 keywordFilter 的注释）。
 package search
 
 import (
@@ -46,8 +51,6 @@ const (
 	aliasSimilarityThreshold = 0.3
 	// productSimilarityThreshold 受影响产品名 trigram 相似度阈值。
 	productSimilarityThreshold = 0.3
-	// keywordSimilarityThreshold 标题+描述的 trigram 相似度阈值。
-	keywordSimilarityThreshold = 0.15
 )
 
 // 分页默认值与上限。
@@ -805,18 +808,11 @@ func (s *Service) buildSearchQuery(scope *productScope, keyword string, includeW
 		where += " AND v.status = 'active'"
 	}
 
-	// 关键字过滤：标题+描述的 trigram 相似度匹配。
-	//
-	// 这里用 similarity() > 阈值 而不是 % 运算符：% 的语义是 word_similarity
-	//（拿"最像的词"整体比），与计划里约定的 similarity() > 0.15 不是一回事，
-	// 不能悄悄换。代价是 similarity() 走不了 GIN 索引——但配合产品维度的
-	// hits CTE 后只在收窄后的漏洞集合上算，实际开销可接受。
+	// 关键字过滤：标题或描述里包含关键字（子串包含、大小写不敏感）。
 	if keyword != "" {
-		args = append(args, keyword)
-		where += fmt.Sprintf(
-			" AND similarity((coalesce(v.title,'') || ' ' || coalesce(v.description,'')), $%d) > $%d",
-			len(args), len(args)+1)
-		args = append(args, keywordSimilarityThreshold)
+		var clause string
+		args, clause = appendKeywordFilter(args, keyword)
+		where += clause
 	}
 
 	args = append(args, pageSize)

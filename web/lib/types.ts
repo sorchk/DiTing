@@ -246,3 +246,40 @@ export const EXPORT_FIELD_CATALOG: { value: string; label: string }[] = [
   { value: "cnvd_id", label: "CNVD 编号" },
   { value: "affected_products", label: "受影响产品" },
 ];
+
+/**
+ * 二次因子登录完成响应（POST /auth/login/otp、/auth/login/recovery）。
+ *
+ * 单用户模式：会话建立后前端统一再取一次 GET /auth/me 拿用户信息，
+ * 这里只回显用户名与实际使用的认证级别。
+ */
+export interface SecondFactorLoginResponse {
+  ok: boolean;
+  username: string;
+  auth_level: string;
+}
+
+/** 二次因子状态（GET /profile/factors）。 */
+export interface ProfileFactors {
+  otp_enabled: boolean;
+  otp_confirmed_at: string | null;
+  passkey_count: number;
+  recovery_codes_remaining: number;
+}
+
+/** OTP 绑定响应（POST /profile/otp/setup）。 */
+export interface OTPSetupResponse {
+  secret: string;
+  provisioning_uri: string;
+}
+
+/** 恢复码响应（POST /profile/otp/confirm、/profile/recovery/regenerate）。 */
+export interface RecoveryCodesResponse {
+  recovery_codes: string[];
+}
+
+/** 个人资料更新响应（PATCH /profile）。 */
+export interface ProfileUpdateResponse {
+  ok: boolean;
+  username: string;
+}

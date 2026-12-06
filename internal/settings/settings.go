@@ -628,3 +628,23 @@ func secretHint(val any) string {
 	}
 	return "…" + text[len(text)-secretHintLen:]
 }
+
+// EncryptSecret 用设置服务的密钥加密明文，返回可直接入库的字节。
+//
+// 信封格式与敏感设置项一致（{"enc":true,"data":"base64(nonce‖ciphertext)"}），
+// 供 TOTP 密钥这类「不入设置表、但要加密落库」的字段复用同一套密钥管理。
+func (s *Service) EncryptSecret(plain string) ([]byte, error) {
+	return s.encrypt(plain)
+}
+
+// DecryptSecret 解密 EncryptSecret 的产物。
+func (s *Service) DecryptSecret(raw []byte) (string, error) {
+	var payload encPayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return "", fmt.Errorf("解析密文失败：%w", err)
+	}
+	if !payload.Enc {
+		return "", errors.New("密文格式不正确")
+	}
+	return s.decrypt(payload.Data)
+}

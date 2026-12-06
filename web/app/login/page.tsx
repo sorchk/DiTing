@@ -1,10 +1,15 @@
 "use client";
 
-// 登录页：单用户模式，登录只需要密码。
+// 登录页：单用户模式，登录只需要密码；启用了二次因子时再走一步验证。
 //
 // 系统只有一个身份（默认 DiTing），因此没有用户名输入框。
-// 二次因子（OTP / Passkey / 恢复码）后端路由本轮返回 501，
-// 这里保留界面结构并给出「尚未开放」提示。
+//
+// 后端契约：
+//   POST /auth/login          → {ok, username} 或 {need_second_factor, challenge_id, available_factors}
+//   POST /auth/login/otp      → {ok, username, auth_level}
+//   POST /auth/login/recovery → {ok, username, auth_level}
+//
+// need_second_factor 为 true 时还没有建立会话，必须再走一步验证。
 
 import { useState } from "react";
 import Link from "next/link";
@@ -13,31 +18,43 @@ import { KeyRound, Loader2, LogIn, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 
 import { useAuth } from "@/components/auth-provider";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp";
 import { Label } from "@/components/ui/label";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ApiError, apiGet, apiPost, errorMessage } from "@/lib/api";
-import type { LoginResponse, SessionUser } from "@/lib/types";
+import type { LoginResponse, SecondFactorLoginResponse, SessionUser } from "@/lib/types";
 
-/** 登录方式。 */
-type LoginTab = "password" | "otp" | "passkey" | "recovery";
+/** 二次因子方式。 */
+type Factor = "otp" | "recovery";
+
+/** 待完成的二次因子登录。 */
+interface PendingSecondFactor {
+  challengeId: string;
+  factors: Factor[];
+}
 
 /** 登录页。 */
 function LoginPage() {
   const router = useRouter();
   const { setUser } = useAuth();
 
-  const [tab, setTab] = useState<LoginTab>("password");
   const [password, setPassword] = useState("");
+  const [pending, setPending] = useState<PendingSecondFactor | null>(null);
+  const [otpCode, setOtpCode] = useState("");
   const [recoveryCode, setRecoveryCode] = useState("");
   const [submitting, setSubmitting] = useState(false);
   // 系统尚未初始化时为真：展示「前往初始化」的提示条。
   const [notInitialized, setNotInitialized] = useState(false);
-  // 密码已通过、需要二次因子：保存挑战 ID 与可用因子。
-  const [challenge, setChallenge] = useState<{ id: string; factors: string[] } | null>(null);
+
+  /** 二次因子通过后统一取一次用户信息，决定跳转目标。 */
+  async function finishLogin() {
+    const me = await apiGet<SessionUser>("/auth/me");
+    setUser(me);
+    toast.success("登录成功");
+    router.replace(me.must_change_password ? "/profile" : "/search");
+  }
 
   async function handlePasswordLogin(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -54,20 +71,19 @@ function LoginPage() {
 
       // 需要二次因子：后端尚未建立会话，先停在第二步。
       if (result.need_second_factor) {
-        setChallenge({
-          id: result.challenge_id ?? "",
-          factors: result.available_factors ?? ["otp", "passkey", "recovery"],
+        const factors = (result.available_factors ?? []) as Factor[];
+        setPending({
+          challengeId: result.challenge_id ?? "",
+          factors: factors.length > 0 ? factors : ["otp"],
         });
         setPassword("");
+        toast.info("系统已开启二次验证，请完成验证");
         return;
       }
 
       // 登录成功：再取一次资料（登录响应只带用户名），
       // 据此决定跳个人中心（强制改密）还是检索页。
-      const me = await apiGet<SessionUser>("/auth/me");
-      setUser(me);
-      toast.success("登录成功");
-      router.replace(me.must_change_password ? "/profile" : "/search");
+      await finishLogin();
     } catch (error) {
       if (error instanceof ApiError && error.code === "setup_not_configured") {
         setNotInitialized(true);
@@ -76,6 +92,57 @@ function LoginPage() {
     } finally {
       setSubmitting(false);
     }
+  }
+
+  async function handleOTPVerify(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (submitting || !pending) return;
+    if (otpCode.length !== 6) {
+      toast.error("请输入 6 位动态口令");
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await apiPost<SecondFactorLoginResponse>("/auth/login/otp", {
+        challenge_id: pending.challengeId,
+        code: otpCode,
+      });
+      await finishLogin();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleRecoveryVerify(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (submitting || !pending) return;
+    if (!recoveryCode.trim()) {
+      toast.error("请输入恢复码");
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await apiPost<SecondFactorLoginResponse>("/auth/login/recovery", {
+        challenge_id: pending.challengeId,
+        code: recoveryCode.trim(),
+      });
+      await finishLogin();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  function backToPassword() {
+    setPending(null);
+    setOtpCode("");
+    setRecoveryCode("");
+    setPassword("");
   }
 
   return (
@@ -104,177 +171,138 @@ function LoginPage() {
             </div>
           </div>
 
-          <Card>
-            <CardHeader>
-              <CardTitle className="text-xl">登录</CardTitle>
-              <CardDescription>谛听是单用户系统，使用密码即可登录。</CardDescription>
-            </CardHeader>
-            <CardContent>
-              {notInitialized ? (
-                <div className="mb-4 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
-                  <p className="font-medium">系统尚未初始化</p>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    需要先为系统设置密码并完成初始化。
-                  </p>
-                  <Button size="sm" className="mt-2" render={<Link href="/setup" />}>
-                    前往初始化
-                  </Button>
-                </div>
-              ) : null}
-
-              <Tabs
-                value={tab}
-                onValueChange={(value) => setTab(value as LoginTab)}
-                className="gap-4"
-              >
-                <TabsList className="grid w-full grid-cols-4">
-                  <TabsTrigger value="password">密码</TabsTrigger>
-                  <TabsTrigger value="otp">OTP</TabsTrigger>
-                  <TabsTrigger value="passkey">Passkey</TabsTrigger>
-                  <TabsTrigger value="recovery">恢复码</TabsTrigger>
-                </TabsList>
-
-                <TabsContent value="password" className="space-y-4">
-                  {challenge ? (
-                    <SecondFactorNotice
-                      factors={challenge.factors}
-                      onBack={() => setChallenge(null)}
-                    />
-                  ) : null}
-                  <form className="space-y-4" onSubmit={handlePasswordLogin}>
+          {pending ? (
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-xl">二次验证</CardTitle>
+                <CardDescription>
+                  系统已开启二次验证，请完成以下任一验证方式。
+                </CardDescription>
+              </CardHeader>
+              <CardContent className="space-y-6">
+                {pending.factors.includes("otp") ? (
+                  <form className="space-y-4" onSubmit={handleOTPVerify}>
                     <div className="space-y-2">
-                      <Label>系统用户</Label>
-                      <div className="rounded-md border bg-muted/40 px-3 py-2 text-sm">
-                        DiTing
-                      </div>
-                      <p className="text-xs text-muted-foreground">
-                        单用户模式：系统只有一个身份，登录只需输入密码。
-                      </p>
-                    </div>
-                    <div className="space-y-2">
-                      <Label htmlFor="password">密码</Label>
-                      <Input
-                        id="password"
-                        name="password"
-                        type="password"
-                        autoComplete="current-password"
-                        autoFocus
-                        value={password}
-                        onChange={(event) => setPassword(event.target.value)}
-                        placeholder="请输入密码"
-                      />
+                      <Label htmlFor="otp-code">动态口令</Label>
+                      <InputOTP
+                        id="otp-code"
+                        maxLength={6}
+                        value={otpCode}
+                        onChange={setOtpCode}
+                        containerClassName="justify-start"
+                      >
+                        <InputOTPGroup>
+                          <InputOTPSlot index={0} />
+                          <InputOTPSlot index={1} />
+                          <InputOTPSlot index={2} />
+                          <InputOTPSlot index={3} />
+                          <InputOTPSlot index={4} />
+                          <InputOTPSlot index={5} />
+                        </InputOTPGroup>
+                      </InputOTP>
                     </div>
                     <Button type="submit" className="w-full" disabled={submitting}>
                       {submitting ? (
                         <Loader2 className="size-4 animate-spin" aria-hidden />
                       ) : (
-                        <LogIn className="size-4" aria-hidden />
+                        <KeyRound className="size-4" aria-hidden />
                       )}
-                      登录
+                      验证并登录
                     </Button>
                   </form>
-                </TabsContent>
+                ) : null}
 
-                <TabsContent value="otp" className="space-y-4">
-                  <PendingLogin
-                    title="OTP 登录"
-                    description="输入绑定设备上的动态口令完成二次校验。后端 /auth/login/otp 路由尚未开放。"
-                  />
-                </TabsContent>
+                {pending.factors.includes("recovery") ? (
+                  <form className="space-y-4" onSubmit={handleRecoveryVerify}>
+                    <div className="space-y-2">
+                      <Label htmlFor="recovery-code">恢复码</Label>
+                      <Input
+                        id="recovery-code"
+                        value={recoveryCode}
+                        onChange={(event) => setRecoveryCode(event.target.value)}
+                        placeholder="XXXX-XXXX"
+                        autoComplete="one-time-code"
+                      />
+                      <p className="text-xs text-muted-foreground">
+                        恢复码只能在启用二次验证时获取，且每个恢复码只能使用一次。
+                      </p>
+                    </div>
+                    <Button type="submit" className="w-full" variant="outline" disabled={submitting}>
+                      {submitting ? (
+                        <Loader2 className="size-4 animate-spin" aria-hidden />
+                      ) : (
+                        <KeyRound className="size-4" aria-hidden />
+                      )}
+                      用恢复码登录
+                    </Button>
+                  </form>
+                ) : null}
 
-                <TabsContent value="passkey" className="space-y-4">
-                  <PendingLogin
-                    title="Passkey 登录"
-                    description="使用平台认证器（WebAuthn）免密登录。后端 /auth/login/passkey 路由尚未开放。"
-                  />
-                </TabsContent>
+                <Button type="button" variant="ghost" className="w-full" onClick={backToPassword}>
+                  返回重新输入密码
+                </Button>
+              </CardContent>
+            </Card>
+          ) : (
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-xl">登录</CardTitle>
+                <CardDescription>谛听是单用户系统，使用密码即可登录。</CardDescription>
+              </CardHeader>
+              <CardContent>
+                {notInitialized ? (
+                  <div className="mb-4 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
+                    <p className="font-medium">系统尚未初始化</p>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      需要先为系统设置密码并完成初始化。
+                    </p>
+                    <Button size="sm" className="mt-2" render={<Link href="/setup" />}>
+                      前往初始化
+                    </Button>
+                  </div>
+                ) : null}
 
-                <TabsContent value="recovery" className="space-y-4">
-                  <PendingLogin
-                    title="恢复码登录"
-                    description="使用一次性恢复码登录。后端 /auth/login/recovery 路由尚未开放。"
-                    extra={
-                      <div className="space-y-2">
-                        <Label htmlFor="recovery-code">恢复码</Label>
-                        <Input
-                          id="recovery-code"
-                          value={recoveryCode}
-                          onChange={(event) => setRecoveryCode(event.target.value)}
-                          placeholder="xxxx-xxxx-xxxx"
-                        />
-                      </div>
-                    }
-                  />
-                </TabsContent>
-              </Tabs>
-            </CardContent>
-          </Card>
+                <form className="space-y-4" onSubmit={handlePasswordLogin}>
+                  <div className="space-y-2">
+                    <Label>系统用户</Label>
+                    <div className="rounded-md border bg-muted/40 px-3 py-2 text-sm">
+                      DiTing
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      单用户模式：系统只有一个身份，登录只需输入密码。
+                    </p>
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="password">密码</Label>
+                    <Input
+                      id="password"
+                      name="password"
+                      type="password"
+                      autoComplete="current-password"
+                      autoFocus
+                      value={password}
+                      onChange={(event) => setPassword(event.target.value)}
+                      placeholder="请输入密码"
+                    />
+                  </div>
+                  <Button type="submit" className="w-full" disabled={submitting}>
+                    {submitting ? (
+                      <Loader2 className="size-4 animate-spin" aria-hidden />
+                    ) : (
+                      <LogIn className="size-4" aria-hidden />
+                    )}
+                    登录
+                  </Button>
+                </form>
+              </CardContent>
+            </Card>
+          )}
 
           <p className="text-center text-xs text-muted-foreground">
             登录即表示同意遵守平台安全使用规范。
           </p>
         </div>
       </section>
-    </div>
-  );
-}
-
-/** 二次因子提示块：密码已通过，等待二因子校验。 */
-function SecondFactorNotice({
-  factors,
-  onBack,
-}: {
-  factors: string[];
-  onBack: () => void;
-}) {
-  const labels: Record<string, string> = {
-    otp: "动态口令",
-    passkey: "Passkey",
-    recovery: "恢复码",
-  };
-  const names = factors.map((factor) => labels[factor] ?? factor);
-
-  return (
-    <div className="rounded-lg border border-dashed p-4 text-sm">
-      <div className="mb-1 flex items-center gap-2 font-medium">
-        <KeyRound className="size-4 text-muted-foreground" aria-hidden />
-        等待二次验证
-        <Badge variant="outline">接口待实现</Badge>
-      </div>
-      <p className="text-xs leading-relaxed text-muted-foreground">
-        密码校验已通过，还需要完成二次验证（{names.join(" / ")}）。相关后端接口本轮尚未开放。
-      </p>
-      <Button type="button" variant="outline" size="sm" className="mt-3" onClick={onBack}>
-        返回密码登录
-      </Button>
-    </div>
-  );
-}
-
-/** 待实现登录方式的提示块。 */
-function PendingLogin({
-  title,
-  description,
-  extra,
-}: {
-  title: string;
-  description: string;
-  extra?: React.ReactNode;
-}) {
-  return (
-    <div className="space-y-4">
-      <div className="rounded-lg border border-dashed p-4 text-sm">
-        <div className="mb-1 flex items-center gap-2 font-medium">
-          <KeyRound className="size-4 text-muted-foreground" aria-hidden />
-          {title}
-          <Badge variant="outline">接口待实现</Badge>
-        </div>
-        <p className="text-xs leading-relaxed text-muted-foreground">{description}</p>
-      </div>
-      {extra}
-      <Button type="button" disabled>
-        暂不可用
-      </Button>
     </div>
   );
 }

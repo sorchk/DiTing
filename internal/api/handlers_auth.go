@@ -223,17 +223,37 @@ func (s *server) handleLogin(c *gin.Context) {
 		return
 	}
 
-	// 启用了 TOTP 时先给 challenge，等二因子通过后才建立会话。
-	if user.OTPEnabled {
-		challengeID, err := s.createLoginChallenge(ctx, ip)
+	// 启用了第二因子的账号：此时**还没有会话**，只签发一个 5 分钟有效的
+	// challenge，等用户完成第二因子后再建立会话（设计文档 §7 登录流程）。
+	//
+	// 单用户模式下因子状态全在 system_settings 的 auth.* 键里，
+	// 因此这里不按用户 ID 查表，而是直接读设置。
+	factors, err := s.availableFactors(ctx)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, codeInternal, "读取二次因子状态失败")
+		return
+	}
+	if len(factors) > 0 {
+		// 有 TOTP 就优先按验证码挑战；只有恢复码时按恢复码挑战。
+		kind := challengeKindLoginOTP
+		if !containsFactor(factors, factorOTP) {
+			kind = challengeKindLoginRecovery
+		}
+		challengeID, err := s.createLoginChallenge(ctx, kind, ip)
 		if err != nil {
-			respondError(c, http.StatusInternalServerError, codeInternal, "创建二次认证挑战失败")
+			respondError(c, http.StatusInternalServerError, codeInternal, "创建验证流程失败")
 			return
 		}
+		s.writeAudit(c, audit.Event{
+			Username: user.Username,
+			Action:   audit.ActionLogin,
+			Detail:   map[string]any{"failed": false, "stage": "password", "username": user.Username},
+			IP:       ip,
+		})
 		c.JSON(http.StatusOK, gin.H{
 			"need_second_factor": true,
 			"challenge_id":       challengeID,
-			"available_factors":  []string{"otp", "passkey", "recovery"},
+			"available_factors":  factors,
 		})
 		return
 	}

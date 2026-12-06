@@ -396,17 +396,20 @@ MCP 授权规范对 HTTP 传输是 **SHOULD** 遵循 OAuth 2.1 + RFC9728 元数�
 | 密码登录（Argon2id）、会话、限流 | ✅ 已上线 |
 | 管理员自助改密 | ✅ 已上线（`POST /api/v1/profile/password`） |
 | 管理员重置他人密码（临时密码一次显示 + 强制改密） | ✅ 已上线 |
-| TOTP 二步验证 + 恢复码 | ⏳ **未实现**（M1.5-01） |
+| TOTP 二步验证 + 恢复码 | ✅ 已上线（M1.5-01） |
+| 二次因子登录流程（challenge 表） | ✅ 已上线（M1.5-05） |
+| 个人中心 API 与界面 | ✅ 已上线（M1.5-06 / M1.5-07） |
 | Passkey 注册 / 验证 / 无用户名登录 | ⏳ **未实现**（M1.5-02～04） |
-| 二次因子登录流程（challenge 表） | ⏳ **未实现**（M1.5-05） |
 
-数据库表（`user_challenges` / `user_passkeys` / `user_recovery_codes`）已在迁移 0001 建好，但**没有业务逻辑在用**。
+数据库表（`auth_challenges` / `user_passkeys` / `user_recovery_codes`）在迁移 0001 建好，其中 `auth_challenges` 与 `user_recovery_codes` 已有业务逻辑在用，`user_passkeys` 仍然空着（等 Passkey）。
 
 因此当前的口径是：
 
-- **只有密码一个因子**。不要向用户承诺「可以用 TOTP 登录」或「恢复码可以找回」。
-- 二步因子启用后，需要配套的恢复流程：恢复码一次性使用、全部用尽后只能由管理员用 `diting admin reset-password` 破窗——**这一条在功能上线时同步写进本节**。
-- 内网部署的当前兜底手段就是 §7 的 `diting admin reset-password`。
+- **密码是主因子**；账号可以在个人中心自助启用 TOTP 动态口令，也可以不启用。
+- 启用 TOTP 后：登录需要「密码 + 动态口令或恢复码」；改密码、重新生成恢复码同样要过一次第二因子。
+- 恢复码一次性使用，只在启用/重新生成时展示一次；全部用尽后只能由管理员用 `diting admin reset-password` 破窗。
+- 破窗手段仍然是 §7 的 `diting admin reset-password`——启用二次因子不会关掉它。
+- Passkey 尚未上线，不要向用户承诺「可以用 Passkey 登录」。
 
 ---
 
@@ -521,23 +524,28 @@ MCP 授权规范对 HTTP 传输是 **SHOULD** 遵循 OAuth 2.1 + RFC9728 元数�
 
 ### 12.1 实测基线
 
-以下为**真实库实测**（68 万漏洞 / 80.8 万条来源明细 / 197 万条受影响产品 / 9.9 万条已向量化）：
+以下为**真实库实测**（68 万漏洞 / 80.8 万条来源明细 / 197 万条受影响产品 / **68 万条已全部向量化**，2026-12-06）：
 
 | 对象 | 实测大小 |
 | --- | --- |
-| 整库 | **6.7 GB** |
+| 整库（回填前） | **6.7 GB** |
 | `vulnerability_sources`（含 raw JSONB 与索引） | 3.0 GB |
 | `vulnerabilities`（堆 589 MB + 索引 2.1 GB） | 2.7 GB |
 | `affected_products` | 744 MB |
 | `product_aliases` | 137 MB |
 | `embedding_jobs` | 130 MB |
-| 索引 `idx_vuln_text_trgm` | 580 MB |
-| 索引 `idx_vuln_embedding`（9.9 万行时） | 760 MB |
+| 索引 `idx_vuln_text_trgm` | 679 MB |
+| 向量列 `embedding`（68 万行 × 1024 维 float4） | **2.60 GB** |
+| 索引 `idx_vuln_embedding`（HNSW，68 万行） | **5.15 GB** |
 
 ### 12.2 向量带来的增量
 
-- **向量列**：1024 维 float4 = 4.1 KB/行 → 68 万行约 **2.8 GB**。
-- **HNSW 索引**：9.9 万行时 760 MB（≈7.9 KB/行，含索引内向量副本与层间链接）。线性外推到 68 万行约 **5.4 GB**，实际随图的层数波动，预留 4–5.5 GB。
+- **向量列**：1024 维 float4 = 4.1 KB/行 → 68 万行实测 **2.60 GB**。
+- **HNSW 索引**：9.9 万行时 760 MB（≈7.9 KB/行，含索引内向量副本与层间链接）；全量 68 万行实测 **5.15 GB**（≈7.6 KB/行），与线性外推基本吻合，按 **5–6 GB** 预留。
+
+回填耗时参考：68 万条全量回填约 **5 小时 20 分**（平均约 24 条/秒，8 并发、批量 4 条/请求）。
+
+检索性能与召回质量见 [§16 检索性能实测](perf/hnsw-benchmark.md)。
 
 ### 12.3 容量规划
 
@@ -664,7 +672,7 @@ curl -sS http://127.0.0.1:9191/healthz
 | 登录后立刻被踢出 | `must_change_password` 未过 | 先调 `POST /api/v1/profile/password` 改密 |
 | MCP 连上后 401 | 令牌错/已吊销；或 Origin 不在允许列表 | `diting mcp-token list` 看状态；检查 `MCP_ALLOWED_ORIGINS` |
 | 检索没有语义增强 | 没配向量服务 / 回填未完 / 模型服务不通 | 看结果里的 `degraded_reason`，对照 §11.4 |
-| 检索慢（keyword-only 路径） | 该路径走 trigram 相似度，不走 GIN 索引，是已知慢路径（设计文档 R15） | 用「产品名 + 版本」路径；语义检索开启后可显著改善 |
+| 检索慢（keyword-only 路径） | 关键字过滤已改为 ILIKE 子串包含并命中 trigram 索引（真库实测 keyword='nginx' 约 22ms）；但关键字过宽（单个常见词）时命中集本身就大，扫描成本随之上升 | 用「产品名 + 版本」路径；关键字尽量用更具体的词；语义检索开启后可显著改善 |
 | `diting` 报 `read-only file system` | Go 缓存目录不可写 | `export GOCACHE=/tmp/gocache` |
 | 远程库操作被拒 | 未加 `--allow-remote` | 加上，并确认目标库无误 |
 

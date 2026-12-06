@@ -16,18 +16,18 @@ var recoveryCodePattern = regexp.MustCompile(`^[A-Z0-9]{4}-[A-Z0-9]{4}$`)
 
 // TestGenerateRecoveryCodes_Count 断言生成的恢复码数量正确。
 func TestGenerateRecoveryCodes_Count(t *testing.T) {
-	codes, err := auth.GenerateRecoveryCodes(8)
+	codes, err := auth.GenerateRecoveryCodes(auth.RecoveryCodeCount)
 	if err != nil {
 		t.Fatalf("GenerateRecoveryCodes 返回错误：%v", err)
 	}
-	if len(codes) != 8 {
-		t.Errorf("恢复码数 = %d，期望 8", len(codes))
+	if len(codes) != auth.RecoveryCodeCount {
+		t.Errorf("恢复码数 = %d，期望 %d", len(codes), auth.RecoveryCodeCount)
 	}
 }
 
 // TestGenerateRecoveryCodes_Format 断言恢复码的形状与字符集。
 func TestGenerateRecoveryCodes_Format(t *testing.T) {
-	codes, err := auth.GenerateRecoveryCodes(8)
+	codes, err := auth.GenerateRecoveryCodes(auth.RecoveryCodeCount)
 	if err != nil {
 		t.Fatalf("GenerateRecoveryCodes 返回错误：%v", err)
 	}
@@ -46,7 +46,7 @@ func TestGenerateRecoveryCodes_Format(t *testing.T) {
 
 // TestGenerateRecoveryCodes_Unique 断言恢复码互不相同。
 func TestGenerateRecoveryCodes_Unique(t *testing.T) {
-	codes, err := auth.GenerateRecoveryCodes(8)
+	codes, err := auth.GenerateRecoveryCodes(auth.RecoveryCodeCount)
 	if err != nil {
 		t.Fatalf("GenerateRecoveryCodes 返回错误：%v", err)
 	}
@@ -69,16 +69,39 @@ func TestGenerateRecoveryCodes_InvalidCount(t *testing.T) {
 	}
 }
 
+// TestNormalizeRecoveryCode 断言输入规整：去横杠、空格并转大写。
+func TestNormalizeRecoveryCode(t *testing.T) {
+	cases := map[string]string{
+		"ABCD-EFGH":     "ABCDEFGH",
+		"abcd-efgh":     "ABCDEFGH",
+		"ABCD EFGH":     "ABCDEFGH",
+		"  ABCD-EFGH  ": "ABCDEFGH",
+		"":              "",
+	}
+	for in, want := range cases {
+		if got := auth.NormalizeRecoveryCode(in); got != want {
+			t.Errorf("NormalizeRecoveryCode(%q) = %q，期望 %q", in, got, want)
+		}
+	}
+}
+
 // TestHashRecoveryCode 断言哈希是 SHA-256 十六进制值，且与已知值一致。
 func TestHashRecoveryCode(t *testing.T) {
-	// printf 'ABCD-1234' | sha256sum
-	const want = "01ce39a48e5f5e14ef4a9074f5dfce4eea6d27d766ce554f6a9f92cf078e936b"
+	// 哈希基于规整后的码（去横杠、转大写），因此手抄时少写横杠也能用。
+	// printf 'ABCD1234' | sha256sum
+	const want = "1635c8525afbae58c37bede3c9440844e9143727cc7c160bed665ec378d8a262"
 	if got := auth.HashRecoveryCode("ABCD-1234"); got != want {
 		t.Errorf("HashRecoveryCode = %q，期望 %q", got, want)
 	}
-	// 大小写不同 → 哈希不同。
-	if auth.HashRecoveryCode("abcd-1234") == want {
-		t.Error("不同大小写的恢复码不应得到相同哈希")
+	// 大小写与横杠的差异不应影响哈希。
+	if auth.HashRecoveryCode("abcd-1234") != want {
+		t.Error("不同大小写的恢复码不应得到不同哈希")
+	}
+	if len(auth.HashRecoveryCode("ABCD-1234")) != 64 {
+		t.Error("哈希应为 64 位十六进制")
+	}
+	if auth.HashRecoveryCode("ABCD-1234") == auth.HashRecoveryCode("ABCD-1235") {
+		t.Error("不同恢复码的哈希不应相同")
 	}
 }
 
@@ -146,8 +169,16 @@ func TestRecoveryCodes_StoredUnderAuthKey(t *testing.T) {
 			CreatedAt: created,
 		})
 	}
-	if err := svc.Set(ctx, settings.KeyAuthRecoveryCodes, list, false); err != nil {
+	if err := auth.SaveRecoveryCodes(ctx, svc, list); err != nil {
 		t.Fatalf("写入恢复码失败：%v", err)
+	}
+
+	loaded, err := auth.LoadRecoveryCodes(ctx, svc)
+	if err != nil {
+		t.Fatalf("读取恢复码失败：%v", err)
+	}
+	if len(loaded) != len(list) {
+		t.Fatalf("读回恢复码数 = %d，期望 %d", len(loaded), len(list))
 	}
 
 	var raw []byte

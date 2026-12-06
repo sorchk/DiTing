@@ -54,7 +54,11 @@ const (
 	codeUserExists         = "user_exists"
 	codeUserNotFound       = "user_not_found"
 	codeNotImplemented     = "not_implemented"
-	codeInternal           = "internal_error"
+	// codeInvalidSecondFactor 表示第二因子（验证码/恢复码）校验不通过。
+	codeInvalidSecondFactor = "invalid_second_factor"
+	// codeChallengeInvalid 表示二次因子验证流程（challenge）无效、已过期或已被消费。
+	codeChallengeInvalid = "challenge_invalid"
+	codeInternal         = "internal_error"
 )
 
 // Deps 是构造路由所需的依赖。
@@ -124,11 +128,10 @@ func NewRouter(deps Deps) *gin.Engine {
 	v1.POST("/auth/logout", s.handleLogout)
 	v1.GET("/auth/me", s.requireAuth(), s.handleMe)
 
-	// 二次因子登录：路径与设计文档 §8 对齐，具体因子尚未实现，统一返回 501。
-	v1.POST("/auth/login/otp", s.handleNotImplemented("OTP 二次认证"))
+	// 二次因子登录：路径与设计文档 §8 对齐。
+	// OTP 与恢复码已在下面注册真实实现；Passkey 尚未实现，统一返回 501。
 	v1.POST("/auth/login/passkey/options", s.handleNotImplemented("Passkey 登录"))
 	v1.POST("/auth/login/passkey/verify", s.handleNotImplemented("Passkey 登录"))
-	v1.POST("/auth/login/recovery", s.handleNotImplemented("恢复码登录"))
 
 	// 单用户模式：用户管理接口整组删除（GET/POST /users、PATCH /users/{id}、
 	// POST /users/{id}/reset-password），破窗改由 `diting admin reset-password` 承担。
@@ -138,6 +141,20 @@ func NewRouter(deps Deps) *gin.Engine {
 	// PATCH 同样放行，避免两种写法都能用。
 	v1.POST("/profile/password", s.requireAuth(), s.mustChangePasswordGuard(), s.handleChangePassword)
 	v1.PATCH("/profile/password", s.requireAuth(), s.mustChangePasswordGuard(), s.handleChangePassword)
+
+	// 多因子认证（M1.5-01 / M1.5-05）：登录的第二因子入口。
+	// 这些接口在密码校验通过之后调用，用 challenge 换会话。
+	v1.POST("/auth/login/otp", s.handleLoginOTP)
+	v1.POST("/auth/login/recovery", s.handleLoginRecovery)
+
+	// 个人中心的二次因子管理（M1.5-01 / M1.5-06）。
+	profile := v1.Group("/profile", s.requireAuth(), s.mustChangePasswordGuard())
+	profile.GET("/factors", s.handleProfileFactors)
+	profile.PATCH("", s.handleProfileUpdate)
+	profile.POST("/otp/setup", s.handleOTPSetup)
+	profile.POST("/otp/confirm", s.handleOTPConfirm)
+	profile.POST("/otp/disable", s.handleOTPDisable)
+	profile.POST("/recovery/regenerate", s.handleRecoveryRegenerate)
 
 	// MCP 端点：独立于 REST 前缀，用 Bearer Token 认证。
 	if deps.MCPHandler != nil {

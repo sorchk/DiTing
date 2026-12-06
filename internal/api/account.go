@@ -87,12 +87,15 @@ func randomUserHandle() (string, error) {
 //
 // 单用户模式下没有 user_id；challenge 与 state 留给具体因子（OTP/Passkey/恢复码）
 // 的实现填写，有效期 5 分钟。
-func (s *server) createLoginChallenge(ctx context.Context, ip string) (string, error) {
+//
+// kind 是待完成的因子类型（login_otp / login_passkey / login_recovery）：
+// 它决定登录第二步允许用哪种凭据来结束这次挑战。
+func (s *server) createLoginChallenge(ctx context.Context, kind, ip string) (string, error) {
 	var id string
 	const q = `INSERT INTO auth_challenges (kind, ip, expires_at)
-	           VALUES ('login_otp', $1, $2)
+	           VALUES ($1, $2, $3)
 	           RETURNING id::text`
-	if err := s.deps.Pool.QueryRow(ctx, q, nullableIP(ip),
+	if err := s.deps.Pool.QueryRow(ctx, q, kind, nullableIP(ip),
 		time.Now().Add(loginChallengeTTL)).Scan(&id); err != nil {
 		return "", fmt.Errorf("写入二次认证挑战失败：%w", err)
 	}
