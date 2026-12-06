@@ -192,7 +192,11 @@ func discoverResponse(id json.RawMessage, deps Deps) *Response {
 			"capabilities":      map[string]any{"tools": map[string]any{"listChanged": false}},
 			"serverInfo":        ServerMeta(name, version),
 			MetaServerInfo:      ServerMeta(name, version),
-			"_meta":             mergeMetaEnhancement(map[string]any{}, deps, nil),
+			"instructions":      ServerInstructions,
+			// SEP-2549：可缓存结果必须带 ttlMs 与 cacheScope。
+			"ttlMs":      ResultTTLMs,
+			"cacheScope": ResultCacheScope,
+			"_meta":      mergeMetaEnhancement(map[string]any{}, deps, nil),
 		},
 	}
 }
@@ -205,6 +209,11 @@ func toolsListResponse(id json.RawMessage, deps Deps) *Response {
 		Result: map[string]any{
 			"resultType": "complete",
 			"tools":      toolDefinitions(),
+			// SEP-2549：工具清单是可缓存结果，必须带 ttlMs 与 cacheScope。
+			// 缺失时严格 schema 的客户端会把整个响应判为非法，
+			// 表现为「一个工具都没注册」。
+			"ttlMs":      ResultTTLMs,
+			"cacheScope": ResultCacheScope,
 			"_meta":      mergeMetaEnhancement(map[string]any{}, deps, nil),
 		},
 	}

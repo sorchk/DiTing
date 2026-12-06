@@ -366,20 +366,10 @@ const cnnvdSource = "cnnvd"
 
 // etlImportDisabled 判断手工导入开关是否显式关闭。
 //
-// 开关名刻意与自动同步的 etl.enabled 区分开：手工导入是管理员的一次性动作，
-// 不该因为关掉定时抓取而一并失效。
-// 只有显式关闭（0 / false / off / no）才算关闭；未设置时默认允许导入。
+// 实现放在 etl 包里，命令行与运维界面共用同一个开关：
+// 关掉之后两条通道同时失效。
 func etlImportDisabled() bool {
-	raw := strings.TrimSpace(os.Getenv("ETL_IMPORT_ENABLED"))
-	if raw == "" {
-		return false
-	}
-	switch strings.ToLower(raw) {
-	case "0", "false", "off", "no":
-		return true
-	default:
-		return false
-	}
+	return etl.ImportDisabled()
 }
 
 // cnnvdXMLFiles 列出要导入的 XML 包：给文件时返回它自己，给目录时返回目录下的 *.xml。

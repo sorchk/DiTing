@@ -85,7 +85,6 @@ func TestMigrate_AuthTableColumns(t *testing.T) {
 	}{
 		{"auth_challenges", "user_id"},
 		{"mcp_tokens", "created_by"},
-		{"export_templates", "created_by"},
 		{"system_settings", "updated_by"},
 	} {
 		if columnNames(t, pool, c.table)[c.col] {
@@ -255,7 +254,7 @@ func TestMigrate_RecordsVulnSourcesNormalizedMigration(t *testing.T) {
 }
 
 // TestMigrate_CreatesEtlAndSettingsTables 断言迁移 0003 建出了 ETL 状态、
-// 向量队列、系统设置与导出模板表（设计文档 §6.3 / §6.7 / §6.8）。
+// 向量队列与系统设置表（设计文档 §6.3 / §6.8）。
 func TestMigrate_CreatesEtlAndSettingsTables(t *testing.T) {
 	pool := testsupport.NewTestDB(t)
 	ctx := context.Background()
@@ -264,7 +263,7 @@ func TestMigrate_CreatesEtlAndSettingsTables(t *testing.T) {
 		t.Fatalf("Migrate 返回错误：%v", err)
 	}
 
-	want := []string{"sync_state", "sync_runs", "embedding_jobs", "system_settings", "export_templates"}
+	want := []string{"sync_state", "sync_runs", "embedding_jobs", "system_settings"}
 	got := tableNames(t, pool)
 	for _, name := range want {
 		if !got[name] {
@@ -278,6 +277,25 @@ func TestMigrate_CreatesEtlAndSettingsTables(t *testing.T) {
 	}
 }
 
+// TestMigrate_DropsExportTemplatesTable 断言合规导出功能下线后，
+// 导出模板表 export_templates 已被迁移 0011 删除。
+//
+// 背景：v0.8.0 移除「合规导出」整个功能（导出接口 + 导出界面 +
+// 字段映射模板管理），export_templates 随之失去读写方，必须删表，
+// 否则库里会留下无人读写的遗留结构。
+func TestMigrate_DropsExportTemplatesTable(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate 返回错误：%v", err)
+	}
+
+	if tableNames(t, pool)["export_templates"] {
+		t.Error("迁移后仍存在 export_templates 表（迁移 0011 应删除）")
+	}
+}
+
 // TestMigrate_CheckConstraints 断言枚举型字段的 CHECK 约束都已建立，
 // 且**允许值集合完全一致**（不是只看约束里是否出现列名）。
 //
@@ -287,7 +305,6 @@ func TestMigrate_CreatesEtlAndSettingsTables(t *testing.T) {
 //   - vulnerabilities.status（§6.2）：active / withdrawn / rejected
 //   - affected_products.range_kind（§6.2）：semver / cpe / unknown
 //   - embedding_jobs.status（§6.3）：pending / processing / done / failed
-//   - export_templates.format（§6.7）：csv / xlsx
 func TestMigrate_CheckConstraints(t *testing.T) {
 	pool := testsupport.NewTestDB(t)
 	ctx := context.Background()
@@ -306,7 +323,6 @@ func TestMigrate_CheckConstraints(t *testing.T) {
 		{"vulnerabilities", "status", []string{"active", "withdrawn", "rejected"}},
 		{"affected_products", "range_kind", []string{"semver", "cpe", "unknown"}},
 		{"embedding_jobs", "status", []string{"pending", "processing", "done", "failed"}},
-		{"export_templates", "format", []string{"csv", "xlsx"}},
 	}
 	for _, c := range cases {
 		if !hasCheckValues(t, pool, schema, c.table, c.column, c.want) {
@@ -1674,6 +1690,7 @@ func TestDocsDbScripts_MatchMigrations(t *testing.T) {
 		"../../docs/db/2026-12-06-v0.4.0-embedding-retry-backoff.sql",
 		"../../docs/db/2026-12-06-v0.6.3-table-comments.sql",
 		"../../docs/db/2026-12-06-v0.6.4-vuln-sources-source-index.sql",
+		"../../docs/db/2026-12-06-v0.8.0-drop-export-templates.sql",
 	}
 	for _, path := range scripts {
 		body := docsScriptBody(t, path)
@@ -1779,6 +1796,7 @@ func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
 		"../../docs/db/2026-12-06-v0.4.0-embedding-retry-backoff.sql",
 		"../../docs/db/2026-12-06-v0.6.3-table-comments.sql",
 		"../../docs/db/2026-12-06-v0.6.4-vuln-sources-source-index.sql",
+		"../../docs/db/2026-12-06-v0.8.0-drop-export-templates.sql",
 	}
 	for _, path := range scripts {
 		if _, err := pool.Exec(ctx, docsScriptBody(t, path)); err != nil {
@@ -1794,11 +1812,16 @@ func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
 	// 重放之后表结构依旧完整。
 	for _, name := range []string{
 		"vulnerabilities", "vulnerability_sources", "affected_products", "product_aliases",
-		"sync_state", "sync_runs", "embedding_jobs", "system_settings", "export_templates",
+		"sync_state", "sync_runs", "embedding_jobs", "system_settings",
 	} {
 		if !tableNames(t, pool)[name] {
 			t.Errorf("升级脚本 + 迁移之后缺少表 %s", name)
 		}
+	}
+
+	// 合规导出功能下线：导出模板表已被迁移 0011 删除。
+	if tableNames(t, pool)["export_templates"] {
+		t.Error("升级脚本 + 迁移之后仍存在表 export_templates（迁移 0011 应删除）")
 	}
 
 	// 单用户模式：用户三表已被收尾迁移删除。
@@ -1914,7 +1937,6 @@ func TestMigrate_DropUsersRemovesUserTablesAndColumns(t *testing.T) {
 	}{
 		{"auth_challenges", "user_id"},
 		{"mcp_tokens", "created_by"},
-		{"export_templates", "created_by"},
 		{"system_settings", "updated_by"},
 	} {
 		if columnNames(t, pool, c.table)[c.col] {
@@ -1941,7 +1963,7 @@ func TestMigrate_DropUsersRemovesUserTablesAndColumns(t *testing.T) {
 	// 与用户无关的表与列必须保留。
 	for _, name := range []string{
 		"sessions", "auth_challenges", "mcp_tokens", "audit_logs",
-		"system_settings", "export_templates", "vulnerabilities",
+		"system_settings", "vulnerabilities",
 	} {
 		if !got[name] {
 			t.Errorf("收尾迁移后缺少表 %s", name)
@@ -2009,7 +2031,7 @@ func TestMigrate_AddsChineseTableAndColumnComments(t *testing.T) {
 		"schema_migrations", "sessions", "auth_challenges", "mcp_tokens", "audit_logs",
 		"vulnerabilities", "vulnerability_sources", "affected_products", "product_aliases",
 		"sync_state", "sync_runs", "embedding_jobs", "embedding_meta",
-		"export_templates", "system_settings",
+		"system_settings",
 	}
 	for _, tbl := range tables {
 		var comment string

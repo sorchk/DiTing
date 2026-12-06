@@ -5,11 +5,13 @@
 // 对应接口：
 //   GET  /api/v1/etl/sources             列出数据源及同步状态
 //   POST /api/v1/etl/sources/:name/sync  手动触发某个来源的同步（异步）
+//   POST /api/v1/etl/sources/:name/import 上传官方漏洞包并导入（同步，当前只有 CNNVD）
 //   GET  /api/v1/etl/sources/:name/records 查询某个来源已入库的漏洞明细
 //   GET  /api/v1/etl/backfill            查询向量回填进度
 
-import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, Loader2, Play, RefreshCw } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { ChangeEvent } from "react";
+import { AlertTriangle, Loader2, Play, RefreshCw, Upload } from "lucide-react";
 import { toast } from "sonner";
 
 import { Protected } from "@/components/protected";
@@ -25,13 +27,15 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { apiGet, apiPost, errorMessage } from "@/lib/api";
+import { apiGet, apiPost, apiUpload, errorMessage } from "@/lib/api";
 import { formatDateTime } from "@/lib/format";
 import type {
   BackfillProgressResponse,
+  ETLImportResponse,
   ETLSourcesResponse,
   ETLSyncAcceptedResponse,
 } from "@/lib/types";
+import { ImportResultDialog } from "./import-result-dialog";
 import { SourceRecordsDialog } from "./source-records-dialog";
 
 /** 同步状态文案。 */
@@ -55,6 +59,19 @@ function labelOf(map: Record<string, string>, key: string): string {
   return map[key] ?? (key || "-");
 }
 
+/** 把字节数格式化成便于阅读的字符串。 */
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024;
+    index += 1;
+  }
+  return `${value.toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
+}
+
 /** 同步运维页主体。 */
 function EtlAdmin() {
   const [sources, setSources] = useState<ETLSourcesResponse["items"]>([]);
@@ -63,6 +80,16 @@ function EtlAdmin() {
   const [triggering, setTriggering] = useState<string | null>(null);
   // 当前查看明细的来源；点「累计条数」打开明细窗口。
   const [recordsSource, setRecordsSource] = useState<string | null>(null);
+  // 导入通道（当前是 CNNVD）：选文件 → 上传 → 展示结果。
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  // importTarget 是本次导入的目标来源；选文件时才知道。
+  const [importTarget, setImportTarget] = useState<string | null>(null);
+  // importing 是正在导入的来源；null 表示当前没有导入在跑。
+  const [importing, setImporting] = useState<string | null>(null);
+  // importProgress 是上传进度（已上传字节 / 总字节）。
+  const [importProgress, setImportProgress] = useState<{ loaded: number; total: number } | null>(null);
+  // importResult 是最近一次导入的结果（弹窗展示）。
+  const [importResult, setImportResult] = useState<ETLImportResponse | null>(null);
 
   // 只取数据，不改状态：状态更新放在调用方，这样首屏加载可以在 effect 里
   // 避免同步 setState（React 会警告级联渲染）。
@@ -134,13 +161,57 @@ function EtlAdmin() {
     }
   }
 
+  // 打开文件选择框：先记住目标来源，文件选中后才知道往哪个源导入。
+  function openImportPicker(source: string) {
+    setImportTarget(source);
+    fileInputRef.current?.click();
+  }
+
+  async function handleImportFiles(event: ChangeEvent<HTMLInputElement>) {
+    const input = event.target;
+    const files = Array.from(input.files ?? []);
+    const source = importTarget;
+    // 清空选中的文件：否则同一个文件第二次选不上。
+    input.value = "";
+    if (!source || files.length === 0) return;
+
+    const formData = new FormData();
+    files.forEach((file) => formData.append("files", file, file.name));
+
+    const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
+    setImporting(source);
+    setImportProgress({ loaded: 0, total: totalBytes });
+    try {
+      const result = await apiUpload<ETLImportResponse>(
+        `/etl/sources/${source}/import`,
+        formData,
+        (loaded, total) => setImportProgress({ loaded, total }),
+      );
+      setImportResult(result);
+      const failedFiles = result.files.filter((file) => file.error);
+      if (failedFiles.length > 0) {
+        toast.error(`导入完成，但有 ${failedFiles.length} 个文件失败，详见导入结果`);
+      } else {
+        toast.success(
+          `导入完成：新增 ${result.inserted}，更新 ${result.updated}，失败 ${result.failed}`,
+        );
+      }
+      await load();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setImporting(null);
+      setImportProgress(null);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="space-y-1">
           <h1 className="text-2xl font-semibold tracking-tight">同步运维</h1>
           <p className="text-sm text-muted-foreground">
-            查看漏洞数据源的同步状态，手动触发同步，并跟踪向量回填进度。
+            查看漏洞数据源的同步状态，手动触发同步或导入官方漏洞包，并跟踪向量回填进度。
           </p>
         </div>
         <Button variant="outline" onClick={() => void load()} disabled={loading}>
@@ -158,9 +229,47 @@ function EtlAdmin() {
           <CardTitle className="text-base">数据源</CardTitle>
           <CardDescription>
             手动触发是异步的：接口立即返回，同步在后台执行，完成后状态自动更新。
+            支持导入的来源（如 CNNVD）没有同步通道，改用「导入」按钮上传官方漏洞包。
           </CardDescription>
         </CardHeader>
         <CardContent>
+          {/* 隐藏的文件选择框：导入按钮共用一个。 */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".xml,application/xml,text/xml"
+            multiple
+            className="hidden"
+            onChange={(event) => void handleImportFiles(event)}
+          />
+
+          {importing ? (
+            <div className="mb-4 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
+              <p className="flex items-center gap-2">
+                <Loader2 className="size-4 animate-spin" aria-hidden />
+                正在导入 {importing} 的漏洞包，请勿关闭页面……
+              </p>
+              {importProgress && importProgress.total > 0 ? (
+                <>
+                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-amber-500/20">
+                    <div
+                      className="h-full bg-amber-500 transition-all"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.round((importProgress.loaded / importProgress.total) * 100),
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    已上传 {formatBytes(importProgress.loaded)} / {formatBytes(importProgress.total)}
+                  </p>
+                </>
+              ) : null}
+            </div>
+          ) : null}
+
           {loading ? (
             <div className="space-y-2">
               <Skeleton className="h-10 w-full" />
@@ -186,7 +295,11 @@ function EtlAdmin() {
                     <TableRow key={source.source}>
                       <TableCell className="font-mono text-xs">{source.source}</TableCell>
                       <TableCell>
-                        {source.enabled ? (
+                        {source.importable ? (
+                          <Badge variant="outline" title="该来源靠手工导入官方漏洞包">
+                            手工导入
+                          </Badge>
+                        ) : source.enabled ? (
                           <Badge variant="outline">已启用</Badge>
                         ) : (
                           <Badge variant="secondary">已停用</Badge>
@@ -232,19 +345,38 @@ function EtlAdmin() {
                         )}
                       </TableCell>
                       <TableCell>
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          disabled={!source.enabled || source.running || triggering !== null}
-                          onClick={() => void handleTrigger(source.source)}
-                        >
-                          {triggering === source.source ? (
-                            <Loader2 className="size-3.5 animate-spin" aria-hidden />
-                          ) : (
-                            <Play className="size-3.5" aria-hidden />
-                          )}
-                          {source.running ? "同步中" : "同步"}
-                        </Button>
+                        {source.importable ? (
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            disabled={importing !== null}
+                            title={`上传 ${source.source} 官方漏洞包（.xml）并导入`}
+                            onClick={() => openImportPicker(source.source)}
+                          >
+                            {importing === source.source ? (
+                              <Loader2 className="size-3.5 animate-spin" aria-hidden />
+                            ) : (
+                              <Upload className="size-3.5" aria-hidden />
+                            )}
+                            {importing === source.source ? "导入中" : "导入"}
+                          </Button>
+                        ) : source.syncable ? (
+                          <Button
+                            variant="outline"
+                            size="xs"
+                            disabled={!source.enabled || source.running || triggering !== null}
+                            onClick={() => void handleTrigger(source.source)}
+                          >
+                            {triggering === source.source ? (
+                              <Loader2 className="size-3.5 animate-spin" aria-hidden />
+                            ) : (
+                              <Play className="size-3.5" aria-hidden />
+                            )}
+                            {source.running ? "同步中" : "同步"}
+                          </Button>
+                        ) : (
+                          <span className="text-xs text-muted-foreground">-</span>
+                        )}
                       </TableCell>
                     </TableRow>
                   ))}
@@ -332,6 +464,8 @@ function EtlAdmin() {
           onClose={() => setRecordsSource(null)}
         />
       ) : null}
+
+      <ImportResultDialog result={importResult} onClose={() => setImportResult(null)} />
     </div>
   );
 }

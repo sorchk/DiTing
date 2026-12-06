@@ -67,8 +67,9 @@ func TestListETLSourcesReturnsEnabled(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("解析响应失败：%v", err)
 	}
-	if len(resp.Items) != 2 {
-		t.Fatalf("应返回 2 个来源，实际 %d", len(resp.Items))
+	// 启用的两个来源 + 固定补出的一行 CNNVD（导入通道）。
+	if len(resp.Items) != 3 {
+		t.Fatalf("应返回 3 个来源，实际 %d（%+v）", len(resp.Items), resp.Items)
 	}
 	if resp.Items[0].Source != "nvd" || resp.Items[1].Source != "osv" {
 		t.Errorf("来源列表不符：%+v", resp.Items)
@@ -135,7 +136,7 @@ func TestTriggerETLSyncRejectsUnknownSource(t *testing.T) {
 		return nil
 	}
 
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/etl/sources/cnnvd/sync", nil)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/etl/sources/unknown-source/sync", nil)
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: env.cookie})
 	rr := httptest.NewRecorder()
 	env.router.ServeHTTP(rr, req)
@@ -145,7 +146,10 @@ func TestTriggerETLSyncRejectsUnknownSource(t *testing.T) {
 	}
 }
 
-// TestTriggerETLSyncConflictWhenRunning 断言来源正在同步时返回 409。
+// TestTriggerETLSyncConflictWhenRunning 断言来源真的在同步时返回 409。
+//
+// 「真的在同步」的判据是 advisory lock：另一个实例（或本实例的调度器）
+// 正在同步这个源时它持着锁，这时重复触发必须被挡住。
 func TestTriggerETLSyncConflictWhenRunning(t *testing.T) {
 	env := newOpsEnv(t)
 	ctx := t.Context()
@@ -153,6 +157,21 @@ func TestTriggerETLSyncConflictWhenRunning(t *testing.T) {
 	if _, err := env.pool.Exec(ctx, `
 		INSERT INTO sync_runs (source, started_at, status) VALUES ('nvd', NOW(), 'running')`); err != nil {
 		t.Fatalf("写入 sync_runs 失败：%v", err)
+	}
+
+	// 模拟另一个实例正在同步 nvd：持有该来源的 advisory lock。
+	holder, err := env.pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("获取持锁连接失败：%v", err)
+	}
+	defer holder.Release()
+	var got bool
+	if err := holder.QueryRow(ctx,
+		`SELECT pg_try_advisory_lock(hashtext($1)::bigint)`, "diting:etl:nvd").Scan(&got); err != nil {
+		t.Fatalf("持有同步锁失败：%v", err)
+	}
+	if !got {
+		t.Fatal("测试自身未能取得同步锁")
 	}
 
 	env.server.deps.SyncTrigger = func(source string, actor string) error {
@@ -167,6 +186,38 @@ func TestTriggerETLSyncConflictWhenRunning(t *testing.T) {
 
 	if rr.Code != http.StatusConflict {
 		t.Fatalf("正在同步时应返回 409，实际 %d（响应体：%s）", rr.Code, rr.Body.String())
+	}
+}
+
+// TestTriggerETLSyncAllowedWhenStaleRun 断言残留的 running 记录不再挡住手动触发。
+//
+// 进程被杀后 sync_runs 里会留下永远收不了尾的 running 行。没有实例持有同步锁
+// 时它只是残留状态，不该让运维界面一直显示「同步中」并拒绝触发。
+func TestTriggerETLSyncAllowedWhenStaleRun(t *testing.T) {
+	env := newOpsEnv(t)
+	ctx := t.Context()
+
+	if _, err := env.pool.Exec(ctx, `
+		INSERT INTO sync_runs (source, started_at, status) VALUES ('nvd', NOW(), 'running')`); err != nil {
+		t.Fatalf("写入 sync_runs 失败：%v", err)
+	}
+
+	var triggered bool
+	env.server.deps.SyncTrigger = func(source string, actor string) error {
+		triggered = true
+		return nil
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/etl/sources/nvd/sync", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: env.cookie})
+	rr := httptest.NewRecorder()
+	env.router.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("残留记录不应挡住触发，应返回 202，实际 %d（响应体：%s）", rr.Code, rr.Body.String())
+	}
+	if !triggered {
+		t.Error("应调用触发器")
 	}
 }
 
@@ -421,7 +472,7 @@ func TestListETLSourceRecordsReturnsRows(t *testing.T) {
 func TestListETLSourceRecordsRejectsUnknownSource(t *testing.T) {
 	env := newOpsEnv(t)
 
-	req := httptest.NewRequest(http.MethodGet, "/api/v1/etl/sources/cnnvd/records", nil)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/etl/sources/unknown-source/records", nil)
 	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: env.cookie})
 	rr := httptest.NewRecorder()
 	env.router.ServeHTTP(rr, req)

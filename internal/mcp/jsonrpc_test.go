@@ -131,6 +131,64 @@ func TestHandleJSONRPC_ToolsList(t *testing.T) {
 	}
 }
 
+// TestHandleJSONRPC_ToolsList_CacheFields 断言 tools/list 结果带 SEP-2549 要求的
+// ttlMs 与 cacheScope。
+//
+// 缺这两个字段时，协商到 2026-07-28 的严格客户端会把整个结果判为非法，
+// 表现为「一个工具都没注册」。
+func TestHandleJSONRPC_ToolsList_CacheFields(t *testing.T) {
+	resp, err := HandleJSONRPC(context.Background(), Request{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`1`),
+		Method:  MethodToolsList,
+		Params:  metaParams(nil),
+	}, testDeps())
+	if err != nil {
+		t.Fatalf("处理请求失败：%v", err)
+	}
+	result := resp.Result.(map[string]any)
+	ttl, ok := result["ttlMs"].(int)
+	if !ok {
+		t.Fatalf("ttlMs 类型异常：%T（期望整数）", result["ttlMs"])
+	}
+	if ttl < 0 {
+		t.Errorf("ttlMs = %d，必须是非负整数", ttl)
+	}
+	scope, ok := result["cacheScope"].(string)
+	if !ok {
+		t.Fatalf("cacheScope 类型异常：%T（期望字符串）", result["cacheScope"])
+	}
+	if scope != "public" && scope != "private" {
+		t.Errorf("cacheScope = %q，期望 public 或 private", scope)
+	}
+}
+
+// TestHandleJSONRPC_Discover_CacheFieldsAndInstructions 断言 server/discover 结果
+// 带 ttlMs、cacheScope 与 instructions。
+func TestHandleJSONRPC_Discover_CacheFieldsAndInstructions(t *testing.T) {
+	resp, err := HandleJSONRPC(context.Background(), Request{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`1`),
+		Method:  MethodDiscover,
+		Params:  metaParams(nil),
+	}, testDeps())
+	if err != nil {
+		t.Fatalf("处理请求失败：%v", err)
+	}
+	result := resp.Result.(map[string]any)
+	if _, ok := result["ttlMs"].(int); !ok {
+		t.Errorf("ttlMs 类型异常：%T（期望整数）", result["ttlMs"])
+	}
+	scope, ok := result["cacheScope"].(string)
+	if !ok || (scope != "public" && scope != "private") {
+		t.Errorf("cacheScope = %v，期望 public 或 private", result["cacheScope"])
+	}
+	instructions, ok := result["instructions"].(string)
+	if !ok || instructions == "" {
+		t.Errorf("instructions = %v，期望非空字符串", result["instructions"])
+	}
+}
+
 func TestHandleJSONRPC_ToolsCall_InvalidParams(t *testing.T) {
 	resp, err := HandleJSONRPC(context.Background(), Request{
 		JSONRPC: "2.0",

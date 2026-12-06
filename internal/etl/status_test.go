@@ -3,6 +3,7 @@ package etl_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/diting/diting/internal/etl"
@@ -86,11 +87,58 @@ func TestListSourceStatusesWithState(t *testing.T) {
 	}
 }
 
-// TestListSourceStatusesRunning 断言有 running 的 sync_runs 时来源显示为运行中。
+// TestListSourceStatusesRunningWhenAnotherInstanceHoldsLock 断言真的有实例在跑时显示为运行中。
 //
-// 这里特意用 sync_runs 而不是 sync_state 判断「正在跑」：
-// 进程被杀时 sync_state.last_status 会永远停在 running，不能作为依据。
-func TestListSourceStatusesRunning(t *testing.T) {
+// 「在跑」的判据是 advisory lock 而不是数据库里的 running 行：多实例部署时
+// 另一个实例持着锁，本实例也必须显示「同步中」，手动触发也要被挡住。
+func TestListSourceStatusesRunningWhenAnotherInstanceHoldsLock(t *testing.T) {
+	pool := newSchedulerDB(t)
+	ctx := context.Background()
+
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO sync_state (source, last_started_at, last_status)
+		VALUES ('osv', NOW(), 'running')`); err != nil {
+		t.Fatalf("写入 sync_state 失败：%v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO sync_runs (source, started_at, status)
+		VALUES ('osv', NOW(), 'running')`); err != nil {
+		t.Fatalf("写入 sync_runs 失败：%v", err)
+	}
+
+	// 模拟另一个实例正在同步这个源：它持有该来源的 advisory lock。
+	holder, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("获取持锁连接失败：%v", err)
+	}
+	defer holder.Release()
+	var got bool
+	if err := holder.QueryRow(ctx,
+		`SELECT pg_try_advisory_lock(hashtext($1)::bigint)`, "diting:etl:osv").Scan(&got); err != nil {
+		t.Fatalf("持有同步锁失败：%v", err)
+	}
+	if !got {
+		t.Fatal("测试自身未能取得同步锁")
+	}
+
+	statuses, err := etl.ListSourceStatuses(ctx, pool, []string{"osv"})
+	if err != nil {
+		t.Fatalf("查询同步状态失败：%v", err)
+	}
+	if len(statuses) != 1 {
+		t.Fatalf("应列出 1 个来源，实际 %d", len(statuses))
+	}
+	if !statuses[0].Running {
+		t.Error("有实例持有同步锁时应显示为运行中")
+	}
+}
+
+// TestListSourceStatusesTreatsStaleRunAsFailed 断言没有实例持锁的残留 running 行判为失败。
+//
+// 进程被杀时 sync_state.last_status 与 sync_runs 的行都会永远停在 running。
+// 这类残留必须被识别成「被中断」，否则界面一直显示「同步中」、
+// 手动触发一直被 409 挡住，看起来像同步卡住了。
+func TestListSourceStatusesTreatsStaleRunAsFailed(t *testing.T) {
 	pool := newSchedulerDB(t)
 	ctx := context.Background()
 
@@ -112,8 +160,18 @@ func TestListSourceStatusesRunning(t *testing.T) {
 	if len(statuses) != 1 {
 		t.Fatalf("应列出 1 个来源，实际 %d", len(statuses))
 	}
-	if !statuses[0].Running {
-		t.Error("有 running 的 sync_runs 时应显示为运行中")
+	st := statuses[0]
+	if st.Running {
+		t.Error("没有实例持锁时不应显示为运行中")
+	}
+	if st.LastStatus != "failed" {
+		t.Errorf("最近状态 = %q，期望 failed", st.LastStatus)
+	}
+	if !strings.Contains(st.LastError, "中断") {
+		t.Errorf("最近错误应说明是被中断，实际 %q", st.LastError)
+	}
+	if st.RecentRun == nil || st.RecentRun.Status != "failed" {
+		t.Errorf("最近一次运行应归一为失败：%+v", st.RecentRun)
 	}
 }
 

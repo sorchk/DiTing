@@ -41,6 +41,10 @@ type etlSourceView struct {
 	RecordsTotal int64 `json:"records_total"`
 	// Running 表示当前是否有一轮同步正在跑。
 	Running bool `json:"running"`
+	// Syncable 表示该来源支持同步通道（运维界面据此显示「同步」按钮）。
+	Syncable bool `json:"syncable"`
+	// Importable 表示该来源支持文件导入通道（运维界面据此显示「导入」按钮）。
+	Importable bool `json:"importable"`
 	// RecentRun 是最近一次运行的统计。
 	RecentRun *etlRunView `json:"recent_run"`
 }
@@ -67,6 +71,27 @@ type etlRunView struct {
 type etlSourcesResponse struct {
 	// Items 是各来源的同步状态。
 	Items []etlSourceView `json:"items"`
+}
+
+// importSourceCNNVD 是 CNNVD 的来源标识。
+//
+// CNNVD 官方接口需要前端签名，没法自动抓取，只能手工导入官方 XML 包，
+// 因此它只有导入通道、没有同步通道（见 docs/etl/cnnvd.md）。
+const importSourceCNNVD = "cnnvd"
+
+// importableSource 判断来源是否支持文件导入通道。
+func importableSource(name string) bool {
+	return strings.EqualFold(strings.TrimSpace(name), importSourceCNNVD)
+}
+
+// syncableSource 判断来源是否支持同步通道（能进调度队列、也能手动触发）。
+func syncableSource(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "cvelistv5", "nvd", "osv", "avd":
+		return true
+	default:
+		return false
+	}
 }
 
 // etlSourceRecordView 是单条漏洞明细的对外视图。
@@ -117,10 +142,27 @@ func (s *server) handleListETLSources(c *gin.Context) {
 		return
 	}
 
-	items := make([]etlSourceView, 0, len(statuses))
+	items := make([]etlSourceView, 0, len(statuses)+1)
+	hasCNNVD := false
 	for _, st := range statuses {
-		items = append(items, newETLSourceView(st))
+		view := newETLSourceView(st)
+		if strings.EqualFold(view.Source, importSourceCNNVD) {
+			hasCNNVD = true
+		}
+		items = append(items, view)
 	}
+
+	// CNNVD 走导入通道，不在默认启用的来源列表里；但运维界面必须能看到这一行，
+	// 否则管理员找不到导入入口。固定补一行：从没导入过时状态是空的。
+	if !hasCNNVD {
+		items = append(items, etlSourceView{
+			Source:     importSourceCNNVD,
+			Enabled:    containsSourceName(enabled, importSourceCNNVD),
+			Syncable:   false,
+			Importable: true,
+		})
+	}
+
 	c.JSON(http.StatusOK, etlSourcesResponse{Items: items})
 }
 
@@ -135,9 +177,26 @@ func (s *server) handleTriggerETLSync(c *gin.Context) {
 		return
 	}
 
+	// CNNVD 没有同步通道：官方接口需要前端签名，只能导入管理员下载的 XML 包。
+	// 这里给出明确提示，避免管理员点了同步按钮后一头雾水。
+	// 放在「是否启用」检查之前：CNNVD 通常不在 ETL_SOURCES 里，
+	// 若先查启用，提示会变成「未启用或不受支持」，反而更让人困惑。
+	if importableSource(name) {
+		respondError(c, http.StatusBadRequest, codeInvalidRequest,
+			"来源 "+name+" 不支持自动同步，请使用「导入」通道（官方接口需前端签名，见 docs/etl/cnnvd.md）")
+		return
+	}
+
 	if !containsSourceName(s.enabledSources(c.Request.Context()), name) {
 		respondError(c, http.StatusBadRequest, codeInvalidRequest,
 			"来源 "+name+" 未启用或不受支持（当前启用："+strings.Join(s.enabledSources(c.Request.Context()), "、")+"）")
+		return
+	}
+
+	// 其余来源按名单过滤：名单外的来源即便配在 ETL_SOURCES 里也不该被触发。
+	if !syncableSource(name) {
+		respondError(c, http.StatusBadRequest, codeInvalidRequest,
+			"来源 "+name+" 不支持自动同步（当前支持 cvelistv5 / nvd / osv / avd）")
 		return
 	}
 
@@ -174,7 +233,8 @@ func (s *server) handleListETLSourceRecords(c *gin.Context) {
 
 	// 只允许查已启用的来源：明细接口等于把库里的漏洞数据按来源摊开，
 	// 不该成为探测未配置来源的后门。
-	if !containsSourceName(s.enabledSources(c.Request.Context()), name) {
+	// 例外是支持导入的来源（CNNVD）：它靠导入通道入库，明细同样要能看。
+	if !containsSourceName(s.enabledSources(c.Request.Context()), name) && !importableSource(name) {
 		respondError(c, http.StatusBadRequest, codeInvalidRequest,
 			"来源 "+name+" 未启用或不受支持（当前启用："+strings.Join(s.enabledSources(c.Request.Context()), "、")+"）")
 		return
@@ -311,6 +371,8 @@ func newETLSourceView(st etl.SourceStatus) etlSourceView {
 		LastError:    st.LastError,
 		RecordsTotal: st.RecordsTotal,
 		Running:      st.Running,
+		Syncable:     syncableSource(st.Source),
+		Importable:   importableSource(st.Source),
 	}
 	if st.LastStartedAt != nil {
 		v := st.LastStartedAt.UTC().Format(time.RFC3339)

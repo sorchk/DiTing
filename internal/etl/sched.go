@@ -30,11 +30,6 @@ type SchedulerOptions struct {
 // defaultSchedulerInterval 是未提供 Interval 时的兜底间隔。
 const defaultSchedulerInterval = 24 * time.Hour
 
-// advisoryLockNamespace 是 advisory lock 的键前缀。
-//
-// 加上前缀是为了避免与库里其它用途的 advisory lock（例如迁移执行器的锁）撞键。
-const advisoryLockNamespace = "diting:etl:"
-
 // Scheduler 是进程内 ETL 调度器（设计 §4.8 / §10）。
 //
 // 用 PostgreSQL advisory lock 保证「同一个源同一时刻只有一个同步在跑」：
@@ -183,40 +178,10 @@ func (s *Scheduler) RunSource(ctx context.Context, source string) SourceOutcome 
 
 // tryLock 尝试获取某个来源的 advisory lock。
 //
-// 锁是会话级的，因此必须固定在同一条连接上：拿到连接 → 上锁 → 用完后在同一条
-// 连接上解锁，最后才把连接还给池子。解锁失败时直接销毁该连接，避免一条仍持有
-// 锁的连接回到池里，把后续所有同步都堵死。
+// 锁是会话级的，实现细节见 tryAdvisoryLock：锁必须固定在同一条连接上，
+// 解锁失败时直接销毁该连接，避免一条仍持有锁的连接回到池里，把后续所有同步都堵死。
 func (s *Scheduler) tryLock(ctx context.Context, source string) (release func(), locked bool, err error) {
-	conn, err := s.pool.Acquire(ctx)
-	if err != nil {
-		return nil, false, fmt.Errorf("获取数据库连接失败：%w", err)
-	}
-
-	var got bool
-	if err := conn.QueryRow(ctx,
-		`SELECT pg_try_advisory_lock(hashtext($1)::bigint)`,
-		advisoryLockNamespace+source).Scan(&got); err != nil {
-		conn.Release()
-		return nil, false, fmt.Errorf("申请同步锁失败：%w", err)
-	}
-	if !got {
-		conn.Release()
-		return func() {}, false, nil
-	}
-
-	return func() {
-		// 用独立上下文解锁：ctx 已取消时也必须把锁还回去。
-		unlockCtx := context.WithoutCancel(ctx)
-		if _, unlockErr := conn.Exec(unlockCtx,
-			`SELECT pg_advisory_unlock(hashtext($1)::bigint)`,
-			advisoryLockNamespace+source); unlockErr != nil {
-			// 解锁失败就把连接直接销毁（底层会话关闭时锁自然释放），
-			// 绝不能让它带着锁回到池子里。
-			_ = conn.Conn().Close(unlockCtx)
-			return
-		}
-		conn.Release()
-	}, true, nil
+	return tryAdvisoryLock(ctx, s.pool, advisoryLockKey(source))
 }
 
 // interval 返回本轮之后的等待时长。

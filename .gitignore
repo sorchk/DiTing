@@ -1,6 +1,8 @@
 .toolchain/
 .superpowers/
 .codegraph/
+.*/
+!.github/
 AGENTS.md
 web/node_modules/
 web/.next/
@@ -22,3 +24,10 @@ docs/db.txt
 
 # 根目录直接 go build 产出的二进制
 /diting
+
+# 本地 MCP 握手实测探针脚本（内含真实令牌，禁止入库）
+tmp_probe*.mjs
+tmp_mcp_probe.mjs
+tmp_proxy.mjs
+tmp_verify/
+

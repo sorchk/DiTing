@@ -16,7 +16,6 @@ import (
 	"github.com/diting/diting/internal/audit"
 	"github.com/diting/diting/internal/auth"
 	"github.com/diting/diting/internal/config"
-	"github.com/diting/diting/internal/export"
 	"github.com/diting/diting/internal/search"
 	"github.com/diting/diting/internal/settings"
 )
@@ -105,10 +104,6 @@ type Deps struct {
 	//
 	// actor 是触发者的用户名（单用户模式下即 DiTing），用于写入审计日志；可为空。
 	SyncTrigger func(source string, actor string) error
-	// ExportStore 是合规导出的字段映射模板存储（可为 nil）。
-	//
-	// 为 nil 时导出仍可用（走默认列），只是不能管理模板。
-	ExportStore *export.Store
 }
 
 // server 持有全部依赖，并实现各接口的处理函数。
@@ -191,6 +186,8 @@ func NewRouter(deps Deps) *gin.Engine {
 	ops.GET("/sources", s.handleListETLSources)
 	ops.GET("/sources/:name/records", s.handleListETLSourceRecords)
 	ops.POST("/sources/:name/sync", s.handleTriggerETLSync)
+	// 文件导入通道：管理员上传官方漏洞包（当前只有 CNNVD 走这条通道）。
+	ops.POST("/sources/:name/import", s.handleImportETLSource)
 
 	// 审计日志只读查询（D15）。仅 admin。
 	v1.GET("/audit-logs", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin(), s.handleListAuditLogs)
@@ -205,13 +202,6 @@ func NewRouter(deps Deps) *gin.Engine {
 	v1.GET("/settings", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin(), s.handleListSettings)
 	v1.PATCH("/settings", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin(), s.handleUpdateSettings)
 	v1.POST("/settings/test", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin(), s.handleTestSettings)
-
-	// 合规导出（M3-03 / §9）。仅 admin：导出内容等同数据资产外流。
-	exports := v1.Group("/export", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin())
-	exports.POST("", s.handleExport)
-	exports.GET("/templates", s.handleListExportTemplates)
-	exports.POST("/templates", s.handleCreateExportTemplate)
-	exports.DELETE("/templates/:id", s.handleDeleteExportTemplate)
 
 	// 健康检查：不做鉴权，供负载均衡与容器探针使用。
 	r.GET("/healthz", s.handleHealthz)

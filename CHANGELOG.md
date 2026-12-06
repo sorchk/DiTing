@@ -1,5 +1,60 @@
 # 变更日志
 
+### v0.8.1  2026-12-06
+
+同步状态自愈：进程被重启/杀掉后遗留的「运行中」不再一直卡在界面上，多实例部署时同一来源也只会有一个实例在同步。
+
+1. 添加了什么功能
+   - **启动自愈**：`internal/etl` 新增 `ReapInterruptedRuns`，`serve` 启动时把「started_at 早于本次启动、且没有任何实例持有同步锁」的残留 `running` 记录收尾为 `failed`（补 `finished_at` 与原因），`sync_state.last_status` 一并改为 `failed`；`sync_state.last_error` 保留原有的失败原因（例如 NVD 的超时），不会被覆盖。
+   - **同步中判定改为锁感知**：`internal/etl` 新增 `SourceLockHeld`，用 advisory lock（键 `diting:etl:<来源>`）判断「是否真的有实例在跑」。运维界面只在真有实例持锁时显示「同步中」；只剩残留行时显示「失败」并注明「同步被中断（进程退出），未正常收尾」，手动触发也不再被 409 挡住。
+
+2. 修复了什么问题
+   - **服务重启后界面永远显示「同步中」**：进程被杀时那一轮同步来不及收尾，`sync_runs` 里那行永远停在 `running`、`sync_state.last_status` 也停在 `running`，界面按钮一直禁用、手动触发一直返回 409，看起来像同步卡住。现在这类残留会被识别为「已中断」，并在服务启动时被收尾。
+   - **多实例部署时可能重复同步同一来源**：同步互斥此前只有 advisory lock 一道防线，残留状态会让别的实例误判「正在跑」而长期跳过该源。现在「是否在跑」以锁为准（跨实例准确），残留状态不再挡路，也不会误伤别的实例正在跑的同步。
+
+3. 修改或优化了那些东西
+   - **后端**：新增 `internal/etl/lock.go`（公共 advisory lock 助手 `tryAdvisoryLock`，调度器、锁探测、启动自愈共用）与 `internal/etl/reap.go`（`SourceLockHeld` / `ReapInterruptedRuns`）；`internal/etl/sched.go` 的 `tryLock` 改为复用公共助手；`internal/etl/status.go` 的「运行中」判定改为锁感知并把残留状态归一为失败。
+   - **启动流程**：`cmd/diting/serve.go` 在拉起 ETL 调度器之前执行一次启动自愈，收尾结果写启动日志。
+   - **版本号**：服务对外版本号由 `0.8.0` 升级到 `0.8.1`（`cmd/diting/serve.go` 的 `appVersion`）。
+   - **测试**：新增 `internal/etl/reap_test.go`（残留记录被收尾、别的实例持锁时不误伤、新鲜运行不收尾、保留原有错误原因、锁探测）；`internal/etl/status_test.go` 的「运行中」用例拆成「有实例持锁 → 运行中」与「无实例持锁 → 判为失败」两个；`internal/api/handlers_ops_test.go` 的 409 用例改为持锁场景，并新增「残留记录不再挡住手动触发」用例。
+   - **文档**：`docs/deployment.md` 新增 §10.6「多实例部署与启动自愈」；README「运维与审计」补充「同步中」的判定口径与启动自愈说明。
+
+### v0.8.0  2026-12-06
+
+下线「合规导出」整个功能：导出接口、导出界面与字段映射模板存储一并移除，数据库不再保留导出模板表。
+同时把 CNNVD 的手工导入通道接到管理端界面：运维页数据源表格里 CNNVD 那一行的操作由「同步」改为「导入」。
+
+1. 添加了什么功能
+   - **管理端「导入」通道**：`POST /api/v1/etl/sources/:name/import`（multipart/form-data，仅 admin，当前只支持 CNNVD）。管理员在运维页点「导入」→ 选官方 XML 包 → 上传即入库；上传带进度条，接口同步返回逐文件的统计（解析 / 新增 / 更新 / 失败 / 失败原因），单文件失败不影响其它文件。
+   - **数据源能力标记**：`GET /api/v1/etl/sources` 的每项新增 `syncable` 与 `importable` 字段，界面据此决定显示「同步」还是「导入」；来源列表固定补出 CNNVD 这一行（从未导入过时也能看到导入入口）。
+
+2. 修复了什么问题
+   - 无（本次为功能下线 + 新增导入通道，不改变既有功能的运行行为）。
+
+3. 修改或优化了那些东西
+   - **后端**：删除 `internal/export` 包（字段映射解析、CSV/XLSX 输出、导出模板存储）、`internal/api/handlers_export.go`（`POST /api/v1/export` 与 `/api/v1/export/templates` 的三个接口）、`internal/search/export.go`（导出专用查询与行读取）；`api.Deps.ExportStore` 依赖与 `/api/v1/export` 路由组一并移除，审计动作常量 `export.run` / `export.template_update` 删除。
+   - **后端（导入通道）**：新增 `internal/api/handlers_etl_import.go`（流式接收上传、边收边解析边入库，不落盘）；`POST /etl/sources/:name/sync` 对 CNNVD 明确拒绝并提示改用导入通道；`GET /etl/sources/:name/records` 放行 CNNVD（它靠导入通道入库，明细同样要能看）；新增审计动作 `etl.import_start` / `etl.import_end` / `etl.import_failed`；`ETL_IMPORT_ENABLED` 开关的实现上移到 `etl.ImportDisabled()`，命令行与界面共用同一把开关（关掉后两条通道同时失效）。
+   - **前端**：删除管理界面「合规导出」页（`/admin/export`）与顶部导航中的同名入口，`web/lib/types.ts` 里的导出模板类型与 `EXPORT_FIELD_CATALOG` 字段目录一并删除。
+   - **前端（导入通道）**：运维页新增「导入」按钮（隐藏 file input + `web/lib/api.ts` 的 `apiUpload`，基于 XHR 以获得上传进度）、上传进度条与导入结果弹窗（逐文件计数与失败原因）。
+   - **数据库**：新增迁移 `0011_drop_export_templates.sql` 删除 `export_templates` 表（功能下线后该表不再有读写方）；同时提供手工升级脚本 `docs/db/2026-12-06-v0.8.0-drop-export-templates.sql`，两条路径幂等且可共存。
+   - **版本号**：服务对外版本号由 `0.7.4` 升级到 `0.8.0`（`cmd/diting/serve.go` 的 `appVersion`）。
+   - **构建**：`make test` 的 `go test` 超时放宽到 30m——绝大多数用例要在独立 schema 里跑真实迁移，慢机器上 `internal/api` 整包会顶到 go test 默认的 10m 上限而误报失败。
+   - **文档**：README 能力概览、管理端页面表与「合规导出」章节同步删除；`docs/deployment.md` 第 19 节「合规导出（可选功能）」整节移除；`docs/DiTing-PRD.md` 中的合规适配要求与验收条目同步移除；`docs/etl/cnnvd.md` 增加「管理界面导入（运维页「导入」按钮）」一节。
+
+### v0.7.4  2026-12-06
+
+管理界面「MCP 令牌」页可用性修复：复制不再失败，并在创建后直接给出可粘贴的客户端配置 JSON。
+
+1. 添加了什么功能
+   - **客户端配置片段**：`POST /api/v1/mcp-tokens` 的响应新增 `mcp_url` 字段（MCP 端点完整地址，取自 `PUBLIC_ORIGIN`）。令牌创建成功后的对话框在令牌明文下方展示一段 `mcpServers` JSON（地址 + `Authorization: Bearer <令牌>`），可一键复制，合并进 `claude_desktop_config.json`、`.cursor/mcp.json` 等客户端配置即可接入。
+
+2. 修复了什么问题
+   - **HTTP 访问下复制一律失败**：令牌页直接调用 `navigator.clipboard.writeText`，而该 API 只在安全上下文（HTTPS 或 localhost）可用，通过内网 IP 以 HTTP 访问时必然抛错，复制按钮恒定失败。新增 `web/lib/clipboard.ts`：优先用 Clipboard API，失败时退回隐藏 textarea + `execCommand("copy")` 兜底，两条路都失败才提示手动选择文本；复制后还原用户原有选区。
+
+3. 修改或优化了那些东西
+   - **版本号**：服务对外版本号由 `0.7.3` 升级到 `0.7.4`（`cmd/diting/serve.go` 的 `appVersion`）。
+   - **文档**：README「首次使用」一节去掉「令牌页是占位页」的过期说明，补上令牌页用法与客户端配置 JSON 示例。
+
 ### v0.7.3  2026-12-06
 
 打通「打标签 → 打包 → 发布」的发布链路：新增 GitHub Actions 发布工作流，手动选标签打包成 GitHub Release，并自动只保留最近 3 个发布。

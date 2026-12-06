@@ -10,8 +10,10 @@ build:
 ## test: 运行全部单元测试
 # 存在 .env 时加载它（set -a 把变量导出给子进程；[ ! -f .env ] || . ./.env 在
 # .env 不存在时返回 0，不会在 set -e 场景下中断）。
+# 超时放宽到 30m：绝大多数用例要在独立 schema 里跑真实迁移，
+# 整包（尤其 internal/api）在慢机器上会顶到 go test 默认的 10m 上限。
 test:
-	@set -a; [ ! -f .env ] || . ./.env; set +a; go test ./...
+	@set -a; [ ! -f .env ] || . ./.env; set +a; go test -timeout 30m ./...
 
 ## lint: 格式检查（gofmt）与静态检查（go vet）
 # .toolchain 内是内置的 Go 工具链源码，不属于本项目，不参与格式检查。

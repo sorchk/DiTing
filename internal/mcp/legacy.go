@@ -215,7 +215,7 @@ func (h *Handler) writeInitialize(w http.ResponseWriter, req Request) {
 		"protocolVersion": negotiated,
 		"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
 		"serverInfo":      ServerMeta(name, version),
-		"instructions":    "谛听本地漏洞情报服务：可用 search_vulnerabilities 按软件名/版本/关键词检索，get_vulnerability 取详情。",
+		"instructions":    ServerInstructions,
 	})
 }
 

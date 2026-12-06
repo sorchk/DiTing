@@ -53,6 +53,21 @@ diting import cnnvd ./data/cnnvd/2024/cnnvd-2024.xml
 diting import cnnvd ./data/cnnvd/2024/
 ```
 
+### 管理界面导入（运维页「导入」按钮）
+
+管理端「同步运维」页（`/admin/etl`）的数据源表格里，**CNNVD 那一行的操作是「导入」而不是「同步」**——
+官方接口需前端签名，没有自动同步通道。点「导入」→ 选 XML 文件（可多选）→ 上传即入库：
+
+* 接口：`POST /api/v1/etl/sources/cnnvd/import`（multipart/form-data，仅 admin）。
+* 上传过程显示进度条（官方包常在百 MB 级，没有进度会让人以为页面卡死）。
+* 上传与解析是**同步**的：接口返回时数据已经入库，返回体带每个文件的统计（解析 / 新增 / 更新 / 失败 / 失败原因）。
+* 单个文件失败不影响其它文件：逐文件给出结果，失败原因原样展示。
+* 同样受 `ETL_IMPORT_ENABLED` 开关约束（`0` / `false` / `off` / `no` 关闭时接口返回 403）。
+* 审计事件：`etl.import_start` / `etl.import_end` / `etl.import_failed`。
+
+命令行与界面是**同一条导入通道**（同一个解析器、同一套幂等口径、同一把开关），
+两条路任选其一即可，重复导入不会产生重复记录。
+
 ### 失败与幂等口径
 
 | 情况 | 行为 |

@@ -33,7 +33,7 @@
 | 改密码（已启用 OTP） | 通过 | 缺口令前端提示「请输入 6 位动态口令」；口令错误后端返回「第二因子验证不正确」；口令正确则「密码已更新」，旧密码随即失效 |
 | 账号锁定 | 通过 | 连续输错达到 5 次后锁定 15 分钟，**锁定期间用正确密码同样被拒**（`account_locked`） |
 | 破窗重置 | 通过 | `diting admin reset-password admin` 清除锁定、失败计数归零、撤销全部会话与未消费的 challenge |
-| 各管理页渲染 | 通过 | `/search`、`/profile`、`/admin/users`、`/admin/tokens`、`/admin/settings`、`/admin/audit`、`/admin/etl`、`/admin/export` 均正常渲染，无错误页 |
+| 各管理页渲染 | 通过 | `/search`、`/profile`、`/admin/users`、`/admin/tokens`、`/admin/settings`、`/admin/audit`、`/admin/etl` 均正常渲染，无错误页（`/admin/export` 已在 v0.8.0 随合规导出功能下线移除） |
 | 审计编号列 | **发现缺陷并修复** | 原实现所有记录编号恒为 0，见 3.2 |
 
 ## 3. 本轮发现并修复的缺陷

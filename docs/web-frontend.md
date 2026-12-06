@@ -105,10 +105,9 @@ make web-check      # 前端静态检查全集
 | `/search` | 已实现 | `POST /api/v1/vulnerabilities/search` |
 | `/profile` | 已实现 | `POST /api/v1/profile/password`、`PATCH /api/v1/profile`、`GET /api/v1/profile/factors`；`POST /api/v1/profile/otp/setup`、`/otp/confirm`、`/otp/disable`；`POST /api/v1/profile/recovery/regenerate`；`GET /api/v1/profile/passkeys`、`POST /profile/passkeys/options` + `/profile/passkeys/verify`（注册）、`POST /profile/passkeys/reauth` + `DELETE /profile/passkeys/:id`（删除，需密码 + 该 Passkey 验证） |
 | `/admin/tokens` | 已实现 | `GET/POST /api/v1/mcp-tokens`、`POST /api/v1/mcp-tokens/:id/revoke` |
-| `/admin/etl` | 已实现 | `GET /api/v1/etl/sources`、`POST /api/v1/etl/sources/:name/sync`、`GET /api/v1/etl/backfill` |
+| `/admin/etl` | 已实现 | `GET /api/v1/etl/sources`、`POST /api/v1/etl/sources/:name/sync`、`POST /api/v1/etl/sources/:name/import`（上传官方 XML 包，当前只有 CNNVD）、`GET /api/v1/etl/backfill` |
 | `/admin/settings` | 已实现 | `GET /api/v1/settings`（按元数据渲染）、`PATCH /api/v1/settings`（保存 / 清除单项）、`POST /api/v1/settings/test`（连通性测试） |
 | `/admin/audit` | 已实现 | `GET /api/v1/audit-logs`（按动作 / 时间 / 用户名只读查询） |
-| `/admin/export` | 已实现 | `POST /api/v1/export`、`GET/POST /api/v1/export/templates`、`DELETE /api/v1/export/templates/:id` |
 
 「占位」= 页面用 `components/pending-panel.tsx` 列出将要调用的接口，接口就绪后替换为真实实现。
 

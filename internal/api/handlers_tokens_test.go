@@ -26,6 +26,9 @@ import (
 // 令牌接口在测试里的路径。
 const tokensTestPath = "/api/v1/mcp-tokens"
 
+// testEncKeyLocal 是测试用的 32 字节 AES-GCM 密钥（设置项加密用）。
+const testEncKeyLocal = "0123456789abcdef0123456789abcdef"
+
 // tokensEnv 是令牌接口的测试环境。
 type tokensEnv struct {
 	pool   *pgxpool.Pool
@@ -149,6 +152,9 @@ func TestCreateTokenReturnsPlaintextOnce(t *testing.T) {
 	}
 	if created.Name != "CI 令牌" {
 		t.Fatalf("期望名称 CI 令牌，实际 %q", created.Name)
+	}
+	if created.MCPURL != "http://localhost:9191/mcp" {
+		t.Fatalf("期望 MCP 地址 http://localhost:9191/mcp，实际 %q", created.MCPURL)
 	}
 
 	rr = env.request(t, http.MethodGet, tokensTestPath, "", true)

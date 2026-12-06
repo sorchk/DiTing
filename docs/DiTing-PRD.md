@@ -86,8 +86,6 @@ AI 推理	本地独立服务	Embedding/Rerank 通过 Xinference/FlagEmbedding �
 
     认证安全: TOTP secret 加密存储；恢复码哈希存储且一次性；Passkey sign_count 克隆检测；MCP Token 短期有效且不可刷新（过期后重新登录获取）。
 
-    合规适配: 导出 CSV/Excel 格式的漏洞清单，字段映射支持用户自定义。不内置固定等保模板，部署文档提供字段对照建议。CNNVD/CNVD 编号映射关系在导出时保持可追溯。
-
 5. 数据库表结构（核心新增/变更）
 sql
 -- 说明：自 v0.5.0 起本系统为单用户模式，不再有 users / user_passkeys / user_recovery_codes 三张表。
@@ -331,9 +329,6 @@ MCP 服务层
     ☑
 
     AVD 源抓取失败静默跳过，不影响主 ETL
-    ☑
-
-    合规导出（CSV/Excel，字段自定义映射）
     ☑
 
     部署文档包含 WEBAUTHN_RP_ID/ORIGIN 配置说明

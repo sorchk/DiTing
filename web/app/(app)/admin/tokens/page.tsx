@@ -8,9 +8,9 @@
 //   POST /api/v1/mcp-tokens/:id/revoke 吊销令牌
 //
 // 库里只存令牌摘要，所以创建后必须由管理员自己复制保存明文，
-// 页面用一次性对话框强调这一点。
+// 页面用一次性对话框强调这一点；对话框里同时给出可直接粘贴的客户端配置 JSON。
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Copy, KeyRound, Loader2, Plus, ShieldOff } from "lucide-react";
 import { toast } from "sonner";
 
@@ -38,6 +38,7 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { apiGet, apiPost, errorMessage } from "@/lib/api";
+import { copyText } from "@/lib/clipboard";
 import { formatDateTime } from "@/lib/format";
 import type { MCPToken, MCPTokenCreatedResponse, MCPTokenListResponse } from "@/lib/types";
 
@@ -125,15 +126,42 @@ function McpTokensAdmin() {
     [load],
   );
 
-  /** 复制令牌明文到剪贴板。 */
-  const copy = useCallback(async (token: string) => {
-    try {
-      await navigator.clipboard.writeText(token);
-      toast.success("已复制到剪贴板");
-    } catch {
+  /** 复制文本到剪贴板。 */
+  const copy = useCallback(async (text: string, label: string) => {
+    const ok = await copyText(text);
+    if (ok) {
+      toast.success(`${label}已复制到剪贴板`);
+    } else {
       toast.error("复制失败，请手动选择文本复制");
     }
   }, []);
+
+  /**
+   * 客户端配置片段：可直接粘进 MCP 客户端的配置文件。
+   *
+   * 地址优先用后端给的 PUBLIC_ORIGIN（对外固定域名），
+   * 后端没给时退回到当前页面来源 + /mcp。
+   */
+  const clientConfig = useMemo(() => {
+    if (!created) return "";
+    const url =
+      created.mcp_url ||
+      (typeof window !== "undefined" ? `${window.location.origin}/mcp` : "");
+    return JSON.stringify(
+      {
+        mcpServers: {
+          diting: {
+            url,
+            headers: {
+              Authorization: `Bearer ${created.token}`,
+            },
+          },
+        },
+      },
+      null,
+      2,
+    );
+  }, [created]);
 
   return (
     <div className="flex flex-col gap-6">
@@ -263,13 +291,41 @@ function McpTokensAdmin() {
             <DialogTitle>令牌已创建</DialogTitle>
             <DialogDescription>这是明文的唯一一次显示，请复制后妥善保存。</DialogDescription>
           </DialogHeader>
-          <div className="flex items-center gap-2">
-            <code className="bg-muted flex-1 break-all rounded-md p-3 font-mono text-sm">
-              {created?.token}
-            </code>
-            <Button variant="outline" size="icon" onClick={() => void copy(created?.token ?? "")}>
-              <Copy className="size-4" />
-            </Button>
+          <div className="flex flex-col gap-2">
+            <Label>令牌明文</Label>
+            <div className="flex items-center gap-2">
+              <code className="bg-muted flex-1 break-all rounded-md p-3 font-mono text-sm">
+                {created?.token}
+              </code>
+              <Button
+                variant="outline"
+                size="icon"
+                title="复制令牌明文"
+                onClick={() => void copy(created?.token ?? "", "令牌")}
+              >
+                <Copy className="size-4" />
+              </Button>
+            </div>
+          </div>
+          <div className="flex flex-col gap-2">
+            <Label>客户端配置（JSON）</Label>
+            <div className="flex items-start gap-2">
+              <pre className="bg-muted max-h-64 flex-1 overflow-auto rounded-md p-3 font-mono text-xs">
+                {clientConfig}
+              </pre>
+              <Button
+                variant="outline"
+                size="icon"
+                title="复制客户端配置"
+                onClick={() => void copy(clientConfig, "客户端配置")}
+              >
+                <Copy className="size-4" />
+              </Button>
+            </div>
+            <p className="text-muted-foreground text-xs">
+              把这段 JSON 合并进 MCP 客户端的配置文件（如 claude_desktop_config.json、
+              .cursor/mcp.json 等）即可接入。
+            </p>
           </div>
           <DialogFooter>
             <Button onClick={() => setCreated(null)}>我已保存</Button>

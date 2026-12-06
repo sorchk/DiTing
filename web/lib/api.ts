@@ -142,6 +142,64 @@ export function apiDelete<T>(path: string, body?: unknown): Promise<T> {
   return apiRequest<T>(path, { method: "DELETE", body });
 }
 
+/** 上传进度回调：已上传字节数与总字节数。 */
+export type UploadProgressHandler = (loaded: number, total: number) => void;
+
+/**
+ * 上传文件（multipart/form-data）。
+ *
+ * 用 XMLHttpRequest 而不是 fetch：只有它能给出上传进度。
+ * 官方漏洞包动辄几百 MB，没有进度条，管理员会以为页面卡死。
+ */
+export function apiUpload<T>(
+  path: string,
+  formData: FormData,
+  onProgress?: UploadProgressHandler,
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", buildUrl(path));
+    // 同源部署，携带会话 Cookie。
+    xhr.withCredentials = true;
+    xhr.setRequestHeader("Accept", "application/json");
+    // 写操作要带 CSRF 头；Content-Type 不能设，
+    // 浏览器要自己补 multipart 的 boundary。
+    xhr.setRequestHeader(CSRF_HEADER, "1");
+
+    xhr.upload.onprogress = (event) => {
+      if (onProgress && event.lengthComputable) {
+        onProgress(event.loaded, event.total);
+      }
+    };
+    xhr.onload = () => {
+      let payload: unknown = null;
+      const text = xhr.responseText;
+      if (text) {
+        try {
+          payload = JSON.parse(text);
+        } catch {
+          payload = null;
+        }
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(payload as T);
+        return;
+      }
+      const body = (payload ?? {}) as ApiErrorBody;
+      const code = body.error?.code ?? `http_${xhr.status}`;
+      const message = body.error?.message ?? xhr.statusText ?? "上传失败";
+      reject(new ApiError(code, message, xhr.status));
+    };
+    xhr.onerror = () => {
+      reject(new ApiError("network_error", "上传失败，请检查网络或后端服务状态", 0));
+    };
+    xhr.onabort = () => {
+      reject(new ApiError("network_error", "上传已取消", 0));
+    };
+    xhr.send(formData);
+  });
+}
+
 /** 把异常转换成可直接展示给用户的文案。 */
 export function errorMessage(error: unknown): string {
   if (error instanceof ApiError) return error.message;

@@ -33,6 +33,27 @@ type ImportStats struct {
 	Failed int
 }
 
+// ImportDisabled 判断手工导入开关是否显式关闭。
+//
+// 开关名刻意与自动同步的 etl.enabled 区分开：手工导入是管理员的一次性动作，
+// 不该因为关掉定时抓取而一并失效。
+// 只有显式关闭（0 / false / off / no）才算关闭；未设置时默认允许导入。
+//
+// 命令行（diting import cnnvd）与运维界面（导入按钮）共用这一个开关：
+// 关掉之后两条通道同时失效，不会出现「界面能点、命令行不让跑」的分裂。
+func ImportDisabled() bool {
+	raw := strings.TrimSpace(os.Getenv("ETL_IMPORT_ENABLED"))
+	if raw == "" {
+		return false
+	}
+	switch strings.ToLower(raw) {
+	case "0", "false", "off", "no":
+		return true
+	default:
+		return false
+	}
+}
+
 // maxArchiveRecordBytes 限制单条 CVE 记录的大小（正常记录几十 KB）。
 const maxArchiveRecordBytes = 32 << 20
 

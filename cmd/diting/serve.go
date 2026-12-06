@@ -23,7 +23,6 @@ import (
 	"github.com/diting/diting/internal/etl/adapters/cvelistv5"
 	"github.com/diting/diting/internal/etl/adapters/nvd"
 	"github.com/diting/diting/internal/etl/adapters/osv"
-	"github.com/diting/diting/internal/export"
 	"github.com/diting/diting/internal/mcp"
 	"github.com/diting/diting/internal/search"
 	"github.com/diting/diting/internal/settings"
@@ -37,7 +36,7 @@ import (
 // 用 var 而不是 const：发布流水线在打包时用
 // -ldflags "-X main.appVersion=<版本>" 把标签里的版本号注入进来，
 // 保证二进制对外声明的版本与发布标签一致。const 无法被 -X 覆盖。
-var appVersion = "0.7.3"
+var appVersion = "0.8.1"
 
 // runServe 启动 HTTP 服务：REST + MCP 同一个端口，外加进程内 ETL 调度器。
 func runServe(allowRemote bool) error {
@@ -146,6 +145,21 @@ func runServe(allowRemote bool) error {
 		Jitter: 30 * time.Second,
 		Logf:   logf,
 	})
+
+	// 启动自愈：收尾上次进程退出时残留的 running 记录。
+	//
+	// 进程被 kill / 断电时，一轮同步来不及收尾，sync_runs 里那行会永远停在
+	// 'running'：界面显示「同步中」，手动触发还会被 409 挡住，看起来像卡住了。
+	// 这里在启动时把「没有实例持有同步锁」的残留行标记为失败。
+	//
+	// 只收尾 started_at 早于本次启动时刻的行，且收尾在持有该来源 advisory lock
+	// 的同一条连接上完成——另一个实例正在同步的源不会被误伤。
+	if reaped, reapErr := etl.ReapInterruptedRuns(ctx, pool, time.Now()); reapErr != nil {
+		logf("启动自愈：收尾中断的同步记录失败：%v", reapErr)
+	} else if len(reaped) > 0 {
+		logf("启动自愈：已收尾 %d 个被中断的同步来源：%s", len(reaped), strings.Join(reaped, "、"))
+	}
+
 	go sched.Run(ctx)
 
 	router := api.NewRouter(api.Deps{
@@ -163,8 +177,6 @@ func runServe(allowRemote bool) error {
 		MCPHandler: mcpHandler,
 		// 系统设置服务（M1.5-10）：设置页读写的就是它。
 		Settings: settingsSvc,
-		// 合规导出的字段映射模板存储（M3-03）。
-		ExportStore: export.NewStore(pool),
 		// 手动触发同步：立即返回，同步在后台跑（M3-04）。
 		SyncTrigger: func(source string, actor string) error {
 			go runManualSync(ctx, sched, recorder, source, actor)

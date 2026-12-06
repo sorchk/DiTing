@@ -120,6 +120,10 @@ export interface ETLSource {
   last_success_at: string | null;
   records_total: number;
   running: boolean;
+  /** 是否支持同步通道（界面据此显示「同步」按钮）。 */
+  syncable: boolean;
+  /** 是否支持文件导入通道（界面据此显示「导入」按钮）。 */
+  importable: boolean;
   recent_run: ETLRun | null;
 }
 
@@ -132,6 +136,32 @@ export interface ETLSourcesResponse {
 export interface ETLSyncAcceptedResponse {
   source: string;
   status: string;
+}
+
+/** 单个文件的导入结果（POST /etl/sources/:name/import 的一项）。 */
+export interface ETLImportFileResult {
+  /** 文件名。 */
+  file: string;
+  /** 解析出的漏洞条数。 */
+  total: number;
+  /** 新增入库条数。 */
+  inserted: number;
+  /** 幂等更新条数。 */
+  updated: number;
+  /** 失败条数。 */
+  failed: number;
+  /** 该文件的失败原因（成功时为空）。 */
+  error: string;
+}
+
+/** 文件导入的响应（POST /etl/sources/:name/import）。 */
+export interface ETLImportResponse {
+  source: string;
+  files: ETLImportFileResult[];
+  total: number;
+  inserted: number;
+  updated: number;
+  failed: number;
 }
 
 /** 单条漏洞明细（GET /etl/sources/:name/records 的一项）。 */
@@ -219,6 +249,8 @@ export interface MCPTokenCreatedResponse {
   id: string;
   name: string;
   token: string;
+  /** MCP 端点完整地址，用于拼出客户端配置片段。 */
+  mcp_url?: string;
 }
 
 /** 系统设置项（GET /settings 的一项）。 */
@@ -248,53 +280,6 @@ export interface SettingsTestResponse {
   message?: string;
   latency_ms: number;
 }
-
-/** 导出字段映射模板（GET /export/templates 的一项）。 */
-export interface ExportTemplate {
-  id: string;
-  name: string;
-  format: string;
-  field_mapping: Record<string, string> | { target: string; field: string }[];
-  created_at: string;
-  updated_at: string;
-}
-
-/** 导出模板列表响应（GET /export/templates）。 */
-export interface ExportTemplatesResponse {
-  items: ExportTemplate[];
-}
-
-/** 导出模板响应（POST /export/templates）。 */
-export interface ExportTemplateResponse {
-  template: ExportTemplate;
-}
-
-/**
- * 导出可引用的源字段目录（与后端 internal/export 的字段常量一一对应）。
- *
- * 这里只是后端字段的展示名，后端才是权威来源；
- * 新增字段时两边都要改。
- */
-export const EXPORT_FIELD_CATALOG: { value: string; label: string }[] = [
-  { value: "public_id", label: "公开编号" },
-  { value: "primary_id", label: "内部主键编号" },
-  { value: "title", label: "标题" },
-  { value: "description", label: "描述" },
-  { value: "severity", label: "等级" },
-  { value: "cvss_v3_score", label: "CVSS v3 分值" },
-  { value: "cvss_v4_score", label: "CVSS v4 分值" },
-  { value: "published_at", label: "发布时间" },
-  { value: "modified_at", label: "修改时间" },
-  { value: "status", label: "记录状态" },
-  { value: "vuln_type", label: "漏洞类型" },
-  { value: "cwe_ids", label: "CWE 编号" },
-  { value: "ref_urls", label: "参考链接" },
-  { value: "source_ids", label: "来源编号" },
-  { value: "cve_id", label: "CVE 编号" },
-  { value: "cnnvd_id", label: "CNNVD 编号" },
-  { value: "cnvd_id", label: "CNVD 编号" },
-  { value: "affected_products", label: "受影响产品" },
-];
 
 /**
  * 二次因子登录完成响应（POST /auth/login/otp、/auth/login/recovery）。

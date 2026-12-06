@@ -45,6 +45,8 @@ type tokenCreatedResponse struct {
 	Name string `json:"name"`
 	// Token 是令牌明文——此后无法再次查看。
 	Token string `json:"token"`
+	// MCPURL 是本服务的 MCP 端点地址，供管理界面拼出客户端配置片段。
+	MCPURL string `json:"mcp_url"`
 }
 
 // handleListTokens 列出全部 MCP 令牌（仅 admin）。
@@ -94,10 +96,27 @@ func (s *server) handleCreateToken(c *gin.Context) {
 	})
 
 	c.JSON(http.StatusCreated, tokenCreatedResponse{
-		ID:    id.String(),
-		Name:  name,
-		Token: plaintext,
+		ID:     id.String(),
+		Name:   name,
+		Token:  plaintext,
+		MCPURL: s.mcpURL(c),
 	})
+}
+
+// mcpURL 给出 MCP 端点的完整地址。
+//
+// 优先用配置里的 PUBLIC_ORIGIN（设计文档 D13：对外只有一个固定域名，
+// 客户端配置里必须写这个地址而不是管理员当前访问用的地址）；
+// 配置缺失时退回到请求本身的 Host，保证至少能拼出一个可用地址。
+func (s *server) mcpURL(c *gin.Context) string {
+	origin := ""
+	if s.deps.Cfg != nil {
+		origin = strings.TrimSpace(s.deps.Cfg.PublicOrigin)
+	}
+	if origin == "" && c != nil && c.Request != nil {
+		origin = "http://" + c.Request.Host
+	}
+	return strings.TrimRight(origin, "/") + mcpEndpointPath
 }
 
 // handleRevokeToken 吊销 MCP 令牌（仅 admin）。

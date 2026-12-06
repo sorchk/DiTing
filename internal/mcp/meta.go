@@ -40,6 +40,32 @@ const (
 // TransportName 是本实现对外声明的传输方式。
 const TransportName = "streamable_http/" + ProtocolVersion
 
+// ServerInstructions 是给 LLM 客户端的使用说明。
+//
+// 2026-07-28 把这段说明放到了 server/discover 结果里（2025-11-25 则在
+// initialize 结果里），两处用同一份文案。
+const ServerInstructions = "谛听本地漏洞情报服务：可用 search_vulnerabilities 按软件名/版本/关键词检索，get_vulnerability 取详情。"
+
+// 缓存字段（SEP-2549 CacheableResult）。
+//
+// 2026-07-28 规范把 ttlMs / cacheScope 定为可缓存结果的**必填**字段：
+// 客户端 SDK 按严格 schema 校验响应，缺任何一个都会把整个结果判为非法
+// （表现为「工具清单加载失败、注册到 0 个工具」）。旧版（2025-11-25）的
+// schema 没有这两个字段，因此只有协商到 2026-07-28 的客户端会踩到。
+const (
+	// ResultTTLMs 是结果的缓存存活时间（毫秒）。
+	//
+	// 取 0 表示「立即过期」：客户端仍会存储响应，但每次都回源重新拉取。
+	// 工具清单与服务端能力会随版本变化，宁可多一次往返，也不让客户端
+	// 拿着一份过期清单继续用。
+	ResultTTLMs = 0
+	// ResultCacheScope 是缓存作用域。
+	//
+	// 取 public 表示该结果与令牌无关、所有客户端内容一致，可以共享缓存。
+	// 本服务的工具清单、能力声明与服务端信息都不随令牌变化，符合这一前提。
+	ResultCacheScope = "public"
+)
+
 // ServerMeta 构造 io.modelcontextprotocol/serverInfo 元数据。
 func ServerMeta(name, version string) map[string]any {
 	return map[string]any{

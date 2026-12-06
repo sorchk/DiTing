@@ -578,7 +578,9 @@ CREATE TABLE system_settings (
 
 ### 8.2 工具契约
 
-`tools/list` 结果：`{resultType: "complete", tools: [...]}`，按名称确定性排序；工具列表对所有连接一致（本服务不按令牌区分）。工具名只使用 `[A-Za-z0-9_.-]`。
+`tools/list` 结果：`{resultType: "complete", tools: [...], ttlMs: 0, cacheScope: "public"}`，按名称确定性排序；工具列表对所有连接一致（本服务不按令牌区分）。工具名只使用 `[A-Za-z0-9_.-]`。
+
+> `ttlMs` 与 `cacheScope` 是 SEP-2549（可缓存结果）对 2026-07-28 客户端的**必填**字段：缺任一个，严格 schema 的客户端 SDK 会把整个 `tools/list` 结果判为非法，工具一个都注册不上（表现为客户端侧「服务未连接 / 0 个工具」）。`ttlMs: 0` 表示结果不缓存；`cacheScope: "public"` 表示该结果对同一服务端的所有连接共享。旧版 2025-11-25 兼容路径无此要求。
 
 **`search_vulnerabilities`** — 按软件名与版本检索漏洞
 
@@ -946,7 +948,7 @@ ETL_AVD_CRAWL_INTERVAL=24h
 
 - M3-01 Rerank 集成（显式开启、3s 超时降级）
 - M3-02 AVD `HTMLSourceAdapter`（colly、默认关闭、失败静默跳过）
-- M3-03 合规导出（同步流式 CSV/Excel、单次 ≤50,000 行、字段映射模板存库 + 管理界面、编号可追溯）
+- M3-03 合规导出（同步流式 CSV/Excel、单次 ≤50,000 行、字段映射模板存库 + 管理界面、编号可追溯）—— **已于 v0.8.0 下线**：导出接口、导出界面与 `export_templates` 表一并移除，本条不再是待实现项
 - M3-04 运维界面（同步状态、手动触发）+ 审计日志只读查询界面（D15）
 - M3-05 部署文档（固定域名与 WebAuthn 要求、bootstrap token 与 CLI 破窗、OTP 恢复流程、磁盘预算与审计表容量估算、CNNVD 认证说明、AVD 启用与非稳定性提示、**静态 Bearer Token 的配置方式与 OAuth 说明**）
 - M3-06 发布 v1.0（版本号、README、许可）；发布前检查：向量回填 pending = 0、无未处理 failed 任务（D19）
