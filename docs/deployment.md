@@ -28,6 +28,11 @@
 └── backups/          # 备份与 pg_dump 输出
 ```
 
+二进制有两个来源：自己按 [§2.3 编译](#23-编译) 构建，或从 GitHub Releases 下载对应标签的预编译包
+（`diting_<版本>_<平台>_<架构>.tar.gz` / `.zip`，同目录附 `SHA256SUMS.txt` 校验和，校验后再解压使用）。
+压缩包内含二进制、LICENSE 与 README，解压出来的 `diting` 直接放到 `/opt/diting/diting` 即可——
+运行时不需要 Node.js，也不需要单独部署前端。
+
 ### 1.3 资源基线
 
 规模基线（设计文档 D12）：**4C8G、十几人并发**。

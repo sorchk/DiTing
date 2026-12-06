@@ -33,7 +33,11 @@ import (
 )
 
 // appVersion 是对外声明的服务版本（MCP serverInfo 与启动横幅共用）。
-const appVersion = "0.7.2"
+//
+// 用 var 而不是 const：发布流水线在打包时用
+// -ldflags "-X main.appVersion=<版本>" 把标签里的版本号注入进来，
+// 保证二进制对外声明的版本与发布标签一致。const 无法被 -X 覆盖。
+var appVersion = "0.7.3"
 
 // runServe 启动 HTTP 服务：REST + MCP 同一个端口，外加进程内 ETL 调度器。
 func runServe(allowRemote bool) error {

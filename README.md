@@ -173,6 +173,38 @@ make build
 单元测试需要真实 PostgreSQL：绝大多数用例会在独立 schema 里跑真实迁移与真实 SQL。
 CI 用 `pgvector/pgvector:pg16` 服务容器并预装 `vector` 扩展（迁移 0007 起需要）。
 
+## 发布流程
+
+发布由 GitHub Actions 手动触发（`.github/workflows/release.yml`）：Actions 页面 → `Release` 工作流 → `Run workflow`，填参数即可。
+
+| 输入 | 默认 | 说明 |
+| --- | --- | --- |
+| 发布标签 | 空 | 要发布的 Git 标签；**留空自动取版本号最高的 `v*` 标签**。标签不存在会直接失败，并列出全部可用标签 |
+| 保留几个发布 | 3 | 发布后自动删除超出的旧 Release（草稿不参与排序也不删除）；可勾选同时删除对应 Git 标签 |
+| 同时删除旧标签 | 否 | 清理旧 Release 时把它的标签一并删掉 |
+| 先建草稿 | 否 | 先建为草稿 Release，人工确认内容后在页面上点 Publish |
+| 演练模式 | 否 | 只打印将要创建/删除的内容，不做任何实际变更 |
+
+流水线做的事：
+
+1. 检出所选标签对应的代码；
+2. 构建 Next.js 静态导出并拷入 `internal/web/dist`（`embed.FS` 需要）；
+3. `gofmt` + `go vet` 静态检查；
+4. 交叉编译五个平台的二进制（`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64`），版本号由标签注入；
+5. 每个平台打一个独立压缩包（内含二进制 + LICENSE + README）并生成 `SHA256SUMS.txt`；
+6. 创建 GitHub Release，发布说明自动取 `CHANGELOG.md` 中对应版本的小节；
+7. 清理旧 Release，只保留最近 N 个。
+
+命令行触发（带交互式选标签）：
+
+```bash
+./scripts/release.sh              # 交互式选标签
+./scripts/release.sh v0.7.3       # 直接指定标签
+./scripts/release.sh --dry-run    # 只演练，不改动任何东西
+./scripts/release.sh --draft      # 先建草稿
+KEEP=5 ./scripts/release.sh       # 保留最近 5 个发布
+```
+
 ## 数据库注释
 
 库里的 15 张表与 129 个字段都带中文注释（迁移 `0009_table_comments`）：表注释说明这张表的职责，

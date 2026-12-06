@@ -1,0 +1,305 @@
+name: Release
+
+# 手动打标签发布（workflow_dispatch）。
+#
+# 用法：Actions 页面 → 本工作流 → Run workflow → 填「发布标签」→ 选「保留几个发布」→ 运行。
+#   - 发布标签留空 = 自动取仓库里版本号最高的 v* 标签；
+#   - 填写的标签必须已存在，否则运行会失败并列出所有可用标签。
+#
+# 产出：以所选标签的代码为基准，打包多平台二进制（含内嵌前端静态产物），
+#       作为一个 GitHub Release 发布，并自动清理超出保留数量的旧 Release。
+#
+# 为什么需要手动触发而不是 tag 推送自动触发：
+#   发布是不可逆动作（会删旧 Release），必须由人明确选标签、明确保留数量；
+#   推 tag 只负责「标记一个版本」，不代表「现在就要发出去」。
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "发布标签（留空 = 自动取版本号最高的 v* 标签）"
+        required: false
+        type: string
+        default: ""
+      keep:
+        description: "保留最近几个 Release，超出部分自动删除"
+        required: false
+        type: string
+        default: "3"
+      prune_tags:
+        description: "删除旧 Release 时同时删除对应的 Git 标签"
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: "以草稿形式创建 Release（先看内容，确认后再手动发布）"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "演练：只打印将要创建/删除的内容，不做任何实际变更"
+        required: false
+        type: boolean
+        default: false
+
+# 发布串行执行：并发发布会互相清理对方的 Release。
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: "1.27"
+  NODE_VERSION: "24"
+  PNPM_VERSION: "11.24.0"
+  # 打包目标平台：Go 二进制内嵌前端静态产物，一个文件即一个完整服务。
+  TARGETS: "linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64"
+
+jobs:
+  release:
+    name: 打包并发布
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 检出代码与全部标签
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: 解析发布标签
+        id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          ALL=$(git tag --list 'v*' --sort=-v:refname)
+          if [ -z "$INPUT_TAG" ]; then
+            TAG=$(printf '%s\n' "$ALL" | head -n 1)
+            if [ -z "$TAG" ]; then
+              echo "::error::仓库里没有任何 v* 标签，无法发布"
+              exit 1
+            fi
+            echo "未指定标签，自动取最高版本号标签：${TAG}"
+          else
+            TAG="$INPUT_TAG"
+          fi
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "::error::标签 ${TAG} 不存在。可用标签如下："
+            printf '%s\n' "$ALL" | sed 's/^/  - /'
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### 发布计划"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 标签 | \`${TAG}\` |"
+            echo "| 版本 | \`${VERSION}\` |"
+            echo "| 保留 Release 数 | \`${{ inputs.keep }}\` |"
+            echo "| 演练模式 | \`${{ inputs.dry_run }}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 检出标签对应的代码
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git checkout --detach "$TAG"
+          echo "当前提交：$(git rev-parse --short HEAD)"
+
+      - name: 安装 Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+
+      - name: 安装前端依赖
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+
+      - name: 构建前端静态产物并拷入 embed 目录
+        # 不走 make web-build：老版本标签的 Makefile 里可能还没有这个目标。
+        run: |
+          set -euo pipefail
+          cd web && pnpm build
+          cd ..
+          mkdir -p internal/web/dist
+          find internal/web/dist -mindepth 1 ! -name '.gitkeep' -delete
+          cp -r web/out/. internal/web/dist/
+          echo "前端产物文件数：$(find internal/web/dist -type f | wc -l)"
+
+      - name: 静态检查
+        run: |
+          set -euo pipefail
+          files=$(find . -name '*.go' -not -path './.toolchain/*' -not -path './.git/*' -exec gofmt -l {} +)
+          if [ -n "$files" ]; then
+            echo "::error::以下文件未通过 gofmt："
+            echo "$files"
+            exit 1
+          fi
+          go vet ./...
+
+      - name: 构建多平台二进制
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+          TARGETS: ${{ env.TARGETS }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/stage
+          for target in $TARGETS; do
+            os=${target%%/*}
+            arch=${target##*/}
+            stage="dist/stage/${os}_${arch}"
+            mkdir -p "$stage"
+            bin="${stage}/diting_${VERSION}_${os}_${arch}"
+            if [ "$os" = "windows" ]; then bin="${bin}.exe"; fi
+            echo "构建 ${os}/${arch} → ${bin}"
+            CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build \
+              -trimpath \
+              -ldflags "-s -w -X main.appVersion=${VERSION}" \
+              -o "$bin" ./cmd/diting
+          done
+
+      - name: 打包并生成校验和
+        env:
+          VERSION: ${{ steps.tag.outputs.version }}
+          TARGETS: ${{ env.TARGETS }}
+        run: |
+          set -euo pipefail
+          # 每个平台单独一个暂存目录，避免一个压缩包里混进别的平台的二进制。
+          for target in $TARGETS; do
+            os=${target%%/*}
+            arch=${target##*/}
+            stage="dist/stage/${os}_${arch}"
+            cp LICENSE README.md "$stage/"
+            if [ "$os" = "windows" ]; then
+              archive="${GITHUB_WORKSPACE}/dist/diting_${VERSION}_${os}_${arch}.zip"
+              (cd "$stage" && zip -q -j "$archive" ./*)
+            else
+              archive="${GITHUB_WORKSPACE}/dist/diting_${VERSION}_${os}_${arch}.tar.gz"
+              (cd "$stage" && tar -czf "$archive" ./*)
+            fi
+          done
+          cd dist
+          sha256sum ./*.tar.gz ./*.zip > SHA256SUMS.txt
+          cd ..
+          ls -l dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt
+
+      - name: 上传构建产物到工作流
+        uses: actions/upload-artifact@v4
+        with:
+          name: diting-release
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: 创建或更新 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+          DRAFT: ${{ inputs.draft }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          # 发布说明取 CHANGELOG 里对应版本的小节；取不到就退回 GitHub 自动生成的说明。
+          NOTES=$(awk -v v="v${VERSION}" '
+            $0 ~ "^### "v"[[:space:]]" {found=1; next}
+            /^### v/ {found=0}
+            found {print}
+          ' CHANGELOG.md)
+          if [ -z "${NOTES//[[:space:]]/}" ]; then
+            NOTES=$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="$TAG" --jq .body 2>/dev/null || true)
+          fi
+          if [ -z "${NOTES//[[:space:]]/}" ]; then
+            NOTES="由 ${TAG} 自动发布。"
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "::notice::演练模式：不创建 Release。拟发布 ${TAG}，附件："
+            ls -l dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt
+            echo "$NOTES" > /tmp/notes-preview.md
+            exit 0
+          fi
+          FLAGS=()
+          if [ "$DRAFT" = "true" ]; then FLAGS+=(--draft); fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} 已存在，改为覆盖附件与说明"
+            gh release upload "$TAG" dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --title "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" dist/*.tar.gz dist/*.zip dist/SHA256SUMS.txt \
+              --title "$TAG" --notes "$NOTES" "${FLAGS[@]}"
+          fi
+          echo "::notice::已发布 Release ${TAG}"
+
+      - name: 清理旧 Release（仅保留最近若干个）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEEP: ${{ inputs.keep }}
+          PRUNE_TAGS: ${{ inputs.prune_tags }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$KEEP" =~ ^[0-9]+$ ]] || [ "$KEEP" -lt 1 ]; then
+            echo "::error::「保留几个发布」必须是 ≥1 的整数，当前为：${KEEP}"
+            exit 1
+          fi
+          # 只统计已发布的 Release；草稿不参与排序，也不删除。
+          gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+            --jq '.[] | select(.draft == false) | [.id, .tag_name, .created_at] | @tsv' \
+            > /tmp/releases.tsv
+          sort -t"$(printf '\t')" -k3,3r /tmp/releases.tsv > /tmp/releases_sorted.tsv
+          total=$(wc -l < /tmp/releases_sorted.tsv)
+          echo "当前已发布 Release 数：${total}，保留 ${KEEP} 个"
+          if [ "$total" -le "$KEEP" ]; then
+            echo "无需清理"
+            exit 0
+          fi
+          tail -n "+$((KEEP + 1))" /tmp/releases_sorted.tsv | while IFS="$(printf '\t')" read -r id tag created; do
+            [ -n "$id" ] || continue
+            echo "将删除 Release：${tag}（${created}，id=${id}）"
+            if [ "$DRY_RUN" = "true" ]; then
+              continue
+            fi
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}"
+            if [ "$PRUNE_TAGS" = "true" ]; then
+              echo "同时删除标签：${tag}"
+              git push origin --delete "$tag" || echo "::warning::标签 ${tag} 删除失败（可能已不存在）"
+            fi
+          done
+
+      - name: 写入运行摘要
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          VERSION: ${{ steps.tag.outputs.version }}
+          KEEP: ${{ inputs.keep }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          {
+            echo ""
+            echo "### 结果"
+            echo ""
+            echo "- 标签：\`${TAG}\`（版本 \`${VERSION}\`）"
+            echo "- 保留 Release 数：\`${KEEP}\`"
+            echo "- 演练模式：\`${DRY_RUN}\`"
+            echo "- Release 页面：https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+          } >> "$GITHUB_STEP_SUMMARY"

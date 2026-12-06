@@ -1,5 +1,23 @@
 # 变更日志
 
+### v0.7.3  2026-12-06
+
+打通「打标签 → 打包 → 发布」的发布链路：新增 GitHub Actions 发布工作流，手动选标签打包成 GitHub Release，并自动只保留最近 3 个发布。
+
+1. 添加了什么功能
+   - **发布工作流** `.github/workflows/release.yml`：Actions 页面手动触发（`workflow_dispatch`），输入项有「发布标签」（留空自动取版本号最高的 `v*` 标签；填了不存在的标签会直接失败并列出全部可用标签）、「保留几个发布」（默认 3）、「同时删除旧标签」、「先建草稿」、「演练模式（只打印不改动）」。
+   - **多平台打包**：以所选标签的代码为基准，构建 `linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64` 五个平台的二进制（内嵌前端静态导出），每个平台一个独立压缩包（`tar.gz` / `zip`），内含二进制、LICENSE、README，并生成 `SHA256SUMS.txt` 校验和。
+   - **发布说明自动取自 CHANGELOG**：从 `CHANGELOG.md` 抽取对应版本小节作为 Release 说明；取不到时退回 GitHub 自动生成的说明。
+   - **旧发布自动清理**：发布后自动删除超出保留数量的旧 Release（草稿不参与排序也不被删除），可选择同时删除其 Git 标签。
+   - **发布辅助脚本** `scripts/release.sh`：命令行交互式列出标签并选一个触发发布，支持 `--dry-run`、`--draft`、`--prune-tags` 与 `KEEP=n`。
+
+2. 修复了什么问题
+   - **二进制版本号无法随发布注入**：`cmd/diting/serve.go` 的 `appVersion` 原本是 `const`，`go build -ldflags "-X main.appVersion=..."` 对常量无效，发布出去的二进制只能带源码里写死的版本号。改为 `var` 后，打包时由标签注入版本号，与 Release 标签始终一致。
+
+3. 修改或优化了那些东西
+   - **版本号**：服务对外版本号由 `0.7.2` 升级到 `0.7.3`（`cmd/diting/serve.go` 的 `appVersion`），并打上 `v0.7.3` 标签。
+   - **文档**：README 新增「发布流程」一节（工作流输入项、打包内容、命令行用法），`docs/deployment.md` §1.2 补充「二进制可从 GitHub Releases 下载并校验」说明。
+
 ### v0.7.2  2026-12-06
 
 开源发布后的第一轮清理：把仓库里残留的内网地址全部换成 `127.0.0.1` 或文档用网段，公开仓库不再暴露自建环境的网络拓扑。
