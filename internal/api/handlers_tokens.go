@@ -81,7 +81,7 @@ func (s *server) handleCreateToken(c *gin.Context) {
 		return
 	}
 
-	plaintext, id, err := mcp.CreateToken(c.Request.Context(), s.deps.Pool, name, user.ID)
+	plaintext, id, err := mcp.CreateToken(c.Request.Context(), s.deps.Pool, name)
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, codeInternal, "创建令牌失败")
 		return
@@ -143,7 +143,6 @@ func newTokenView(t mcp.TokenSummary) tokenView {
 		ID:        t.ID.String(),
 		Name:      t.Name,
 		Prefix:    t.Prefix,
-		Creator:   t.CreatorName,
 		CreatedAt: t.CreatedAt,
 	}
 	if t.LastUsedAt != nil {

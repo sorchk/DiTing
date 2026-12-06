@@ -2,13 +2,16 @@
 
 // 个人中心：账号信息、修改密码、OTP / 恢复码管理。
 //
+// 单用户模式：系统只有一个身份（默认 DiTing），没有角色与邮箱；
+// 账号信息只展示这一份身份，OTP / 恢复码状态直接落在 system_settings 的 auth.* 键。
+//
 // 后端契约：
 //   GET  /profile/factors               → 二次因子状态
 //   POST /profile/otp/setup              → {secret, provisioning_uri}（需当前密码）
 //   POST /profile/otp/confirm            → {recovery_codes[]}（同一事务内置启用并生成恢复码）
 //   POST /profile/otp/disable            → 停用（需当前密码 + 动态口令）
 //   POST /profile/recovery/regenerate    → {recovery_codes[]}（需当前密码，已启用 OTP 时还需口令）
-//   PATCH /profile                       → 修改显示名与邮箱（需当前密码）
+//   PATCH /profile                       → 修改显示名称（需当前密码）
 //   POST /profile/password               → 改密码（已启用 OTP 时还需口令）
 
 import { useCallback, useEffect, useState } from "react";
@@ -18,7 +21,6 @@ import { toast } from "sonner";
 
 import { useAuth } from "@/components/auth-provider";
 import { Protected } from "@/components/protected";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -31,6 +33,7 @@ import { formatDateTime } from "@/lib/format";
 import type {
   OTPSetupResponse,
   ProfileFactors,
+  ProfileUpdateResponse,
   RecoveryCodesResponse,
 } from "@/lib/types";
 
@@ -45,7 +48,6 @@ function ProfileContent() {
   const [submitting, setSubmitting] = useState(false);
 
   const [displayName, setDisplayName] = useState("");
-  const [email, setEmail] = useState("");
   const [profilePassword, setProfilePassword] = useState("");
   const [profileSubmitting, setProfileSubmitting] = useState(false);
 
@@ -77,7 +79,6 @@ function ProfileContent() {
         if (!active) return;
         setFactors(data);
         setDisplayName(user?.display_name ?? "");
-        setEmail(user?.email ?? "");
       } catch (error) {
         if (active) toast.error(errorMessage(error));
       }
@@ -85,7 +86,7 @@ function ProfileContent() {
     return () => {
       active = false;
     };
-  }, [fetchFactors, user?.display_name, user?.email]);
+  }, [fetchFactors, user?.display_name]);
 
   async function handleChangePassword(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -114,7 +115,6 @@ function ProfileContent() {
       if (factors?.otp_enabled) {
         if (confirmCode.length !== 6) {
           toast.error("请输入 6 位动态口令");
-          setSubmitting(false);
           return;
         }
         body.code = confirmCode;
@@ -143,14 +143,14 @@ function ProfileContent() {
 
     setProfileSubmitting(true);
     try {
-      await apiPatch("/profile", {
+      const resp = await apiPatch<ProfileUpdateResponse>("/profile", {
         display_name: displayName.trim(),
-        email: email.trim(),
         current_password: profilePassword,
       });
       toast.success("资料已更新");
       setProfilePassword("");
       await refresh();
+      if (resp.username) setDisplayName(resp.username);
     } catch (error) {
       toast.error(errorMessage(error));
     } finally {
@@ -290,27 +290,15 @@ function ProfileContent() {
       <Card>
         <CardHeader>
           <CardTitle className="text-base">账号信息</CardTitle>
-          <CardDescription>用户名与角色由管理员维护；显示名称与邮箱可自行修改。</CardDescription>
+          <CardDescription>
+            谛听是单用户系统，只有下面这一个身份；显示名称可在初始化时指定，也可在此修改。
+          </CardDescription>
         </CardHeader>
         <CardContent>
           <dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             <div>
-              <dt className="text-xs text-muted-foreground">用户名</dt>
-              <dd className="mt-1 font-mono text-sm">{user.username}</dd>
-            </div>
-            <div>
               <dt className="text-xs text-muted-foreground">显示名称</dt>
-              <dd className="mt-1 text-sm">{user.display_name || "-"}</dd>
-            </div>
-            <div>
-              <dt className="text-xs text-muted-foreground">邮箱</dt>
-              <dd className="mt-1 text-sm">{user.email || "-"}</dd>
-            </div>
-            <div>
-              <dt className="text-xs text-muted-foreground">角色</dt>
-              <dd className="mt-1">
-                <Badge variant="outline">{user.role === "admin" ? "管理员" : "普通用户"}</Badge>
-              </dd>
+              <dd className="mt-1 font-mono text-sm">{user.display_name || user.username || "DiTing"}</dd>
             </div>
             <div>
               <dt className="text-xs text-muted-foreground">OTP 已启用</dt>
@@ -324,6 +312,10 @@ function ProfileContent() {
               <dt className="text-xs text-muted-foreground">最近登录</dt>
               <dd className="mt-1 text-sm">{formatDateTime(user.last_login_at)}</dd>
             </div>
+            <div>
+              <dt className="text-xs text-muted-foreground">密码更新于</dt>
+              <dd className="mt-1 text-sm">{formatDateTime(user.created_at)}</dd>
+            </div>
           </dl>
         </CardContent>
       </Card>
@@ -331,7 +323,7 @@ function ProfileContent() {
       <Card>
         <CardHeader>
           <CardTitle className="text-base">个人资料</CardTitle>
-          <CardDescription>修改显示名称与邮箱，需要当前密码确认。</CardDescription>
+          <CardDescription>修改显示名称，需要当前密码确认。</CardDescription>
         </CardHeader>
         <CardContent>
           <form className="max-w-md space-y-4" onSubmit={handleProfileUpdate}>
@@ -341,17 +333,7 @@ function ProfileContent() {
                 id="display-name"
                 value={displayName}
                 onChange={(event) => setDisplayName(event.target.value)}
-                placeholder="例如：安全运营组"
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="email">邮箱</Label>
-              <Input
-                id="email"
-                type="email"
-                value={email}
-                onChange={(event) => setEmail(event.target.value)}
-                placeholder="name@example.com"
+                placeholder="例如：DiTing"
               />
             </div>
             <div className="space-y-2">
@@ -473,10 +455,13 @@ function ProfileContent() {
                       登录时除密码外还需要动态口令或恢复码。
                     </p>
                   </div>
-                  <form className="max-w-md space-y-4" onSubmit={(event) => {
-                    event.preventDefault();
-                    void handleOTPDisable();
-                  }}>
+                  <form
+                    className="max-w-md space-y-4"
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      void handleOTPDisable();
+                    }}
+                  >
                     <div className="space-y-2">
                       <Label htmlFor="disable-password">当前密码</Label>
                       <Input
@@ -605,10 +590,13 @@ function ProfileContent() {
                   {factors?.recovery_codes_remaining ?? 0} 组。
                 </p>
               </div>
-              <form className="max-w-md space-y-4" onSubmit={(event) => {
-                event.preventDefault();
-                void handleRecoveryRegenerate();
-              }}>
+              <form
+                className="max-w-md space-y-4"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void handleRecoveryRegenerate();
+                }}
+              >
                 <div className="space-y-2">
                   <Label htmlFor="recovery-password">当前密码</Label>
                   <Input

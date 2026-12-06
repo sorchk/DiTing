@@ -2,18 +2,25 @@ package store
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/testsupport"
 )
 
-// TestMigrate_CreatesAuthTables 断言迁移 0001 建出了认证与审计相关的全部表。
+// TestMigrate_CreatesAuthTables 断言认证与审计相关表在迁移全部应用后处于预期状态：
+// 单用户模式下 users / user_passkeys / user_recovery_codes 已被收尾迁移 0008 删除，
+// 其余表（会话、挑战、MCP 令牌、审计、迁移记录）仍然存在。
 func TestMigrate_CreatesAuthTables(t *testing.T) {
 	pool := testsupport.NewTestDB(t)
 	ctx := context.Background()
@@ -23,8 +30,8 @@ func TestMigrate_CreatesAuthTables(t *testing.T) {
 	}
 
 	want := []string{
-		"users", "sessions", "auth_challenges", "user_passkeys",
-		"user_recovery_codes", "mcp_tokens", "audit_logs", "schema_migrations",
+		"sessions", "auth_challenges",
+		"mcp_tokens", "audit_logs", "schema_migrations",
 	}
 	got := tableNames(t, pool)
 
@@ -33,9 +40,17 @@ func TestMigrate_CreatesAuthTables(t *testing.T) {
 			t.Errorf("迁移后缺少表 %s", name)
 		}
 	}
+
+	// 单用户模式：用户相关三表必须已被删除。
+	for _, name := range []string{"users", "user_passkeys", "user_recovery_codes"} {
+		if got[name] {
+			t.Errorf("迁移后仍存在表 %s（单用户模式应收尾迁移 0008 删除）", name)
+		}
+	}
 }
 
-// TestMigrate_AuthTableColumns 断言关键列存在（设计文档 §6.1 的硬性要求）。
+// TestMigrate_AuthTableColumns 断言关键列存在（设计文档 §6.1 的硬性要求），
+// 且用户外键列已随收尾迁移 0008 全部删除。
 func TestMigrate_AuthTableColumns(t *testing.T) {
 	pool := testsupport.NewTestDB(t)
 	ctx := context.Background()
@@ -48,9 +63,8 @@ func TestMigrate_AuthTableColumns(t *testing.T) {
 		table string
 		cols  []string
 	}{
-		{"users", []string{"role", "is_active", "failed_login_attempts", "locked_until", "must_change_password", "last_login_at"}},
-		{"audit_logs", []string{"user_id", "mcp_token_id", "action", "detail", "ip", "created_at"}},
-		{"mcp_tokens", []string{"token_prefix", "token_hash", "created_by", "revoked_at"}},
+		{"audit_logs", []string{"username", "mcp_token_id", "action", "detail", "ip", "created_at"}},
+		{"mcp_tokens", []string{"token_prefix", "token_hash", "revoked_at"}},
 	}
 	for _, c := range cases {
 		cols := columnNames(t, pool, c.table)
@@ -58,6 +72,48 @@ func TestMigrate_AuthTableColumns(t *testing.T) {
 			if !cols[col] {
 				t.Errorf("表 %s 缺少列 %s", c.table, col)
 			}
+		}
+	}
+
+	// 用户外键列必须已删除。
+	// 注意：sessions.user_id 与 audit_logs.user_id **保留**（只摘掉指向 users 的外键约束），
+	// 因为历史迁移 0001 在这两列上建了索引，而 0001 已发布、按校验和校验不可修改；
+	// 删列会让「先执行升级脚本、再运行 diting migrate」时迁移器重放 0001 失败。
+	for _, c := range []struct {
+		table string
+		col   string
+	}{
+		{"auth_challenges", "user_id"},
+		{"mcp_tokens", "created_by"},
+		{"export_templates", "created_by"},
+		{"system_settings", "updated_by"},
+	} {
+		if columnNames(t, pool, c.table)[c.col] {
+			t.Errorf("表 %s 仍存在列 %s（收尾迁移 0008 应删除）", c.table, c.col)
+		}
+	}
+
+	// 保留的两列必须还在，但指向 users 的外键约束必须已经摘掉。
+	for _, c := range []struct {
+		table string
+		col   string
+	}{
+		{"sessions", "user_id"},
+		{"audit_logs", "user_id"},
+	} {
+		if !columnNames(t, pool, c.table)[c.col] {
+			t.Errorf("表 %s 缺少保留列 %s", c.table, c.col)
+		}
+	}
+	for _, c := range []struct {
+		table string
+		col   string
+	}{
+		{"sessions", "user_id"},
+		{"audit_logs", "user_id"},
+	} {
+		if hasForeignKey(t, pool, c.table, c.col) {
+			t.Errorf("表 %s.%s 仍存在指向 users 的外键约束（收尾迁移 0008 应摘除）", c.table, c.col)
 		}
 	}
 }
@@ -71,7 +127,9 @@ func TestMigrate_AppliesAuditLogIndexes(t *testing.T) {
 		t.Fatalf("Migrate 返回错误：%v", err)
 	}
 
-	want := []string{"idx_audit_logs_user_time", "idx_audit_logs_token_time", "idx_audit_logs_time"}
+	// idx_audit_logs_user_time 建在保留列 user_id 上，因此该索引依然存在；
+	// username 列由 0007 建立对应的 idx_audit_logs_username_time。
+	want := []string{"idx_audit_logs_user_time", "idx_audit_logs_username_time", "idx_audit_logs_token_time", "idx_audit_logs_time"}
 	rows, err := pool.Query(ctx, `
 		SELECT indexname FROM pg_indexes
 		WHERE schemaname = current_schema() AND tablename = 'audit_logs'`)
@@ -238,7 +296,6 @@ func TestMigrate_CheckConstraints(t *testing.T) {
 		column string
 		want   []string
 	}{
-		{"users", "role", []string{"admin", "user"}},
 		{"vulnerabilities", "severity", []string{"critical", "high", "medium", "low", "unknown"}},
 		{"vulnerabilities", "status", []string{"active", "withdrawn", "rejected"}},
 		{"affected_products", "range_kind", []string{"semver", "cpe", "unknown"}},
@@ -303,6 +360,741 @@ func TestMigrate_VectorColumns(t *testing.T) {
 	}
 	if dim != "1024" {
 		t.Errorf("embedding_meta.dim 应为 1024，实际 %s", dim)
+	}
+}
+
+// TestMigrate_SingleUserSettingsColumns 断言迁移 0006 的扩容结果：
+// system_settings 新增 7 个元数据列、audit_logs 新增 username 列，
+// 两个新索引都已建立，且 users 表仍然存在（0006 只做加法，删表留给 0007）。
+// TestMigrate_SingleUserRelaxesUserForeignKeyNotNull 断言 0006 把
+// sessions.user_id 与 mcp_tokens.created_by 的 NOT NULL 约束放宽为可空。
+//
+// 背景：这两列在 0001 里是 `NOT NULL REFERENCES users(id)`。单用户模式下
+// 应用不再往这两列写值（用户维度被去掉），但列本身要到收尾迁移 0008 才删。
+// 若 0006 不先放宽约束，改造后的应用插入 session / mcp_token 会直接撞
+// NOT NULL 违例——这是一个「库结构没删干净就崩」的空档期故障。
+//
+// 本用例只应用到 0007（收尾迁移 0008 之前），因为它断言的正是「列还在、
+// 但约束已放宽」这个中间态；全部迁移应用后这两列已被删除。
+func TestMigrate_SingleUserRelaxesUserForeignKeyNotNull(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("获取连接失败：%v", err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, schemaMigrationsDDL); err != nil {
+		t.Fatalf("创建 schema_migrations 表失败：%v", err)
+	}
+	applyMigrationsUpTo(t, conn, "0008_drop_users")
+
+	for _, c := range []struct {
+		table  string
+		column string
+	}{
+		{"sessions", "user_id"},
+		{"mcp_tokens", "created_by"},
+	} {
+		var nullable string
+		err := pool.QueryRow(ctx, `
+			SELECT is_nullable FROM information_schema.columns
+			WHERE table_schema = current_schema()
+			  AND table_name = $1 AND column_name = $2`,
+			c.table, c.column).Scan(&nullable)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				t.Fatalf("%s 表缺少列 %s", c.table, c.column)
+			}
+			t.Fatalf("查询 %s.%s 定义失败：%v", c.table, c.column, err)
+		}
+		if nullable != "YES" {
+			t.Errorf("%s.%s 应为可空（单用户模式不再写该列），实际 is_nullable = %s",
+				c.table, c.column, nullable)
+		}
+	}
+
+	// 约束放宽不等于删列：外键与列都要留到 0008 再处理。
+	if !tableNames(t, pool)["users"] {
+		t.Error("users 表不应被 0007 删除（删表属于收尾迁移 0008）")
+	}
+	if !columnNames(t, pool, "sessions")["user_id"] {
+		t.Error("sessions.user_id 不应被 0007 删除（删列属于收尾迁移 0008）")
+	}
+
+	// 关键行为：单用户模式下不写这两列也能插入。
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO sessions (token_hash, auth_level, ip, user_agent, created_at,
+		                      last_seen_at, expires_at)
+		VALUES ('hash-no-user', 'password', '127.0.0.1', 'ua', now(), now(), now() + interval '1 hour')`); err != nil {
+		t.Errorf("不写 sessions.user_id 插入应成功，实际失败：%v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO mcp_tokens (name, token_prefix, token_hash, expires_at, created_at)
+		VALUES ('t', 'pre', 'h', now() + interval '1 hour', now())`); err != nil {
+		t.Errorf("不写 mcp_tokens.created_by 插入应成功，实际失败：%v", err)
+	}
+}
+
+// TestMigrate_SingleUserSettingsColumns 断言迁移 0007 的扩容结果：
+// system_settings 新增 7 个元数据列、audit_logs 新增 username 列，
+// 两个新索引都已建立，且 users 表仍然存在（0007 只做加法，删表留给 0008）。
+//
+// 本用例只应用到 0007（收尾迁移 0008 之前），因为它断言的正是「users 表还在」
+// 这个中间态；全部迁移应用后 users 表已被删除。
+func TestMigrate_SingleUserSettingsColumns(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("获取连接失败：%v", err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, schemaMigrationsDDL); err != nil {
+		t.Fatalf("创建 schema_migrations 表失败：%v", err)
+	}
+	applyMigrationsUpTo(t, conn, "0008_drop_users")
+
+	// system_settings 扩出的 7 个元数据列。
+	cols := columnNames(t, pool, "system_settings")
+	for _, c := range []string{
+		"name", "value_type", "default_value", "description",
+		"group_name", "is_readonly", "sort_order",
+	} {
+		if !cols[c] {
+			t.Errorf("system_settings 缺少列 %s", c)
+		}
+	}
+
+	// audit_logs 新增 username 列，且必须 NOT NULL（不留空）。
+	var nullable string
+	if err := pool.QueryRow(ctx, `
+		SELECT is_nullable FROM information_schema.columns
+		WHERE table_schema = current_schema()
+		  AND table_name = 'audit_logs' AND column_name = 'username'`).Scan(&nullable); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			t.Fatal("audit_logs 缺少列 username")
+		}
+		t.Fatalf("查询 audit_logs.username 定义失败：%v", err)
+	}
+	if nullable != "NO" {
+		t.Errorf("audit_logs.username 应为 NOT NULL，实际 is_nullable = %s", nullable)
+	}
+
+	// 0007 只做加法：users 表必须仍然存在（删表在 0008）。
+	if !tableNames(t, pool)["users"] {
+		t.Error("users 表不应被 0007 删除（删表属于收尾迁移 0008）")
+	}
+
+	// 两个新索引。
+	for _, name := range []string{"idx_system_settings_group", "idx_audit_logs_username_time"} {
+		if !hasIndex(t, pool, name) {
+			t.Errorf("缺少索引 %s", name)
+		}
+	}
+
+	// auth.* 键是「从用户搬迁」来的，库里没有用户时不会产生。
+	// 这里造一个用户并重放 0007，得到 auth.* 键后再断言 sort_order。
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO users (username, display_name, password_hash, role, is_active)
+		VALUES ('sortorder-user', '排序用户', 'hash', 'admin', TRUE)`); err != nil {
+		t.Fatalf("插入测试用户失败：%v", err)
+	}
+	migrations, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("加载迁移文件失败：%v", err)
+	}
+	var target *migration
+	for i := range migrations {
+		if migrations[i].version == "0007_single_user_settings" {
+			target = &migrations[i]
+			break
+		}
+	}
+	if target == nil {
+		t.Fatal("未找到迁移 0007_single_user_settings")
+	}
+	// 先摘掉迁移记录，才能重放同一个迁移（迁移器本身不会重跑已记录的迁移）。
+	if _, err := conn.Exec(ctx,
+		`DELETE FROM schema_migrations WHERE version = '0007_single_user_settings'`); err != nil {
+		t.Fatalf("清理迁移记录失败：%v", err)
+	}
+	if err := applyMigration(ctx, conn, *target, checksum(target.body)); err != nil {
+		t.Fatalf("重放迁移 0007 失败：%v", err)
+	}
+
+	// auth.* 键的 sort_order 必须与 Task 2 的 catalog 表一致：
+	// auth.otp_secret = 100、auth.otp_confirmed_at = 110（不能写反）。
+	for key, want := range map[string]int{
+		"auth.username":         10,
+		"auth.otp_secret":       100,
+		"auth.otp_confirmed_at": 110,
+		"auth.passkeys":         120,
+		"auth.recovery_codes":   130,
+	} {
+		var got int
+		if err := pool.QueryRow(ctx,
+			`SELECT sort_order FROM system_settings WHERE key = $1`, key).Scan(&got); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				t.Errorf("system_settings 缺少键 %s", key)
+				continue
+			}
+			t.Fatalf("查询 %s 的 sort_order 失败：%v", key, err)
+		}
+		if got != want {
+			t.Errorf("%s 的 sort_order = %d，期望 %d", key, got, want)
+		}
+	}
+}
+
+// TestMigrate_SingleUserMovesUserData 断言迁移 0006 把 users 里的认证数据
+// 搬进了 system_settings 的 auth.* 键。
+//
+// 步骤：先只应用 0001–0005，插入一个用户，再应用 0006，然后逐项核对搬迁结果。
+// 重点口径：
+//   - 密码哈希逐字符相等（不能被重新编码）；
+//   - user_handle base64 解码后恰好 16 字节；
+//   - 未设置的时间项是 JSON null（不是空字符串）；
+//   - passkeys / recovery_codes 是 JSON 数组（空集合也应是 [] 而不是 null）。
+func TestMigrate_SingleUserMovesUserData(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	migrations, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("加载迁移文件失败：%v", err)
+	}
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("获取连接失败：%v", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, schemaMigrationsDDL); err != nil {
+		t.Fatalf("创建 schema_migrations 表失败：%v", err)
+	}
+
+	// 先应用 0001–0005（不含 0006），再准备数据。
+	target := -1
+	for i, m := range migrations {
+		if m.version == "0007_single_user_settings" {
+			target = i
+			break
+		}
+		if err := applyMigration(ctx, conn, m, checksum(m.body)); err != nil {
+			t.Fatalf("应用迁移 %s 失败：%v", m.version, err)
+		}
+	}
+	if target < 0 {
+		t.Fatal("未找到迁移 0007_single_user_settings")
+	}
+
+	const passwordHash = `$argon2id$v=19$m=65536,t=3,p=4$xxx$yyy`
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO users (username, display_name, password_hash, role, is_active,
+		                   must_change_password, failed_login_attempts, otp_enabled)
+		VALUES ('admin', '运维管理员', $1, 'admin', TRUE, TRUE, 3, FALSE)`,
+		passwordHash); err != nil {
+		t.Fatalf("插入测试用户失败：%v", err)
+	}
+
+	// 应用 0006。
+	m := migrations[target]
+	if err := applyMigration(ctx, conn, m, checksum(m.body)); err != nil {
+		t.Fatalf("应用迁移 0006 失败：%v", err)
+	}
+
+	// 字符串类：显示名与密码哈希逐字符相等。
+	var username, hash string
+	if err := pool.QueryRow(ctx,
+		`SELECT value #>> '{}' FROM system_settings WHERE key = 'auth.username'`).Scan(&username); err != nil {
+		t.Fatalf("读取 auth.username 失败：%v", err)
+	}
+	if username != "运维管理员" {
+		t.Errorf("auth.username = %q，期望 %q", username, "运维管理员")
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT value #>> '{}' FROM system_settings WHERE key = 'auth.password_hash'`).Scan(&hash); err != nil {
+		t.Fatalf("读取 auth.password_hash 失败：%v", err)
+	}
+	if hash != passwordHash {
+		t.Errorf("auth.password_hash = %q，期望逐字符等于 %q", hash, passwordHash)
+	}
+
+	// 布尔与数值类。
+	var mustChange, otpEnabled bool
+	if err := pool.QueryRow(ctx,
+		`SELECT (value #>> '{}')::boolean FROM system_settings WHERE key = 'auth.must_change_password'`).Scan(&mustChange); err != nil {
+		t.Fatalf("读取 auth.must_change_password 失败：%v", err)
+	}
+	if !mustChange {
+		t.Error("auth.must_change_password 应为 true")
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT (value #>> '{}')::boolean FROM system_settings WHERE key = 'auth.otp_enabled'`).Scan(&otpEnabled); err != nil {
+		t.Fatalf("读取 auth.otp_enabled 失败：%v", err)
+	}
+	if otpEnabled {
+		t.Error("auth.otp_enabled 应为 false")
+	}
+	var failedAttempts int
+	if err := pool.QueryRow(ctx,
+		`SELECT (value #>> '{}')::int FROM system_settings WHERE key = 'auth.failed_login_attempts'`).Scan(&failedAttempts); err != nil {
+		t.Fatalf("读取 auth.failed_login_attempts 失败：%v", err)
+	}
+	if failedAttempts != 3 {
+		t.Errorf("auth.failed_login_attempts = %d，期望 3", failedAttempts)
+	}
+
+	// user_handle：base64 解码后恰好 16 字节。
+	var handle string
+	if err := pool.QueryRow(ctx,
+		`SELECT value #>> '{}' FROM system_settings WHERE key = 'auth.user_handle'`).Scan(&handle); err != nil {
+		t.Fatalf("读取 auth.user_handle 失败：%v", err)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(handle)
+	if err != nil {
+		t.Fatalf("auth.user_handle 不是合法 base64：%v", err)
+	}
+	if len(decoded) != 16 {
+		t.Errorf("auth.user_handle 解码后 %d 字节，期望恰好 16 字节", len(decoded))
+	}
+
+	// 未设置的时间项必须是 JSON null，而不是空字符串。
+	for _, key := range []string{"auth.locked_until", "auth.last_login_at", "auth.otp_confirmed_at"} {
+		typ := settingJSONType(t, pool, key)
+		if typ != "null" {
+			t.Errorf("%s 的 jsonb_typeof = %q，期望 \"null\"", key, typ)
+		}
+	}
+
+	// 凭据数组：空集合也应是 JSON 数组。
+	for _, key := range []string{"auth.passkeys", "auth.recovery_codes"} {
+		typ := settingJSONType(t, pool, key)
+		if typ != "array" {
+			t.Errorf("%s 的 jsonb_typeof = %q，期望 \"array\"", key, typ)
+		}
+	}
+}
+
+// settingJSONType 返回某个设置项 value 的 JSON 类型名（string/number/boolean/null/array/object）。
+func settingJSONType(t *testing.T, pool *pgxpool.Pool, key string) string {
+	t.Helper()
+	var typ string
+	err := pool.QueryRow(context.Background(),
+		`SELECT jsonb_typeof(value) FROM system_settings WHERE key = $1`, key).Scan(&typ)
+	if errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("system_settings 缺少键 %s", key)
+	}
+	if err != nil {
+		t.Fatalf("查询 %s 的 JSON 类型失败：%v", key, err)
+	}
+	return typ
+}
+
+// settingJSON 读取某个设置项的原始 JSON 值。
+func settingJSON(t *testing.T, pool *pgxpool.Pool, key string) []byte {
+	t.Helper()
+	var raw []byte
+	err := pool.QueryRow(context.Background(),
+		`SELECT value FROM system_settings WHERE key = $1`, key).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("system_settings 缺少键 %s", key)
+	}
+	if err != nil {
+		t.Fatalf("查询 %s 失败：%v", key, err)
+	}
+	return raw
+}
+
+// applyMigrationsUpTo 应用编号小于 upto 的全部迁移（版本号形如 "0007_single_user_settings"）。
+// 返回已应用的迁移与被跳过的目标迁移下标，便于调用方随后单独应用目标迁移。
+func applyMigrationsUpTo(t *testing.T, conn *pgxpool.Conn, targetVersion string) []migration {
+	t.Helper()
+	ctx := context.Background()
+	migrations, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("加载迁移文件失败：%v", err)
+	}
+	for _, m := range migrations {
+		if m.version == targetVersion {
+			break
+		}
+		if err := applyMigration(ctx, conn, m, checksum(m.body)); err != nil {
+			t.Fatalf("应用迁移 %s 失败：%v", m.version, err)
+		}
+	}
+	return migrations
+}
+
+// TestMigrate_SingleUserPrefersAdmin 断言「第一个 admin 优先」的选取规则，
+// 且 passkey / 恢复码**只搬选中用户自己的**——别的用户的凭据不能挂到系统账号下。
+func TestMigrate_SingleUserPrefersAdmin(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("获取连接失败：%v", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, schemaMigrationsDDL); err != nil {
+		t.Fatalf("创建 schema_migrations 表失败：%v", err)
+	}
+
+	migrations := applyMigrationsUpTo(t, conn, "0007_single_user_settings")
+
+	// bob 是普通用户且**先创建**；admin 是管理员但**后创建**。
+	// 选取规则是「admin 优先」，所以必须选 admin 而不是最早创建的 bob。
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO users (username, display_name, password_hash, role, is_active, created_at, updated_at)
+		VALUES ('bob', '普通用户', 'hash-bob', 'user', TRUE, '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00'),
+		       ('admin', '管理员', 'hash-admin', 'admin', TRUE, '2026-06-01 00:00:00+00', '2026-06-01 00:00:00+00')`); err != nil {
+		t.Fatalf("插入测试用户失败：%v", err)
+	}
+	// 两人各有一条 passkey 与一条恢复码；bob 的凭据用可辨识的字节。
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO user_passkeys (user_id, credential_id, user_handle, public_key, algorithm, transports, name)
+		SELECT u.id,
+		       convert_to(u.username, 'UTF8'),
+		       decode(replace(u.id::text, '-', ''), 'hex'),
+		       decode(md5(u.username || '-pk'), 'hex'),
+		       -7, ARRAY['usb'], u.username
+		FROM users u`); err != nil {
+		t.Fatalf("插入测试 passkey 失败：%v", err)
+	}
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO user_recovery_codes (user_id, code_hash)
+		SELECT u.id, 'hash-' || u.username FROM users u`); err != nil {
+		t.Fatalf("插入测试恢复码失败：%v", err)
+	}
+
+	// 应用 0006。
+	var target *migration
+	for i := range migrations {
+		if migrations[i].version == "0007_single_user_settings" {
+			target = &migrations[i]
+			break
+		}
+	}
+	if target == nil {
+		t.Fatal("未找到迁移 0007_single_user_settings")
+	}
+	if err := applyMigration(ctx, conn, *target, checksum(target.body)); err != nil {
+		t.Fatalf("应用迁移 0006 失败：%v", err)
+	}
+
+	// 选中的必须是 admin（display_name '管理员'），而不是更早创建的 bob。
+	var username string
+	if err := pool.QueryRow(ctx,
+		`SELECT value #>> '{}' FROM system_settings WHERE key = 'auth.username'`).Scan(&username); err != nil {
+		t.Fatalf("读取 auth.username 失败：%v", err)
+	}
+	if username != "管理员" {
+		t.Errorf("auth.username = %q，期望 %q（admin 优先于更早创建的普通用户）", username, "管理员")
+	}
+	var hash string
+	if err := pool.QueryRow(ctx,
+		`SELECT value #>> '{}' FROM system_settings WHERE key = 'auth.password_hash'`).Scan(&hash); err != nil {
+		t.Fatalf("读取 auth.password_hash 失败：%v", err)
+	}
+	if hash != "hash-admin" {
+		t.Errorf("auth.password_hash = %q，期望 %q（必须是 admin 的哈希）", hash, "hash-admin")
+	}
+
+	// 凭据归属：auth.passkeys 里只能有 admin 那条，bob 的 credential_id 不能出现。
+	passkeys := settingJSON(t, pool, "auth.passkeys")
+	var pkArr []struct {
+		ID           string `json:"id"`
+		CredentialID string `json:"credential_id"`
+		Name         string `json:"name"`
+		UserHandle   string `json:"user_handle"`
+	}
+	if err := json.Unmarshal(passkeys, &pkArr); err != nil {
+		t.Fatalf("解析 auth.passkeys 失败：%v（内容 %s）", err, passkeys)
+	}
+	if len(pkArr) != 1 {
+		t.Fatalf("auth.passkeys 有 %d 条，期望恰好 1 条（只搬选中用户的凭据）：%s", len(pkArr), passkeys)
+	}
+	if pkArr[0].Name != "admin" {
+		t.Errorf("auth.passkeys[0].name = %q，期望 \"admin\"", pkArr[0].Name)
+	}
+	// bob 的 credential_id 是 base64("bob")，admin 的是 base64("admin")。
+	if strings.Contains(string(passkeys), base64.StdEncoding.EncodeToString([]byte("bob"))) {
+		t.Errorf("auth.passkeys 不应包含 bob 的凭据：%s", passkeys)
+	}
+	if !strings.Contains(string(passkeys), base64.StdEncoding.EncodeToString([]byte("admin"))) {
+		t.Errorf("auth.passkeys 应包含 admin 的凭据：%s", passkeys)
+	}
+
+	// 恢复码归属：同理，只能有 admin 那条。
+	codes := settingJSON(t, pool, "auth.recovery_codes")
+	var rcArr []struct {
+		CodeHash string `json:"code_hash"`
+	}
+	if err := json.Unmarshal(codes, &rcArr); err != nil {
+		t.Fatalf("解析 auth.recovery_codes 失败：%v（内容 %s）", err, codes)
+	}
+	if len(rcArr) != 1 {
+		t.Fatalf("auth.recovery_codes 有 %d 条，期望恰好 1 条（只搬选中用户的恢复码）：%s", len(rcArr), codes)
+	}
+	if rcArr[0].CodeHash != "hash-admin" {
+		t.Errorf("auth.recovery_codes[0].code_hash = %q，期望 %q", rcArr[0].CodeHash, "hash-admin")
+	}
+	if strings.Contains(string(codes), "hash-bob") {
+		t.Errorf("auth.recovery_codes 不应包含 bob 的恢复码：%s", codes)
+	}
+}
+
+// TestMigrate_SingleUserFallsBackToEarliestUser 断言退化分支：
+// 一个 admin 都没有时，取**最早创建**的用户。
+func TestMigrate_SingleUserFallsBackToEarliestUser(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("获取连接失败：%v", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, schemaMigrationsDDL); err != nil {
+		t.Fatalf("创建 schema_migrations 表失败：%v", err)
+	}
+
+	migrations := applyMigrationsUpTo(t, conn, "0007_single_user_settings")
+
+	// 只有两个普通用户，zoe 更早创建。
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO users (username, display_name, password_hash, role, is_active, created_at, updated_at)
+		VALUES ('zoe', '早期用户', 'hash-zoe', 'user', TRUE, '2026-01-01 00:00:00+00', '2026-01-01 00:00:00+00'),
+		       ('yan', '晚期用户', 'hash-yan', 'user', TRUE, '2026-06-01 00:00:00+00', '2026-06-01 00:00:00+00')`); err != nil {
+		t.Fatalf("插入测试用户失败：%v", err)
+	}
+
+	var target *migration
+	for i := range migrations {
+		if migrations[i].version == "0007_single_user_settings" {
+			target = &migrations[i]
+			break
+		}
+	}
+	if target == nil {
+		t.Fatal("未找到迁移 0007_single_user_settings")
+	}
+	if err := applyMigration(ctx, conn, *target, checksum(target.body)); err != nil {
+		t.Fatalf("应用迁移 0006 失败：%v", err)
+	}
+
+	var username, hash string
+	if err := pool.QueryRow(ctx,
+		`SELECT value #>> '{}' FROM system_settings WHERE key = 'auth.username'`).Scan(&username); err != nil {
+		t.Fatalf("读取 auth.username 失败：%v", err)
+	}
+	if username != "早期用户" {
+		t.Errorf("auth.username = %q，期望 %q（无 admin 时取最早创建的用户）", username, "早期用户")
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT value #>> '{}' FROM system_settings WHERE key = 'auth.password_hash'`).Scan(&hash); err != nil {
+		t.Fatalf("读取 auth.password_hash 失败：%v", err)
+	}
+	if hash != "hash-zoe" {
+		t.Errorf("auth.password_hash = %q，期望 %q（必须是更早创建的 zoe）", hash, "hash-zoe")
+	}
+}
+
+// TestMigrate_SingleUserTimeValuesAreRFC3339 断言搬迁出的时间值是
+// RFC3339 UTC 文本，下游可以直接 time.Parse(time.RFC3339, s) 解析。
+// 若写成 `timestamp::text`（空格分隔、带时区偏移），解析会失败，
+// 表现为「已锁定账号」在迁移后变成未锁定。
+func TestMigrate_SingleUserTimeValuesAreRFC3339(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("获取连接失败：%v", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, schemaMigrationsDDL); err != nil {
+		t.Fatalf("创建 schema_migrations 表失败：%v", err)
+	}
+
+	migrations := applyMigrationsUpTo(t, conn, "0007_single_user_settings")
+
+	// 三个可空时间列都填上非空值，验证「有值」路径也能被解析。
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO users (username, display_name, password_hash, role, is_active,
+		                   locked_until, last_login_at, otp_confirmed_at, updated_at)
+		VALUES ('admin', '管理员', 'hash-admin', 'admin', TRUE,
+		        '2026-03-01 10:00:00+08', '2026-03-02 11:00:00+08', '2026-03-03 12:00:00+08',
+		        '2026-03-04 13:00:00+08')`); err != nil {
+		t.Fatalf("插入测试用户失败：%v", err)
+	}
+
+	var target *migration
+	for i := range migrations {
+		if migrations[i].version == "0007_single_user_settings" {
+			target = &migrations[i]
+			break
+		}
+	}
+	if target == nil {
+		t.Fatal("未找到迁移 0007_single_user_settings")
+	}
+	if err := applyMigration(ctx, conn, *target, checksum(target.body)); err != nil {
+		t.Fatalf("应用迁移 0006 失败：%v", err)
+	}
+
+	for _, key := range []string{
+		"auth.password_updated_at", "auth.locked_until",
+		"auth.last_login_at", "auth.otp_confirmed_at",
+	} {
+		var s string
+		if err := pool.QueryRow(ctx,
+			`SELECT value #>> '{}' FROM system_settings WHERE key = $1`, key).Scan(&s); err != nil {
+			t.Fatalf("读取 %s 失败：%v", key, err)
+		}
+		if _, err := time.Parse(time.RFC3339, s); err != nil {
+			t.Errorf("%s = %q，不能按 RFC3339 解析：%v", key, s, err)
+		}
+	}
+}
+
+// TestMigrate_SingleUserRerunDoesNotOverwriteNewValues 断言重跑迁移不会
+// 覆盖升级后写入的新值：迁移 → 用户改了密码 → 重跑迁移 → 新哈希必须保留。
+//
+// 覆盖规则（见设计文档 §5.5 第 4 步）：
+//   - 源值是 JSON null 时不覆盖（不从 legacy 空值回灌）；
+//   - 目标已有值且与源值不同时不覆盖（保护升级后的新值）。
+func TestMigrate_SingleUserRerunDoesNotOverwriteNewValues(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("获取连接失败：%v", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, schemaMigrationsDDL); err != nil {
+		t.Fatalf("创建 schema_migrations 表失败：%v", err)
+	}
+
+	migrations := applyMigrationsUpTo(t, conn, "0007_single_user_settings")
+
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO users (username, display_name, password_hash, role, is_active)
+		VALUES ('admin', '管理员', 'legacy-hash', 'admin', TRUE)`); err != nil {
+		t.Fatalf("插入测试用户失败：%v", err)
+	}
+
+	var target *migration
+	for i := range migrations {
+		if migrations[i].version == "0007_single_user_settings" {
+			target = &migrations[i]
+			break
+		}
+	}
+	if target == nil {
+		t.Fatal("未找到迁移 0007_single_user_settings")
+	}
+	if err := applyMigration(ctx, conn, *target, checksum(target.body)); err != nil {
+		t.Fatalf("首次应用迁移 0006 失败：%v", err)
+	}
+
+	// 模拟用户改了密码：应用侧写入新哈希。
+	if _, err := pool.Exec(ctx,
+		`UPDATE system_settings SET value = to_jsonb('new-hash'::text) WHERE key = 'auth.password_hash'`); err != nil {
+		t.Fatalf("写入新密码哈希失败：%v", err)
+	}
+
+	// 重跑迁移（迁移体直接再执行一次，模拟手工重放 docs 脚本）。
+	if _, err := conn.Exec(ctx, string(target.body)); err != nil {
+		t.Fatalf("重跑迁移 0006 失败：%v", err)
+	}
+
+	var hash string
+	if err := pool.QueryRow(ctx,
+		`SELECT value #>> '{}' FROM system_settings WHERE key = 'auth.password_hash'`).Scan(&hash); err != nil {
+		t.Fatalf("读取 auth.password_hash 失败：%v", err)
+	}
+	if hash != "new-hash" {
+		t.Errorf("重跑迁移后 auth.password_hash = %q，期望保留新值 %q", hash, "new-hash")
+	}
+}
+
+// TestMigrate_AuditLogSystemRowsMarkedSystem 断言系统触发的审计行
+// （user_id IS NULL）标记为 'system'，用户操作行保留历史用户名。
+func TestMigrate_AuditLogSystemRowsMarkedSystem(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("获取连接失败：%v", err)
+	}
+	defer conn.Release()
+
+	if _, err := conn.Exec(ctx, schemaMigrationsDDL); err != nil {
+		t.Fatalf("创建 schema_migrations 表失败：%v", err)
+	}
+
+	migrations := applyMigrationsUpTo(t, conn, "0007_single_user_settings")
+
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO users (username, display_name, password_hash, role, is_active)
+		VALUES ('admin', '管理员', 'hash-admin', 'admin', TRUE)`); err != nil {
+		t.Fatalf("插入测试用户失败：%v", err)
+	}
+	// 一条用户操作行 + 一条系统触发行（user_id 为 NULL）。
+	if _, err := conn.Exec(ctx, `
+		INSERT INTO audit_logs (user_id, action)
+		SELECT id, 'login' FROM users;
+		INSERT INTO audit_logs (user_id, action) VALUES (NULL, 'etl.sync')`); err != nil {
+		t.Fatalf("插入测试审计行失败：%v", err)
+	}
+
+	var target *migration
+	for i := range migrations {
+		if migrations[i].version == "0007_single_user_settings" {
+			target = &migrations[i]
+			break
+		}
+	}
+	if target == nil {
+		t.Fatal("未找到迁移 0007_single_user_settings")
+	}
+	if err := applyMigration(ctx, conn, *target, checksum(target.body)); err != nil {
+		t.Fatalf("应用迁移 0006 失败：%v", err)
+	}
+
+	rows, err := pool.Query(ctx, `SELECT action, username FROM audit_logs ORDER BY action`)
+	if err != nil {
+		t.Fatalf("查询 audit_logs 失败：%v", err)
+	}
+	defer rows.Close()
+	got := map[string]string{}
+	for rows.Next() {
+		var action, username string
+		if err := rows.Scan(&action, &username); err != nil {
+			t.Fatalf("扫描 audit_logs 失败：%v", err)
+		}
+		got[action] = username
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历 audit_logs 失败：%v", err)
+	}
+	if got["login"] != "admin" {
+		t.Errorf("用户操作行的 username = %q，期望 %q", got["login"], "admin")
+	}
+	if got["etl.sync"] != "system" {
+		t.Errorf("系统触发行（user_id IS NULL）的 username = %q，期望 %q", got["etl.sync"], "system")
 	}
 }
 
@@ -565,6 +1357,31 @@ func currentSchema(t *testing.T, pool *pgxpool.Pool) string {
 		t.Fatalf("查询当前 schema 失败：%v", err)
 	}
 	return schema
+}
+
+// hasForeignKey 判断当前 schema 下，指定表的指定列上是否还有外键约束。
+//
+// 用于验证收尾迁移 0008 摘掉了 sessions.user_id / audit_logs.user_id
+// 指向 users 的外键约束（列本身保留）。
+func hasForeignKey(t *testing.T, pool *pgxpool.Pool, table, column string) bool {
+	t.Helper()
+	ctx := context.Background()
+
+	var exists bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM pg_constraint c
+			JOIN pg_class r ON r.oid = c.conrelid
+			JOIN pg_namespace n ON n.oid = r.relnamespace
+			WHERE c.contype = 'f'
+			  AND n.nspname = current_schema()
+			  AND r.relname = $1
+			  AND pg_get_constraintdef(c.oid) LIKE '%' || $2 || '%'
+		)`, table, column).Scan(&exists); err != nil {
+		t.Fatalf("查询表 %s 列 %s 的外键约束失败：%v", table, column, err)
+	}
+	return exists
 }
 
 // hasCheckValues 判断指定 schema 的指定表上，是否存在一条针对 column 的 CHECK 约束，
@@ -846,6 +1663,8 @@ func TestDocsDbScripts_MatchMigrations(t *testing.T) {
 		"../../docs/db/2026-12-05-v0.2.0-affected-products-ecosystem.sql",
 		"../../docs/db/2026-12-05-v0.3.1-search-covering-indexes.sql",
 		"../../docs/db/2026-12-05-v0.4.0-embedding-vectors.sql",
+		"../../docs/db/2026-12-05-v0.4.0-single-user-settings.sql",
+		"../../docs/db/2026-12-05-v0.4.0-drop-users.sql",
 		"../../docs/db/2026-12-06-v0.4.0-embedding-retry-backoff.sql",
 	}
 	for _, path := range scripts {
@@ -947,6 +1766,8 @@ func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
 		"../../docs/db/2026-12-05-v0.2.0-affected-products-ecosystem.sql",
 		"../../docs/db/2026-12-05-v0.3.1-search-covering-indexes.sql",
 		"../../docs/db/2026-12-05-v0.4.0-embedding-vectors.sql",
+		"../../docs/db/2026-12-05-v0.4.0-single-user-settings.sql",
+		"../../docs/db/2026-12-05-v0.4.0-drop-users.sql",
 		"../../docs/db/2026-12-06-v0.4.0-embedding-retry-backoff.sql",
 	}
 	for _, path := range scripts {
@@ -962,11 +1783,18 @@ func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
 
 	// 重放之后表结构依旧完整。
 	for _, name := range []string{
-		"users", "vulnerabilities", "vulnerability_sources", "affected_products", "product_aliases",
+		"vulnerabilities", "vulnerability_sources", "affected_products", "product_aliases",
 		"sync_state", "sync_runs", "embedding_jobs", "system_settings", "export_templates",
 	} {
 		if !tableNames(t, pool)[name] {
 			t.Errorf("升级脚本 + 迁移之后缺少表 %s", name)
+		}
+	}
+
+	// 单用户模式：用户三表已被收尾迁移删除。
+	for _, name := range []string{"users", "user_passkeys", "user_recovery_codes"} {
+		if tableNames(t, pool)[name] {
+			t.Errorf("升级脚本 + 迁移之后仍存在表 %s（收尾迁移 0008 应删除）", name)
 		}
 	}
 
@@ -1000,4 +1828,147 @@ func docsScriptBody(t *testing.T, path string) string {
 		t.Fatalf("升级脚本 %s 的首行应为 SET search_path = public;", path)
 	}
 	return strings.Join(lines[1:], "\n")
+}
+
+// stripSQLCommentsAndBlanks 去掉 SQL 里的空行与整行注释，只保留可执行语句，
+// 用于比较两个 SQL 文件的「实际内容」是否一致。
+func stripSQLCommentsAndBlanks(s string) string {
+	var out []string
+	for _, line := range strings.Split(s, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "--") {
+			continue
+		}
+		out = append(out, trimmed)
+	}
+	return strings.Join(out, "\n")
+}
+
+// TestDocsScript_MatchesMigrationVerbatim 断言 docs/db 升级脚本与 Go 迁移文件
+// **逐字一致**（去掉空行与整行注释后比较）。
+//
+// 背景：TestDocsDbScripts_MatchMigrations 只比对列 / 约束 / 索引这类**结构**，
+// 看不出数据搬迁逻辑的漂移（例：把 docs 脚本里的 sign_count 改成 sign_count + 0
+// 结构不变，但搬迁出来的值就错了）。AGENTS.md §4 要求两处 DDL 一致，这里补上
+// 内容级看守。
+func TestDocsScript_MatchesMigrationVerbatim(t *testing.T) {
+	cases := []struct {
+		migrationPath string
+		docsPath      string
+	}{
+		{"migrations/0007_single_user_settings.sql", "../../docs/db/2026-12-05-v0.4.0-single-user-settings.sql"},
+		{"migrations/0008_drop_users.sql", "../../docs/db/2026-12-05-v0.4.0-drop-users.sql"},
+	}
+	for _, c := range cases {
+		migrationRaw, err := os.ReadFile(c.migrationPath)
+		if err != nil {
+			t.Fatalf("读取迁移文件 %s 失败：%v", c.migrationPath, err)
+		}
+
+		// docsScriptBody 会校验首行是 SET search_path 并去掉首行。
+		docsBody := docsScriptBody(t, c.docsPath)
+
+		got := stripSQLCommentsAndBlanks(docsBody)
+		want := stripSQLCommentsAndBlanks(string(migrationRaw))
+		if got != want {
+			t.Errorf("升级脚本 %s 与迁移 %s 内容不一致（去掉空行与注释后）\n--- 迁移 ---\n%s\n--- 升级脚本 ---\n%s",
+				c.docsPath, c.migrationPath, want, got)
+		}
+	}
+}
+
+// TestMigrate_DropUsersRemovesUserTablesAndColumns 断言收尾迁移 0008
+// 删除了用户三表与全部用户外键列，且其余表未受影响。
+func TestMigrate_DropUsersRemovesUserTablesAndColumns(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate 返回错误：%v", err)
+	}
+
+	// 用户三表必须消失。
+	got := tableNames(t, pool)
+	for _, name := range []string{"users", "user_passkeys", "user_recovery_codes"} {
+		if got[name] {
+			t.Errorf("收尾迁移后仍存在表 %s", name)
+		}
+	}
+
+	// 用户外键列必须消失（sessions.user_id 与 audit_logs.user_id 保留，见下）。
+	for _, c := range []struct {
+		table string
+		col   string
+	}{
+		{"auth_challenges", "user_id"},
+		{"mcp_tokens", "created_by"},
+		{"export_templates", "created_by"},
+		{"system_settings", "updated_by"},
+	} {
+		if columnNames(t, pool, c.table)[c.col] {
+			t.Errorf("收尾迁移后 %s.%s 仍存在", c.table, c.col)
+		}
+	}
+
+	// 保留的两列必须还在，但指向 users 的外键约束必须已摘除。
+	for _, c := range []struct {
+		table string
+		col   string
+	}{
+		{"sessions", "user_id"},
+		{"audit_logs", "user_id"},
+	} {
+		if !columnNames(t, pool, c.table)[c.col] {
+			t.Errorf("收尾迁移后缺少保留列 %s.%s", c.table, c.col)
+		}
+		if hasForeignKey(t, pool, c.table, c.col) {
+			t.Errorf("收尾迁移后 %s.%s 仍存在指向 users 的外键约束", c.table, c.col)
+		}
+	}
+
+	// 与用户无关的表与列必须保留。
+	for _, name := range []string{
+		"sessions", "auth_challenges", "mcp_tokens", "audit_logs",
+		"system_settings", "export_templates", "vulnerabilities",
+	} {
+		if !got[name] {
+			t.Errorf("收尾迁移后缺少表 %s", name)
+		}
+	}
+	if !columnNames(t, pool, "audit_logs")["username"] {
+		t.Error("audit_logs.username 不应被收尾迁移删除")
+	}
+	if !columnNames(t, pool, "system_settings")["value"] {
+		t.Error("system_settings.value 不应被收尾迁移删除")
+	}
+
+	// 删列后不写用户字段也能插入会话与 MCP 令牌。
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO sessions (token_hash, auth_level, ip, user_agent, created_at,
+		                      last_seen_at, expires_at)
+		VALUES ('hash-after-drop', 'password', '127.0.0.1', 'ua', now(), now(), now() + interval '1 hour')`); err != nil {
+		t.Errorf("收尾迁移后插入 session 应成功，实际失败：%v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO mcp_tokens (name, token_prefix, token_hash, expires_at, created_at)
+		VALUES ('t', 'pre', 'h', now() + interval '1 hour', now())`); err != nil {
+		t.Errorf("收尾迁移后插入 mcp_token 应成功，实际失败：%v", err)
+	}
+}
+
+// TestMigration_NoPublicQualifiedNames 断言迁移文件里不出现 public. 限定名。
+//
+// 背景：守卫写成 to_regclass('public.users') 而搬迁语句写 FROM users 时，
+// 两者口径不一致 —— 测试 schema 的 search_path 含 public，限定名会与搬迁语句
+// 指向不同的表。testsupport 的约定也是「一律用不带 schema 前缀的表名」。
+func TestMigration_NoPublicQualifiedNames(t *testing.T) {
+	const migrationPath = "migrations/0007_single_user_settings.sql"
+
+	raw, err := os.ReadFile(migrationPath)
+	if err != nil {
+		t.Fatalf("读取迁移文件 %s 失败：%v", migrationPath, err)
+	}
+	if body := stripSQLCommentsAndBlanks(string(raw)); strings.Contains(body, "public.") {
+		t.Errorf("迁移 %s 不应使用 public. 限定名（守卫与搬迁语句必须同口径）", migrationPath)
+	}
 }

@@ -12,14 +12,14 @@
 | --- | --- | --- |
 | 多源 ETL | cvelistV5 / NVD / OSV 每日增量同步（OSV 为全量快照包 + ETag 短路）；CNNVD 走手工导入；AVD 为默认关闭的可选补充源 | ✅ |
 | 漏洞检索 | 结构化模糊 + 版本区间判定 + 排序分页；关键字按「标题/描述包含」匹配（命中 trigram 索引）；真实数据量下 P95 263ms（目标 ≤500ms） | ✅ |
-| 账号与认证 | 密码登录、会话、TOTP 动态口令二次因子与一次性恢复码 | 密码登录 ✅，TOTP/恢复码 ✅ M1.5-01/05，浏览器实测 ✅ M1.5-09（见 `docs/browser-compat.md`），Passkey ⏳ M1.5-02～04 |
+| 账号与认证 | 单用户模式：显示名默认 DiTing，登录只需密码；会话、TOTP 动态口令二次因子与一次性恢复码 | 密码登录 ✅，TOTP/恢复码 ✅ M1.5-01/05，浏览器实测 ✅ M1.5-09（见 `docs/browser-compat.md`），Passkey ⏳ M1.5-02～04 |
 | MCP 服务 | 自研 Streamable HTTP MCP（2026-07-28 规范，兼带 2025-11-25 兼容层） | ✅ |
-| 管理接口 | 用户、MCP 令牌、系统设置、审计 | ✅ |
+| 管理接口 | MCP 令牌、系统设置（KV 元数据驱动）、审计 | ✅ |
 | 语义检索 | pgvector + Embedding（OpenAI 兼容）；未配置/故障/回填未完成时自动降级并标记原因 | ✅ M2 |
 | 结果重排 | Cross-Encoder 重排（OpenAI 兼容 `/v1/rerank`）；未配置/超时/异常时保留原排序并标记原因 | ✅ M3-01 |
 | 运维与审计 | 同步状态、手动触发同步、向量回填进度；审计日志按动作/时间只读查询 | ✅ M3-04 |
 | 合规导出 | 按检索口径导出 CSV / Excel，字段映射可自定义并存成模板，编号可追溯 | ✅ M3-03 |
-| Web 前端 | Next.js 静态导出，由 Go 内嵌托管；登录（含二次因子）、个人中心（OTP 绑定与恢复码）、检索、用户管理、令牌管理、系统设置、同步运维、审计日志、合规导出可用 | ✅ |
+| Web 前端 | Next.js 静态导出，由 Go 内嵌托管；初始化、登录（含二次因子）、个人中心（OTP 绑定与恢复码）、检索、令牌管理、系统设置、同步运维、审计日志、合规导出可用 | ✅ |
 
 ## 架构
 
@@ -70,11 +70,12 @@ make build
 
 ### 首次使用
 
-1. 准备初始化令牌：配置了 `SETUP_TOKEN` 就以环境变量为准；留空时**首次启动**（库里还没有用户）
+1. 准备初始化令牌：配置了 `SETUP_TOKEN` 就以环境变量为准；留空时**首次启动**（系统还没初始化）
    会自动生成一个存进 `system_settings` 并打印到日志（只打印这一次，之后可用 `diting setup-token` 再次打印）。
    `/api/v1/setup` 认的就是这一个令牌。
-2. 打开前端（`http://127.0.0.1:9191`），用初始化令牌创建第一个管理员账号：
-   前端首页是登录页，没有账号时用初始化令牌完成引导（后端 `POST /api/v1/setup`）。
+2. 打开前端（`http://127.0.0.1:9191`），用初始化令牌完成初始化：设定显示名（默认 **DiTing**）与密码
+   （后端 `POST /api/v1/setup`）。本系统是**单用户模式**，没有用户表、没有账号列表，
+   登录时也只需要密码。
 3. 创建 MCP 令牌供外部 AI Agent 使用：`diting mcp-token create --name <名称>`（明文只显示一次）。
    管理界面的令牌页目前是占位页（后端 `/api/v1/mcp-tokens` 尚未提供），M1 阶段先用该命令。
 
@@ -90,14 +91,14 @@ make build
 | `diting import cvelistv5 [--archive <路径> \| --url <资产地址>]` | 从 cvelistV5 全量归档导入 CVE 记录 |
 | `diting import cnnvd <文件或目录>` | 从官方 XML 包手工导入 CNNVD 记录 |
 | `diting seed aliases [--allow-remote]` | 写入内置的产品别名种子 |
-| `diting mcp-token create --name <名称> [--user <用户名>]` | 创建 MCP 访问令牌（明文只显示一次） |
+| `diting mcp-token create --name <名称>` | 创建 MCP 访问令牌（明文只显示一次） |
 | `diting mcp-token list` | 列出 MCP 令牌（只显示前缀与使用情况） |
-| `diting setup-token [--generate] [--allow-remote]` | 打印初始化令牌；库里没有时可生成一个 |
-| `diting admin reset-password <用户名> [--allow-remote]` | 本机破窗：重置指定用户密码并撤销其会话 |
+| `diting setup-token [--generate] [--allow-remote]` | 打印初始化令牌；系统未初始化时可生成一个 |
+| `diting admin reset-password [--allow-remote]` | 本机破窗：重置系统唯一用户（DiTing）的密码并撤销其会话 |
 
 ## 运维与审计
 
-管理端（仅管理员，前端 `/admin/etl` 与 `/admin/audit`）对应这些接口：
+管理端（前端 `/admin/etl` 与 `/admin/audit`，单用户模式下对唯一用户开放）对应这些接口：
 
 | 接口 | 说明 |
 | --- | --- |
@@ -111,11 +112,10 @@ make build
 
 ## 管理端
 
-管理端页面（仅管理员）与其对应接口：
+管理端页面与其对应接口（单用户模式下系统只有一个身份，管理端对唯一用户开放）：
 
 | 页面 | 接口 | 说明 |
 | --- | --- | --- |
-| `/admin/users` | `/api/v1/users` | 用户管理：创建、改角色、停用、重置密码 |
 | `/admin/tokens` | `/api/v1/mcp-tokens` | MCP 令牌管理：列出、创建（**明文只显示一次**）、吊销 |
 | `/admin/settings` | `/api/v1/settings`、`/api/v1/settings/test` | 系统设置：分组展示、保存、清除单项、连通性测试 |
 | `/admin/etl` | `/api/v1/etl/*` | 同步运维：数据源状态、手动触发同步、向量回填进度 |
@@ -128,7 +128,7 @@ make build
 
 ## 合规导出
 
-`POST /api/v1/export`（仅管理员）按与检索一致的筛选条件导出漏洞清单：
+`POST /api/v1/export` 按与检索一致的筛选条件导出漏洞清单：
 
 - 输出 CSV（带 UTF-8 BOM）或 Excel（.xlsx），流式输出，单次最多 50,000 行；
 - `columns` 指定导出列，支持对象 `{"目标列名": "源字段路径"}`（按目标列名排序，结果可复现）与数组 `[{"target": ..., "field": ...}]`（自定列顺序）；

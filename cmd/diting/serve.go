@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/api"
@@ -34,7 +33,7 @@ import (
 )
 
 // appVersion 是对外声明的服务版本（MCP serverInfo 与启动横幅共用）。
-const appVersion = "0.4.0"
+const appVersion = "0.6.0"
 
 // runServe 启动 HTTP 服务：REST + MCP 同一个端口，外加进程内 ETL 调度器。
 func runServe(allowRemote bool) error {
@@ -78,6 +77,14 @@ func runServe(allowRemote bool) error {
 		return fmt.Errorf("读取设置加密密钥失败：%w", err)
 	}
 	settingsSvc := settings.New(pool, encKey)
+
+	// 播种 system_settings 的键位元数据：键名、名称、类型、分组等以
+	// internal/settings/catalog.go 为唯一来源。播种只写元数据列，
+	// 不覆盖已有的值，也不改 is_secret。
+	if err := settingsSvc.EnsureCatalog(ctx); err != nil {
+		logf("初始化 system_settings 键位元数据失败：%v", err)
+		return fmt.Errorf("初始化 system_settings 键位元数据失败：%w", err)
+	}
 
 	// 首次启动（库里还没有用户）且未用环境变量配置令牌时，生成一个存进
 	// system_settings 并打印到日志：README 承诺的行为，也让 `diting setup-token`
@@ -155,8 +162,8 @@ func runServe(allowRemote bool) error {
 		// 合规导出的字段映射模板存储（M3-03）。
 		ExportStore: export.NewStore(pool),
 		// 手动触发同步：立即返回，同步在后台跑（M3-04）。
-		SyncTrigger: func(source string, actorID *uuid.UUID) error {
-			go runManualSync(ctx, sched, recorder, source, actorID)
+		SyncTrigger: func(source string, actor string) error {
+			go runManualSync(ctx, sched, recorder, source, actor)
 			return nil
 		},
 	})
@@ -208,15 +215,22 @@ func runServe(allowRemote bool) error {
 // bootstrapSetupToken 在首次启动时准备好初始化令牌。
 //
 // 三种情况：
-//   - 已经有用户：什么都不做（初始化是一次性的）；
+//   - 已经设置过密码：什么都不做（初始化是一次性的）；
 //   - SETUP_TOKEN 已配置：以环境变量为准，库里不再生成（避免两个令牌都能用）；
 //   - 都没有：生成一个存进 system_settings（AES-GCM 加密）并打印到日志。
 func bootstrapSetupToken(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config) error {
-	var users int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM users`).Scan(&users); err != nil {
+	encKey, err := config.OTPEncryptionKey(os.Getenv)
+	if err != nil {
+		return fmt.Errorf("读取 OTP 加密密钥失败：%w", err)
+	}
+	svc := settings.New(pool, encKey)
+
+	// 单用户模式：初始化判据是「是否已设置密码」，不再看用户表。
+	passwordHash, _, err := svc.GetString(ctx, settings.KeyAuthPasswordHash)
+	if err != nil {
 		return fmt.Errorf("检查初始化状态失败：%w", err)
 	}
-	if users > 0 {
+	if strings.TrimSpace(passwordHash) != "" {
 		return nil
 	}
 	if strings.TrimSpace(cfg.SetupToken) != "" {
@@ -344,11 +358,11 @@ func etlInterval(ctx context.Context, svc *settings.Service, fallback time.Durat
 //
 // 与定时同步走同一个调度器，因此互斥（advisory lock）与失败语义完全一致。
 // 这里额外写审计：手动同步是人为操作，出问题时需要能查「谁在什么时候触发了哪个源」。
-func runManualSync(ctx context.Context, sched *etl.Scheduler, recorder *audit.Recorder, source string, actorID *uuid.UUID) {
+func runManualSync(ctx context.Context, sched *etl.Scheduler, recorder *audit.Recorder, source string, actor string) {
 	recorder.Write(ctx, audit.Event{
-		UserID: actorID,
-		Action: audit.ActionETLSyncStart,
-		Detail: map[string]any{"source": source, "trigger": "manual"},
+		Username: actor,
+		Action:   audit.ActionETLSyncStart,
+		Detail:   map[string]any{"source": source, "trigger": "manual"},
 	})
 
 	// 手动触发是明确的人为意图：不受 AVD 这类可选源的抓取周期限制。
@@ -357,15 +371,15 @@ func runManualSync(ctx context.Context, sched *etl.Scheduler, recorder *audit.Re
 	case outcome.Skipped:
 		logf("手动同步：来源 %s 正在被其它进程同步，跳过", outcome.Source)
 		recorder.Write(ctx, audit.Event{
-			UserID: actorID,
-			Action: audit.ActionETLSyncEnd,
-			Detail: map[string]any{"source": outcome.Source, "skipped": true, "trigger": "manual"},
+			Username: actor,
+			Action:   audit.ActionETLSyncEnd,
+			Detail:   map[string]any{"source": outcome.Source, "skipped": true, "trigger": "manual"},
 		})
 	case outcome.Err != nil:
 		logf("手动同步：来源 %s 失败：%v", outcome.Source, outcome.Err)
 		recorder.Write(ctx, audit.Event{
-			UserID: actorID,
-			Action: audit.ActionETLSyncFailed,
+			Username: actor,
+			Action:   audit.ActionETLSyncFailed,
 			Detail: map[string]any{
 				"source":  outcome.Source,
 				"error":   outcome.Err.Error(),
@@ -376,8 +390,8 @@ func runManualSync(ctx context.Context, sched *etl.Scheduler, recorder *audit.Re
 		logf("手动同步：来源 %s 完成（抓取 %d / 入库 %d / 失败 %d）",
 			outcome.Source, outcome.Result.Fetched, outcome.Result.Upserted, outcome.Result.Failed)
 		recorder.Write(ctx, audit.Event{
-			UserID: actorID,
-			Action: audit.ActionETLSyncEnd,
+			Username: actor,
+			Action:   audit.ActionETLSyncEnd,
 			Detail: map[string]any{
 				"source":   outcome.Source,
 				"fetched":  outcome.Result.Fetched,

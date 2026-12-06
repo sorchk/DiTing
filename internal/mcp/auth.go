@@ -36,16 +36,15 @@ func (v *DBTokenVerifier) Verify(ctx context.Context, token string) (*TokenInfo,
 		return nil, ErrInvalidToken
 	}
 	var (
-		id        uuid.UUID
-		name      string
-		createdBy uuid.UUID
+		id   uuid.UUID
+		name string
 	)
 	err := v.pool.QueryRow(ctx,
-		`SELECT id, name, created_by FROM mcp_tokens
+		`SELECT id, name FROM mcp_tokens
 		  WHERE token_hash = $1
 		    AND revoked_at IS NULL
 		    AND (expires_at IS NULL OR expires_at > NOW())`,
-		HashToken(token)).Scan(&id, &name, &createdBy)
+		HashToken(token)).Scan(&id, &name)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrInvalidToken
 	}
@@ -58,5 +57,5 @@ func (v *DBTokenVerifier) Verify(ctx context.Context, token string) (*TokenInfo,
 		`UPDATE mcp_tokens SET last_used_at = NOW() WHERE id = $1`, id); err != nil {
 		return nil, fmt.Errorf("更新令牌使用时间失败：%w", err)
 	}
-	return &TokenInfo{ID: id, Name: name, CreatedBy: createdBy}, nil
+	return &TokenInfo{ID: id, Name: name}, nil
 }

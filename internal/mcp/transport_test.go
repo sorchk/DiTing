@@ -22,7 +22,7 @@ func (fakeVerifier) Verify(_ context.Context, token string) (*TokenInfo, error) 
 	if token != goodToken {
 		return nil, ErrInvalidToken
 	}
-	return &TokenInfo{ID: uuid.New(), Name: "测试令牌", CreatedBy: uuid.New()}, nil
+	return &TokenInfo{ID: uuid.New(), Name: "测试令牌"}, nil
 }
 
 // buildBody 构造一个合法的请求体。

@@ -15,18 +15,20 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/auth"
 	"github.com/diting/diting/internal/config"
 	"github.com/diting/diting/internal/export"
+	"github.com/diting/diting/internal/settings"
 	"github.com/diting/diting/internal/store"
 	"github.com/diting/diting/internal/testsupport"
 )
 
 // 导出接口在测试里的路径。
 const (
+	// testEncKeyLocal 是测试用的 32 字节 AES-GCM 密钥（包内测试无法引用外部测试包的常量）。
+	testEncKeyLocal        = "0123456789abcdef0123456789abcdef"
 	exportTestPath         = "/api/v1/export"
 	exportTemplatesPath    = "/api/v1/export/templates"
 	exportTemplateItemPath = "/api/v1/export/templates/:id"
@@ -57,14 +59,20 @@ func newExportEnv(t *testing.T) *exportEnv {
 		SessionTTL:          time.Hour,
 	}
 
+	settingsSvc := settings.New(pool, []byte(testEncKeyLocal))
+	if err := settingsSvc.EnsureCatalog(t.Context()); err != nil {
+		t.Fatalf("初始化设置元数据失败：%v", err)
+	}
+
 	s := &server{
 		deps: Deps{
 			Pool:        pool,
 			Cfg:         cfg,
 			Sessions:    auth.NewSessionManager(pool, cfg.SessionTTL),
+			Settings:    settingsSvc,
 			ExportStore: export.NewStore(pool),
 		},
-		limiter: auth.NewLimiter(pool),
+		limiter: auth.NewLimiter(pool, settingsSvc),
 	}
 
 	gin.SetMode(gin.TestMode)
@@ -79,20 +87,14 @@ func newExportEnv(t *testing.T) *exportEnv {
 	return env
 }
 
-// login 创建一个管理员并建立会话，返回会话 Cookie 值。
-func (e *exportEnv) login(t *testing.T, username string) string {
+// login 建立一个登录会话，返回会话 Cookie 值。
+//
+// 单用户模式下没有用户表：会话不绑定用户，直接创建即可。
+func (e *exportEnv) login(t *testing.T, _ string) string {
 	t.Helper()
 
-	var userID uuid.UUID
-	if err := e.pool.QueryRow(t.Context(),
-		`INSERT INTO users (username, password_hash, role, is_active)
-		 VALUES ($1, $2, 'admin', TRUE) RETURNING id`,
-		username, "test-only-hash").Scan(&userID); err != nil {
-		t.Fatalf("创建用户失败：%v", err)
-	}
-
 	token, err := auth.NewSessionManager(e.pool, time.Hour).
-		Create(t.Context(), userID, "password", "127.0.0.1", "test-agent")
+		Create(t.Context(), "password", "127.0.0.1", "test-agent")
 	if err != nil {
 		t.Fatalf("创建会话失败：%v", err)
 	}

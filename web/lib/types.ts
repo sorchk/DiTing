@@ -3,48 +3,40 @@
 // 字段名与后端 internal/api 的 JSON 序列化结果一一对应（snake_case），
 // 设计文档 §9 约定前端与后端使用同一套 snake_case 字段名。
 
-/** 当前登录用户（GET /auth/me、POST /auth/login 的返回体）。 */
+/**
+ * 当前登录用户（GET /auth/me 的返回体）。
+ *
+ * 单用户模式：系统只有一个身份，没有 id / email / role / is_active，
+ * 账号信息与 MFA 状态都来自 system_settings 的 auth.* 键。
+ */
 export interface SessionUser {
-  id: string;
   username: string;
   display_name: string;
-  email: string;
-  role: "admin" | "user";
-  is_active: boolean;
   must_change_password: boolean;
   otp_enabled: boolean;
+  passkey_count: number;
   last_login_at: string | null;
-  created_at: string;
+  created_at: string | null;
 }
 
-/** 用户列表（GET /users）。 */
-export interface UserListResponse {
-  items: SessionUser[];
+/** 登录响应（POST /auth/login）。 */
+export interface LoginResponse {
+  ok?: boolean;
+  username?: string;
+  /** 为真表示需要二次因子认证，此时尚未建立会话。 */
+  need_second_factor?: boolean;
+  challenge_id?: string;
+  available_factors?: string[];
 }
 
-/** 创建用户请求体（POST /users）。 */
-export interface CreateUserPayload {
+/** 初始化响应（POST /setup）。 */
+export interface SetupResponse {
+  ok: boolean;
   username: string;
-  password: string;
-  display_name?: string;
-  email?: string;
-  role?: "admin" | "user";
-}
-
-/** 修改用户请求体（PATCH /users/{id}）。 */
-export interface UpdateUserPayload {
-  display_name?: string;
-  email?: string;
-  role?: "admin" | "user";
-  is_active?: boolean;
-}
-
-/** 重置密码响应（POST /users/{id}/reset-password）。 */
-export interface ResetPasswordResponse {
-  temporary_password: string;
   must_change_password: boolean;
 }
 
+/** 设置项的值类型，与后端 system_settings.value_type 的 CHECK 约束一致。 */
 /** 检索请求体（POST /vulnerabilities/search）。 */
 export interface SearchPayload {
   software_name?: string;
@@ -83,10 +75,8 @@ export interface SearchResponse {
 
 /** 初始化请求体（POST /setup）。 */
 export interface SetupPayload {
-  username: string;
   password: string;
   display_name?: string;
-  email?: string;
   bootstrap_token?: string;
 }
 
@@ -141,7 +131,6 @@ export interface BackfillProgressResponse {
 /** 审计记录（GET /audit-logs 的一项）。 */
 export interface AuditLogEntry {
   id: number;
-  user_id: string | null;
   username: string;
   mcp_token_id: string | null;
   token_name: string;
@@ -258,17 +247,15 @@ export const EXPORT_FIELD_CATALOG: { value: string; label: string }[] = [
   { value: "affected_products", label: "受影响产品" },
 ];
 
-/** 登录响应（POST /auth/login）。 */
-export interface LoginResponse {
-  user: SessionUser;
-  requires_second_factor: boolean;
-  challenge_id?: string;
-  available_factors?: string[];
-}
-
-/** 二次因子登录完成响应（POST /auth/login/otp、/auth/login/recovery）。 */
+/**
+ * 二次因子登录完成响应（POST /auth/login/otp、/auth/login/recovery）。
+ *
+ * 单用户模式：会话建立后前端统一再取一次 GET /auth/me 拿用户信息，
+ * 这里只回显用户名与实际使用的认证级别。
+ */
 export interface SecondFactorLoginResponse {
-  user: SessionUser;
+  ok: boolean;
+  username: string;
   auth_level: string;
 }
 
@@ -293,5 +280,6 @@ export interface RecoveryCodesResponse {
 
 /** 个人资料更新响应（PATCH /profile）。 */
 export interface ProfileUpdateResponse {
-  user: SessionUser;
+  ok: boolean;
+  username: string;
 }

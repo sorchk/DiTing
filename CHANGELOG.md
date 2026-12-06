@@ -1,5 +1,50 @@
 # 变更日志
 
+### v0.6.0  2026-12-06
+
+把二次因子认证（TOTP 动态口令 + 一次性恢复码）搬进单用户模式：账号没有独立的用户表，认证状态全部落在 `system_settings` 的 `auth.*` 键里，登录第一步只输密码，第二步按需校验动态口令或恢复码。
+
+1. 添加了什么功能
+   - **TOTP 动态口令**：RFC 6238 标准，6 位数字、30 秒窗口、±1 步长容差；在个人中心用当前密码换取密钥与 `otpauth://` 二维码，扫一次并输入一次有效动态口令后才算启用（`auth.otp_enabled`），启用时一并生成 8 组恢复码。
+   - **一次性恢复码**：8 组 `XXXX-XXXX` 格式（去掉容易混淆的 0/O/1/I/L），只以 SHA-256 摘要存储（`auth.recovery_codes`），明文仅在启用或重新生成时展示一次；用掉即失效，可整组重新生成。
+   - **二次因子登录流程**：密码正确后若已启用 TOTP，返回 `need_second_factor` 与 `challenge_id`、`available_factors`，登录页在同页切换到第二步（动态口令 / 恢复码两种表单）；challenge 一次性消费、5 分钟有效。
+   - **个人中心安全设置**：改密码（启用 TOTP 时要过一次第二因子）、OTP 扫码绑定与停用、恢复码查看与重新生成。
+
+2. 修复了什么问题
+   - 修复二次因子相关代码仍依赖已删除的 `users` / `user_passkeys` / `user_recovery_codes` 表而导致无法编译运行的问题：认证状态改读写 `auth.otp_enabled` / `auth.otp_secret` / `auth.otp_confirmed_at` / `auth.passkeys` / `auth.recovery_codes`。
+   - 修复恢复码校验口径不一致的问题：生成、存储与校验统一先归一化（去分隔符、转大写）再哈希，避免用户手输小写或漏打连字符时校验失败。
+   - 修复二次因子接口与真实现重复注册路由的问题（会导致服务启动 panic）。
+
+3. 修改或优化了那些东西
+   - **认证状态存储**：`auth.otp_secret` 走既有密文信封格式加密存储，`auth.recovery_codes` 与 `auth.passkeys` 以 JSON 数组存；账号相关代码不再传递用户 id，会话创建接口简化为 `Create(ctx, level, ip, ua)`。
+   - **接口契约**：登录统一返回 `need_second_factor`（不再有 `requires_second_factor`），二次因子通过后返回 `ok`/`username`/`auth_level`；个人资料更新只改显示名称（单用户模式无邮箱）。
+   - **前端**：登录页去掉用户名输入框、保留「DiTing」标识与两步验证界面；个人中心去掉邮箱与角色徽章，接入真实的 OTP 与恢复码接口。
+   - 文档同步更新 README、PRD（2.3 认证与账号体系）与部署文档。
+
+### v0.5.0  2026-12-06
+
+把谛听从「多用户」改成「单用户」：系统里只有一个身份，没有用户表、没有账号列表、登录也不用填用户名；账号状态（密码、锁定、OTP、Passkey、恢复码）统一放进 `system_settings` 这张通用 KV 表里，表的元数据由代码里的目录（catalog）提供，前端按元数据自动渲染设置页。
+
+1. 添加了什么功能
+   - **通用 KV 存储表**：沿用并扩展 `system_settings`（新增 `name`/`value_type`/`default_value`/`description`/`group_name`/`is_secret`/`is_readonly`/`sort_order` 七列与 `idx_system_settings_group` 索引），值列保持 JSONB，未设置用 JSON null 表示；敏感项沿用现有 `{"enc":true,"data":"<base64>"}` 信封加解密格式，密钥沿用 `OTP_ENCRYPTION_KEY`。
+   - **元数据目录**：新增 `internal/settings/catalog.go`，登记全部 29 个键（auth / embedding / rerank / ai / etl 五组）的名称、说明、类型、只读标记与排序；服务启动时 `settings.EnsureCatalog` 把目录同步进表里，作为键位元数据的唯一来源。
+   - **类型化读写**：新增 `GetString`/`GetBool`/`GetInt`/`GetJSON`/`Items`/`Delete`；值为 JSON null 的敏感项不会被误当成密文解密（不会出现「密文长度不合法」）。
+   - **系统初始化页**（`web/app/setup/page.tsx`）：首次启动用初始化令牌设定显示名（默认 **DiTing**）与密码；已初始化的系统再访问会提示「系统已初始化」。
+   - **设置接口与设置页**：`GET /api/v1/settings` 返回按分组的键位元数据（字段全 snake_case，敏感项只给 `configured`/`hint`），`PATCH /api/v1/settings` 按 key 更新（null 表示清除该项、回到环境变量口径），`POST /api/v1/settings/test` 做 embedding / rerank 连通性测试；前端 `/admin/settings` 按元数据自动渲染（字符串/数字/布尔/JSON 各对应一种控件，敏感项只显示输入框与提示，只读项禁用并说明来源）。
+   - **数据库迁移**：`0007_single_user_settings`（扩容 `system_settings` + 把 `users`/`user_passkeys`/`user_recovery_codes` 的数据搬进 `auth.*` 键 + 审计表加 `username` 列）、`0008_drop_users`（删除三张用户表并摘除用户外键约束），并提供对应的 `docs/db` 升级脚本与回滚脚本。
+   - **与 M2 向量能力合并**：本版本与 v0.4.0 的向量能力（语义检索、重排、合规导出、运维与审计页面）合并发布，两侧功能同时可用；迁移编号 0006/0007/0008 各有不同文件名、互不冲突。
+
+2. 修复了什么问题
+   - 修复登录接口把「用户不存在」与「密码错误」区别对待的问题：单用户模式下登录只回 `invalid_credentials`，不再泄露账号是否存在。
+   - 修复审计日志依赖 `audit_logs.user_id` 外键导致无法在无用户表结构下写入的问题：改为写 `username`（系统触发写 `system`），并加 `idx_audit_logs_username_time` 索引。
+   - 修复迁移脚本被 DBA 手工执行后再跑 `diting migrate` 会失败的问题：`0007` 里的改列语句与 `0008` 里的删表语句都改成先探测对象是否存在再执行。
+
+3. 修改或优化了那些东西
+   - **账号与会话**：删除 `users`、`user_passkeys`、`user_recovery_codes` 三张表以及 `/api/v1/users` 路由组与前端用户管理页（`requireAdmin` 中间件保留但单用户模式下恒放行）；会话不再携带用户 id；账号锁定与登录失败计数改读写 `auth.failed_login_attempts` / `auth.locked_until`（RFC3339 UTC），IP 维度限流逻辑不变。
+   - **登录与初始化接口**：`POST /api/v1/auth/login` 只收 `{password}`；`POST /api/v1/setup` 收 `{password,display_name,bootstrap_token}`；`GET /api/v1/auth/me` 返回 `username`/`display_name`/`must_change_password`/`otp_enabled`/`passkey_count`/`last_login_at`/`created_at`；二次因子四个接口（OTP / Passkey / 恢复码）已就位但返回 501 `not_implemented`，密钥与凭证的存储位已预留。
+   - **命令行**：`diting admin reset-password` 不再接受用户名参数（重置系统唯一用户并撤销其会话）；`diting mcp-token create` 去掉 `--user` 参数；`diting setup-token` 的判据改为「系统是否已初始化」。
+   - **前端**：登录页去掉用户名输入框；新增初始化页；个人中心去掉邮箱与角色徽章；导航去掉用户管理入口；`SessionUser` 类型随之调整。
+   - 文档同步更新 README、PRD（2.3 认证与账号体系、5 数据库表结构）、前端说明文档与本次设计文档。
 ### v0.4.0  2026-12-06
 
 补齐 M2 的向量能力：库里有向量列与 HNSW 索引、有可消费的向量队列与回填命令、检索能在纯工程结果上叠加语义召回，并在任何一环不可用时自动降级并显式标记原因。

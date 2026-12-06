@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/audit"
@@ -41,6 +40,7 @@ const (
 	codeInvalidRequest     = "invalid_request"
 	codeInvalidSetupToken  = "invalid_setup_token"
 	codeSetupNotConfigured = "setup_token_not_configured"
+	codeNotInitialized     = "setup_not_configured"
 	codeSetupDone          = "setup_already_completed"
 	codeInvalidCredentials = "invalid_credentials"
 	codeAccountLocked      = "account_locked"
@@ -71,6 +71,11 @@ type Deps struct {
 	Sessions *auth.SessionManager
 	// Audit 是审计记录器。
 	Audit *audit.Recorder
+	// Settings 是系统设置服务（system_settings 通用 KV 表的读写门面）。
+	//
+	// 单用户模式下认证状态（密码哈希、MFA 开关、限流计数等）都存在这张表里，
+	// 因此这里不再是可选依赖：为 nil 时按未初始化处理，仅用于测试容错。
+	Settings *settings.Service
 	// BootstrapToken 返回系统设置里保存的初始化令牌。
 	//
 	// 环境变量 SETUP_TOKEN 未配置时用它在 /setup 校验：serve 首次启动会在还没有
@@ -87,18 +92,14 @@ type Deps struct {
 	// MCP 走独立端点 POST /mcp，不在 REST 前缀内；
 	// 它用 Bearer Token 认证，不依赖会话，因此不受 CSRF 守卫约束。
 	MCPHandler http.Handler
-	// Settings 是系统设置服务（可为 nil）。
-	//
-	// 为 nil 时系统设置接口只读返回环境变量口径，写入操作返回错误。
-	Settings *settings.Service
 	// SyncTrigger 触发一次数据源同步（可为 nil）。
 	//
 	// 运维界面 POST /etl/sources/:name/sync 走它。要求实现是**异步**的：
 	// 函数返回即表示已受理，同步在后台继续（同步可能跑很久，
 	// HTTP 请求不该等它跑完）。互斥由 ETL 侧的 advisory lock 保证。
 	//
-	// actorID 是触发者（管理员），用于写入审计日志；可为 nil。
-	SyncTrigger func(source string, actorID *uuid.UUID) error
+	// actor 是触发者的用户名（单用户模式下即 DiTing），用于写入审计日志；可为空。
+	SyncTrigger func(source string, actor string) error
 	// ExportStore 是合规导出的字段映射模板存储（可为 nil）。
 	//
 	// 为 nil 时导出仍可用（走默认列），只是不能管理模板。
@@ -113,7 +114,7 @@ type server struct {
 
 // NewRouter 构造 gin 路由。
 func NewRouter(deps Deps) *gin.Engine {
-	s := &server{deps: deps, limiter: auth.NewLimiter(deps.Pool)}
+	s := &server{deps: deps, limiter: auth.NewLimiter(deps.Pool, deps.Settings)}
 
 	r := gin.New()
 	r.Use(gin.Recovery())
@@ -127,11 +128,13 @@ func NewRouter(deps Deps) *gin.Engine {
 	v1.POST("/auth/logout", s.handleLogout)
 	v1.GET("/auth/me", s.requireAuth(), s.handleMe)
 
-	users := v1.Group("/users", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin())
-	users.GET("", s.handleListUsers)
-	users.POST("", s.handleCreateUser)
-	users.PATCH("/:id", s.handleUpdateUser)
-	users.POST("/:id/reset-password", s.handleResetUserPassword)
+	// 二次因子登录：路径与设计文档 §8 对齐。
+	// OTP 与恢复码已在下面注册真实实现；Passkey 尚未实现，统一返回 501。
+	v1.POST("/auth/login/passkey/options", s.handleNotImplemented("Passkey 登录"))
+	v1.POST("/auth/login/passkey/verify", s.handleNotImplemented("Passkey 登录"))
+
+	// 单用户模式：用户管理接口整组删除（GET/POST /users、PATCH /users/{id}、
+	// POST /users/{id}/reset-password），破窗改由 `diting admin reset-password` 承担。
 
 	// 个人中心：自助改密。must_change_password 的会话只能调用这一个接口。
 	// 设计文档 §12 列的是 POST /profile/password，§7 的白名单也写 POST；
@@ -203,11 +206,18 @@ const contextKeyCurrentUser = "diting.current_user"
 const contextKeyCurrentSession = "diting.current_session"
 
 // currentUser 是当前请求对应的用户信息。
+//
+// 单用户模式下系统只有一个用户，因此没有 ID 与角色；认证状态从
+// system_settings 的 auth.* 键读出。
 type currentUser struct {
-	ID                 uuid.UUID
-	Username           string
-	Role               string
+	// Username 是系统显示名（默认 DiTing）。
+	Username string
+	// MustChangePassword 表示会话仍处于「必须改密」状态。
 	MustChangePassword bool
+	// OTPEnabled 表示是否启用了 TOTP 二次认证。
+	OTPEnabled bool
+	// PasskeyCount 是已注册的 Passkey 数量。
+	PasskeyCount int
 }
 
 // respondError 输出统一错误体：{"error":{"code":"...","message":"..."}}。
@@ -293,23 +303,37 @@ func (s *server) requireAuth() gin.HandlerFunc {
 			return
 		}
 
-		user, err := s.loadUserCtx(c.Request.Context(), sess.UserID)
+		user, err := s.loadCurrentUser(c.Request.Context())
 		if err != nil {
-			respondError(c, http.StatusUnauthorized, codeUnauthorized, "会话无效或已过期")
-			return
-		}
-		if !user.IsActive {
-			respondError(c, http.StatusUnauthorized, codeUnauthorized, "账号已被禁用")
+			respondError(c, http.StatusInternalServerError, codeInternal, "读取账号状态失败")
 			return
 		}
 
-		c.Set(contextKeyCurrentUser, &currentUser{
-			ID:                 user.ID,
-			Username:           user.Username,
-			Role:               user.Role,
-			MustChangePassword: user.MustChangePassword,
-		})
+		c.Set(contextKeyCurrentUser, user)
 		c.Set(contextKeyCurrentSession, sess.ID)
+		c.Next()
+	}
+}
+
+// handleNotImplemented 是尚未实现的二次认证接口的统一占位。
+//
+// 返回 501 而不是 404：路径是设计文档 §8 约定的最终形态，
+// 用它告诉客户端「接口已规划但尚未开放」，与「路径写错」区分开。
+func (s *server) handleNotImplemented(feature string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		respondError(c, http.StatusNotImplemented, codeNotImplemented, feature+"尚未开放")
+	}
+}
+
+// requireAdmin 是管理员校验中间件。
+//
+// 单用户模式下系统只有一个身份（默认 DiTing），它天然拥有全部管理权限，
+// 因此这里不再按角色判断，只做放行。保留这个中间件是为了让「管理类路由」
+// 与「普通路由」在代码上仍然可区分：将来若引入多用户，改这一处即可。
+//
+// 调用方必须已经把 requireAuth 挂在前面。
+func (s *server) requireAdmin() gin.HandlerFunc {
+	return func(c *gin.Context) {
 		c.Next()
 	}
 }
@@ -338,20 +362,59 @@ func (s *server) mustChangePasswordGuard() gin.HandlerFunc {
 	}
 }
 
-// requireAdmin 只允许 admin 角色访问。
-func (s *server) requireAdmin() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		user := currentUserOf(c)
-		if user == nil {
-			respondError(c, http.StatusUnauthorized, codeUnauthorized, "缺少会话")
-			return
-		}
-		if user.Role != "admin" {
-			respondError(c, http.StatusForbidden, codeForbidden, "需要管理员权限")
-			return
-		}
-		c.Next()
+// defaultUsername 是系统唯一用户的默认显示名。
+const defaultUsername = "DiTing"
+
+// loadCurrentUser 从 system_settings 的 auth.* 键读出当前用户状态。
+//
+// 单用户模式下没有用户表可查：显示名、强制改密标记、MFA 开关与 Passkey 数量
+// 都是 KV 里的键。未配置（值不存在或为 JSON null）时按「未设置」处理：
+// 显示名回落 DiTing，其余为 false / 0。
+func (s *server) loadCurrentUser(ctx context.Context) (*currentUser, error) {
+	user := &currentUser{Username: defaultUsername}
+	if s.deps.Settings == nil {
+		return user, nil
 	}
+
+	username, ok, err := s.deps.Settings.GetString(ctx, settings.KeyAuthUsername)
+	if err != nil {
+		return nil, err
+	}
+	if ok && strings.TrimSpace(username) != "" {
+		user.Username = username
+	}
+
+	mustChange, _, err := s.deps.Settings.GetBool(ctx, settings.KeyAuthMustChangePassword)
+	if err != nil {
+		return nil, err
+	}
+	user.MustChangePassword = mustChange
+
+	otpEnabled, _, err := s.deps.Settings.GetBool(ctx, settings.KeyAuthOTPEnabled)
+	if err != nil {
+		return nil, err
+	}
+	user.OTPEnabled = otpEnabled
+
+	var passkeys []any
+	if _, err := s.deps.Settings.GetJSON(ctx, settings.KeyAuthPasskeys, &passkeys); err != nil {
+		return nil, err
+	}
+	user.PasskeyCount = len(passkeys)
+
+	return user, nil
+}
+
+// currentUsernameOf 取出上下文里的当前用户名。
+//
+// 单用户模式下没有用户 ID，审计只能记用户名；未登录时返回空串，
+// 由审计记录器统一记成 "system"。
+func currentUsernameOf(c *gin.Context) string {
+	user := currentUserOf(c)
+	if user == nil {
+		return ""
+	}
+	return user.Username
 }
 
 // currentUserOf 取出上下文里的当前用户。

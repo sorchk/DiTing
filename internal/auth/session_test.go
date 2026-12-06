@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/auth"
+	"github.com/diting/diting/internal/settings"
 	"github.com/diting/diting/internal/store"
 	"github.com/diting/diting/internal/testsupport"
 )
@@ -25,28 +26,96 @@ func newTestPool(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
-// insertUser 插入一个测试用户并返回其 ID。
-func insertUser(t *testing.T, pool *pgxpool.Pool, username string) uuid.UUID {
+// newTestSettings 建立设置服务实例。
+//
+// 加密密钥固定为 32 字节的测试值：本包只用到非敏感键，密钥内容不影响断言。
+func newTestSettings(t *testing.T, pool *pgxpool.Pool) *settings.Service {
 	t.Helper()
-	ctx := context.Background()
-	id := uuid.New()
-	_, err := pool.Exec(ctx,
-		`INSERT INTO users (id, username, password_hash, role, is_active) VALUES ($1, $2, 'x', 'user', TRUE)`,
-		id, username)
-	if err != nil {
-		t.Fatalf("插入测试用户失败：%v", err)
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i)
 	}
-	return id
+	return settings.New(pool, key)
+}
+
+// TestSession_CreateAndResolve_NoUser 断言会话不再绑定用户。
+//
+// 单用户模式下系统可能还没有初始化（users 表为空），会话照样能建立并解析；
+// 解析出来的会话里没有用户信息，库里的 user_id 列也必须是 NULL。
+//
+// users 表与 sessions.user_id 列会在收尾迁移（0008）里删掉，
+// 所以这里按「对象是否存在」分支断言，不让测试卡住后续迁移。
+func TestSession_CreateAndResolve_NoUser(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := context.Background()
+
+	// 前提：users 表若还在，必须是空的（单用户模式尚未初始化）。
+	// to_regclass 在表不存在时返回 NULL，必须用 COALESCE 兜成空串，否则扫描会失败。
+	var usersTable string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(to_regclass('users')::text, '')`).Scan(&usersTable); err != nil {
+		t.Fatalf("查询 users 表是否存在失败：%v", err)
+	}
+	if usersTable != "" {
+		var users int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM users`).Scan(&users); err != nil {
+			t.Fatalf("统计用户数失败：%v", err)
+		}
+		if users != 0 {
+			t.Fatalf("测试前提不成立：users 表应有 0 行，实际 %d 行", users)
+		}
+	}
+
+	m := auth.NewSessionManager(pool, time.Hour)
+	token, err := m.Create(ctx, "password", "127.0.0.1", "ua")
+	if err != nil {
+		t.Fatalf("Create 返回错误：%v", err)
+	}
+	if token == "" {
+		t.Fatal("Create 应返回非空 token")
+	}
+
+	sess, err := m.Resolve(ctx, token)
+	if err != nil {
+		t.Fatalf("Resolve 返回错误：%v", err)
+	}
+	if sess.AuthLevel != "password" {
+		t.Errorf("auth_level = %q，期望 %q", sess.AuthLevel, "password")
+	}
+	if sess.ID == uuid.Nil {
+		t.Error("会话 ID 不应为空")
+	}
+	if !sess.ExpiresAt.After(time.Now()) {
+		t.Errorf("会话过期时间 = %s，应晚于当前时间", sess.ExpiresAt)
+	}
+
+	// 会话行不得绑定用户：user_id 列还在时它必须是 NULL，列已删掉则天然不绑定。
+	var hasUserID bool
+	if err := pool.QueryRow(ctx,
+		`SELECT EXISTS (
+		     SELECT 1 FROM information_schema.columns
+		      WHERE table_schema = current_schema() AND table_name = 'sessions' AND column_name = 'user_id'
+		 )`).Scan(&hasUserID); err != nil {
+		t.Fatalf("查询 sessions.user_id 列是否存在失败：%v", err)
+	}
+	if hasUserID {
+		var bound bool
+		if err := pool.QueryRow(ctx,
+			`SELECT user_id IS NOT NULL FROM sessions WHERE id = $1`, sess.ID).Scan(&bound); err != nil {
+			t.Fatalf("查询会话的 user_id 失败：%v", err)
+		}
+		if bound {
+			t.Error("会话不应绑定用户，sessions.user_id 应为 NULL")
+		}
+	}
 }
 
 // TestSessionManager_CreateAndResolve 断言会话创建后可被解析，且信息一致。
 func TestSessionManager_CreateAndResolve(t *testing.T) {
 	pool := newTestPool(t)
 	ctx := context.Background()
-	userID := insertUser(t, pool, "alice")
 
 	m := auth.NewSessionManager(pool, time.Hour)
-	token, err := m.Create(ctx, userID, "password", "192.0.2.10", "test-agent")
+	token, err := m.Create(ctx, "password", "192.0.2.10", "test-agent")
 	if err != nil {
 		t.Fatalf("Create 返回错误：%v", err)
 	}
@@ -67,9 +136,6 @@ func TestSessionManager_CreateAndResolve(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve 返回错误：%v", err)
 	}
-	if sess.UserID != userID {
-		t.Errorf("会话用户 = %s，期望 %s", sess.UserID, userID)
-	}
 	if sess.AuthLevel != "password" {
 		t.Errorf("auth_level = %q，期望 %q", sess.AuthLevel, "password")
 	}
@@ -85,16 +151,15 @@ func TestSessionManager_CreateAndResolve(t *testing.T) {
 func TestSessionManager_StoresSHA256Hash(t *testing.T) {
 	pool := newTestPool(t)
 	ctx := context.Background()
-	userID := insertUser(t, pool, "bob")
 
 	m := auth.NewSessionManager(pool, time.Hour)
-	token, err := m.Create(ctx, userID, "password", "192.0.2.11", "ua")
+	token, err := m.Create(ctx, "password", "192.0.2.11", "ua")
 	if err != nil {
 		t.Fatalf("Create 返回错误：%v", err)
 	}
 
 	var stored string
-	if err := pool.QueryRow(ctx, `SELECT token_hash FROM sessions WHERE user_id = $1`, userID).Scan(&stored); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT token_hash FROM sessions LIMIT 1`).Scan(&stored); err != nil {
 		t.Fatalf("查询 token_hash 失败：%v", err)
 	}
 	if stored == token {
@@ -130,11 +195,10 @@ func TestSessionManager_ResolveEmptyTokenSkipsDB(t *testing.T) {
 func TestSessionManager_ResolveExpiredFails(t *testing.T) {
 	pool := newTestPool(t)
 	ctx := context.Background()
-	userID := insertUser(t, pool, "carol")
 
 	// TTL 为负：创建出来就是过期的会话。
 	m := auth.NewSessionManager(pool, -time.Minute)
-	token, err := m.Create(ctx, userID, "password", "192.0.2.12", "ua")
+	token, err := m.Create(ctx, "password", "192.0.2.12", "ua")
 	if err != nil {
 		t.Fatalf("Create 返回错误：%v", err)
 	}
@@ -147,10 +211,9 @@ func TestSessionManager_ResolveExpiredFails(t *testing.T) {
 func TestSessionManager_Revoke(t *testing.T) {
 	pool := newTestPool(t)
 	ctx := context.Background()
-	userID := insertUser(t, pool, "dave")
 
 	m := auth.NewSessionManager(pool, time.Hour)
-	token, err := m.Create(ctx, userID, "password", "192.0.2.13", "ua")
+	token, err := m.Create(ctx, "password", "192.0.2.13", "ua")
 	if err != nil {
 		t.Fatalf("Create 返回错误：%v", err)
 	}
@@ -166,28 +229,58 @@ func TestSessionManager_Revoke(t *testing.T) {
 	}
 }
 
-// TestSessionManager_RevokeAllForUser 断言可一次性撤销某用户的全部会话。
-func TestSessionManager_RevokeAllForUser(t *testing.T) {
+// TestSessionManager_RevokeAll 断言可一次性撤销全部会话。
+func TestSessionManager_RevokeAll(t *testing.T) {
 	pool := newTestPool(t)
 	ctx := context.Background()
-	userID := insertUser(t, pool, "erin")
 
 	m := auth.NewSessionManager(pool, time.Hour)
 	tokens := make([]string, 0, 3)
 	for i := 0; i < 3; i++ {
-		token, err := m.Create(ctx, userID, "password", "192.0.2.14", "ua")
+		token, err := m.Create(ctx, "password", "192.0.2.14", "ua")
 		if err != nil {
 			t.Fatalf("Create 返回错误：%v", err)
 		}
 		tokens = append(tokens, token)
 	}
-	if err := m.RevokeAllForUser(ctx, userID); err != nil {
-		t.Fatalf("RevokeAllForUser 返回错误：%v", err)
+	if err := m.RevokeAll(ctx); err != nil {
+		t.Fatalf("RevokeAll 返回错误：%v", err)
 	}
 	for i, token := range tokens {
 		if _, err := m.Resolve(ctx, token); err == nil {
 			t.Errorf("第 %d 个会话撤销后不应再解析成功", i+1)
 		}
+	}
+}
+
+// TestSession_RevokeAllExcept 断言可撤销除指定会话外的全部会话。
+func TestSession_RevokeAllExcept(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := context.Background()
+
+	m := auth.NewSessionManager(pool, time.Hour)
+	keepToken, err := m.Create(ctx, "password", "192.0.2.15", "ua")
+	if err != nil {
+		t.Fatalf("Create 返回错误：%v", err)
+	}
+	otherToken, err := m.Create(ctx, "password", "192.0.2.16", "ua")
+	if err != nil {
+		t.Fatalf("Create 返回错误：%v", err)
+	}
+	keep, err := m.Resolve(ctx, keepToken)
+	if err != nil {
+		t.Fatalf("Resolve 返回错误：%v", err)
+	}
+
+	if err := m.RevokeAllExcept(ctx, keep.ID); err != nil {
+		t.Fatalf("RevokeAllExcept 返回错误：%v", err)
+	}
+
+	if _, err := m.Resolve(ctx, keepToken); err != nil {
+		t.Errorf("保留的会话不应被撤销：%v", err)
+	}
+	if _, err := m.Resolve(ctx, otherToken); err == nil {
+		t.Error("其余会话应被撤销")
 	}
 }
 

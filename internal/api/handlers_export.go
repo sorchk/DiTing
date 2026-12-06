@@ -186,8 +186,8 @@ func (s *server) handleExport(c *gin.Context) {
 
 	// 导出是敏感操作：谁导了什么、导了多少行，必须可查。
 	s.writeAudit(c, audit.Event{
-		UserID: actorIDOf(c),
-		Action: audit.ActionExportRun,
+		Username: currentUsernameOf(c),
+		Action:   audit.ActionExportRun,
 		Detail: map[string]any{
 			"format":  format,
 			"rows":    count,
@@ -349,7 +349,7 @@ func (s *server) handleCreateExportTemplate(c *gin.Context) {
 		return
 	}
 
-	tpl, err := store.Create(c.Request.Context(), req.Name, req.Format, req.Columns, actorIDOf(c))
+	tpl, err := store.Create(c.Request.Context(), req.Name, req.Format, req.Columns)
 	if errors.Is(err, export.ErrTemplateNameTaken) {
 		respondError(c, http.StatusConflict, codeInvalidRequest, "模板名称已存在")
 		return
@@ -360,8 +360,8 @@ func (s *server) handleCreateExportTemplate(c *gin.Context) {
 	}
 
 	s.writeAudit(c, audit.Event{
-		UserID: actorIDOf(c),
-		Action: audit.ActionExportTemplate,
+		Username: currentUsernameOf(c),
+		Action:   audit.ActionExportTemplate,
 		Detail: map[string]any{
 			"op":      "create",
 			"id":      tpl.ID.String(),
@@ -396,8 +396,8 @@ func (s *server) handleDeleteExportTemplate(c *gin.Context) {
 	}
 
 	s.writeAudit(c, audit.Event{
-		UserID: actorIDOf(c),
-		Action: audit.ActionExportTemplate,
+		Username: currentUsernameOf(c),
+		Action:   audit.ActionExportTemplate,
 		Detail: map[string]any{
 			"op": "delete",
 			"id": id.String(),

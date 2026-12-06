@@ -207,7 +207,7 @@ func (h *Handler) writeInitialize(w http.ResponseWriter, req Request) {
 	}
 	version := h.Deps.ServerVersion
 	if version == "" {
-		version = "0.4.0"
+		version = "0.6.0"
 	}
 
 	w.Header().Set(HeaderSessionID, sid)

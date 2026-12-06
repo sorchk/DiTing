@@ -34,6 +34,7 @@ import (
 	"github.com/diting/diting/internal/etl"
 	"github.com/diting/diting/internal/mcp"
 	"github.com/diting/diting/internal/search"
+	"github.com/diting/diting/internal/settings"
 	"github.com/diting/diting/internal/version"
 )
 
@@ -120,6 +121,12 @@ func newSmokeEnv(t *testing.T) *env {
 	pool := testsupportPool(t)
 	cfg := testCfg()
 
+	// 单用户模式：认证状态存在 system_settings，路由必须拿到 Settings 服务。
+	settingsSvc := settings.New(pool, []byte(testEncKey))
+	if err := settingsSvc.EnsureCatalog(t.Context()); err != nil {
+		t.Fatalf("初始化设置元数据失败：%v", err)
+	}
+
 	gin.SetMode(gin.TestMode)
 	recorder := audit.New(pool)
 	mcpHandler := mcp.NewHandler(mcp.Deps{
@@ -139,6 +146,7 @@ func newSmokeEnv(t *testing.T) *env {
 			Cfg:        cfg,
 			Sessions:   auth.NewSessionManager(pool, cfg.SessionTTL),
 			Audit:      recorder,
+			Settings:   settingsSvc,
 			MCPHandler: mcpHandler,
 		}),
 	}
@@ -162,28 +170,19 @@ func ingestSmokeRecord(t *testing.T, pool *pgxpool.Pool) {
 // createSmokeMCPToken 直接向 mcp_tokens 表写入一个 MCP 令牌。
 //
 // 库里只存令牌的 SHA-256 摘要（与生产口径一致），明文只在调用方手里。
-func createSmokeMCPToken(t *testing.T, pool *pgxpool.Pool, createdBy string) {
+// 单用户模式下令牌没有归属用户，因此不再写 created_by。
+func createSmokeMCPToken(t *testing.T, pool *pgxpool.Pool) bool {
 	t.Helper()
 
 	sum := sha256.Sum256([]byte(smokeToken))
 	hash := hex.EncodeToString(sum[:])
 	const q = `
-		INSERT INTO mcp_tokens (name, token_prefix, token_hash, created_by)
-		VALUES ($1, $2, $3, $4)`
-	if _, err := pool.Exec(t.Context(), q, "冒烟令牌", smokeToken[:6], hash, createdBy); err != nil {
+		INSERT INTO mcp_tokens (name, token_prefix, token_hash)
+		VALUES ($1, $2, $3)`
+	if _, err := pool.Exec(t.Context(), q, "冒烟令牌", smokeToken[:6], hash); err != nil {
 		t.Fatalf("创建 MCP 令牌失败：%v", err)
 	}
-}
-
-// userIDByName 查用户 ID。
-func userIDByName(t *testing.T, pool *pgxpool.Pool, username string) string {
-	t.Helper()
-
-	var id string
-	if err := pool.QueryRow(t.Context(), `SELECT id::text FROM users WHERE username = $1`, username).Scan(&id); err != nil {
-		t.Fatalf("查询用户 %s 失败：%v", username, err)
-	}
-	return id
+	return true
 }
 
 // TestEndToEnd_SearchThroughRESTAndMCP 是 M1 后端的端到端冒烟测试。
@@ -228,7 +227,7 @@ func TestEndToEnd_SearchThroughRESTAndMCP(t *testing.T) {
 	}
 
 	// 6) 创建 MCP 令牌，用 Bearer 调 tools/call → 同样命中，且 _meta 含降级信号。
-	createSmokeMCPToken(t, e.pool, userIDByName(t, e.pool, "admin"))
+	createSmokeMCPToken(t, e.pool)
 
 	body := map[string]any{
 		"jsonrpc": "2.0",
@@ -358,7 +357,7 @@ func TestEndToEnd_MCPLegacyHandshake(t *testing.T) {
 	e := newSmokeEnv(t)
 	ingestSmokeRecord(t, e.pool)
 	_ = e.setupAdmin(t)
-	createSmokeMCPToken(t, e.pool, userIDByName(t, e.pool, "admin"))
+	createSmokeMCPToken(t, e.pool)
 
 	// 1) initialize：不带 Mcp-Method / MCP-Protocol-Version 头。
 	initBody := map[string]any{

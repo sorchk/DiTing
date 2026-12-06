@@ -3,7 +3,7 @@
 - 日期：2026-12-05
 - 状态：待评审（已过两轮 builder check 与一次表名确认，修正记录见 §14）
 - 取代：`docs/superpowers/specs/2026-12-04-diting-design.md` 中与多用户相关的部分（§6.1、§6.8、§7、§9、§12 及附录 A 的同步项）
-- 影响版本：v0.4.0（次版本号：整模块重构）
+- 影响版本：**v0.5.0**（次版本号：整模块重构；原定 v0.4.0，因与 M2 向量能力合并发布而顺延，见 §15）
 - **承载 KV 语义的表：`system_settings`（沿用现有表，原地扩列，不新建表、不搬数据）**
 
 ---
@@ -158,7 +158,7 @@ CREATE INDEX IF NOT EXISTS idx_system_settings_group
 
 ### 5.2 键位清单（catalog）
 
-迁移脚本会用 `INSERT ... ON CONFLICT (key) DO NOTHING` 播种下列元数据（**只写元数据，`value` 留 JSON null**）。代码侧另有一份 `internal/settings/catalog.go` 声明同样的键名常量（键名、类型、是否敏感），供代码引用；两处必须一致，改动时同步。**`auth.user_handle` 是本轮新增键（见 §5.3）。**
+**键位元数据的唯一来源是代码侧**：`internal/settings/catalog.go` 声明全部键名常量与元数据（名称、说明、类型、是否敏感、是否只读、排序），服务启动时 `settings.EnsureCatalog(ctx)` 把这份目录同步进 `system_settings` 表——已存在的键只更新元数据列，**绝不覆盖 `value`**；缺失的键补一条 `value` 为 JSON null 的记录。**迁移 SQL 不再播种元数据**，避免「SQL 与 Go 两份目录」长期漂移（实施过程中的偏离，见 §14 第 21 条）。下表即 catalog 的内容。**`auth.user_handle` 是本轮新增键（见 §5.3）。**
 
 #### 分组 `auth`（只读）
 
@@ -243,9 +243,9 @@ CREATE INDEX IF NOT EXISTS idx_system_settings_group
 | `user_passkeys` | **删除**。数据迁入 `system_settings` 的 `auth.passkeys`（JSON 数组） |
 | `user_recovery_codes` | **删除**。数据迁入 `system_settings` 的 `auth.recovery_codes`（JSON 数组） |
 | `system_settings` | **保留并扩列**。新增 `name` / `value_type` / `default_value` / `description` / `group_name` / `is_readonly` / `sort_order` 七列；删除 `updated_by`（外键指向即将删除的 `users`）；`key` / `value` / `is_secret` / `updated_at` 四列不动 |
-| `sessions` | 删列 `user_id`；其余字段（`token_hash` / `auth_level` / `ip` / `user_agent` / 过期与撤销时间）不变。`auth_level` 取值收敛为 `password` / `password+otp` / `password+passkey` / `passkey` / `recovery` |
-| `auth_challenges` | 删列 `user_id`；`kind` 取值不变（`login_otp` / `login_passkey` / `login_recovery` / `passkey_register` / `passkey_delete` / `passkey_reauth`） |
-| `audit_logs` | 删列 `user_id`，新增 `username TEXT NOT NULL DEFAULT 'DiTing'`（系统触发的事件记 `'system'`）；`action` / `detail` / `ip` / `created_at` 不变，索引 `idx_audit_logs_user_time` 改为 `idx_audit_logs_username_time` |
+| `sessions` | **保留 `user_id` 列但摘掉外键约束**（实施偏离，见 §5.5 第 7 步与 §14 第 23 条）：历史迁移 `0001_auth.sql:46` 在该列上建了部分索引 `idx_sessions_user`，已发布的迁移不可修改，删列会让重放 0001 失败。列恒为 NULL。其余字段（`token_hash` / `auth_level` / `ip` / `user_agent` / 过期与撤销时间）不变。`auth_level` 取值收敛为 `password` / `password+otp` / `password+passkey` / `passkey` / `recovery` |
+| `auth_challenges` | 删列 `user_id`（无索引依赖，可安全删除）；`kind` 取值不变（`login_otp` / `login_passkey` / `login_recovery` / `passkey_register` / `passkey_delete` / `passkey_reauth`） |
+| `audit_logs` | **保留 `user_id` 列但摘掉外键约束**（同上，`0001_auth.sql:108` 的 `idx_audit_logs_user_time` 建在该列上），同时新增 `username TEXT NOT NULL DEFAULT 'DiTing'`（系统触发的事件记 `'system'`）；`action` / `detail` / `ip` / `created_at` 不变，索引 `idx_audit_logs_user_time` 保留，另建 `idx_audit_logs_username_time` |
 | `mcp_tokens` | 删列 `created_by`（`UUID NOT NULL REFERENCES users(id)`，单用户下令牌天然属于本机） |
 | `export_templates` | 删列 `created_by`（`UUID REFERENCES users(id) ON DELETE SET NULL`） |
 
@@ -253,9 +253,18 @@ CREATE INDEX IF NOT EXISTS idx_system_settings_group
 
 ### 5.5 迁移文件
 
-新增迁移 `internal/store/migrations/0006_single_user_settings.sql`，与 `docs/db/2026-12-05-v0.4.0-single-user-settings.sql` 内容一致。迁移器（`internal/store/migrate.go:99-111`）按版本升序逐个执行，每个迁移在独立事务中完成（`applyMigration`，`migrate.go:204-224`），因此下面所有步骤天然是一个事务。
+**拆成两个迁移文件**（实施时的偏离，见 §14 第 21、22 条）：
 
-**执行顺序**
+| 迁移 | 对应升级脚本 | 职责 |
+| --- | --- | --- |
+| `internal/store/migrations/0007_single_user_settings.sql` | `docs/db/2026-12-05-v0.4.0-single-user-settings.sql` | 扩列 + 回填既有行元数据 + 搬迁 `users` / `user_passkeys` / `user_recovery_codes` 到 `auth.*` 键 + `audit_logs` 加 `username` 列并回填 |
+| `internal/store/migrations/0008_drop_users.sql` | `docs/db/2026-12-05-v0.4.0-drop-users.sql` | 删掉指向用户表的外键列与外键约束 + 删除三张用户表 |
+
+编号说明：本分支原计划的 0006 与另一分支（`feat/m1-backend`）的 `0006_search_covering_indexes.sql` 撞号，迁移版本号取「文件名去掉 `.sql`」，同号不同名不冲突，但为了避免执行顺序上的歧义，本分支顺延为 0007 / 0008。
+
+迁移器（`internal/store/migrate.go:99-111`）按版本升序逐个执行，每个迁移在独立事务中完成（`applyMigration`，`migrate.go:204-224`），因此下面所有步骤天然是一个事务。
+
+**执行顺序（0007）**
 
 1. **扩列 + 索引**（全部幂等）：
    ```sql
@@ -288,8 +297,10 @@ CREATE INDEX IF NOT EXISTS idx_system_settings_group
            ELSE 'json' END
    WHERE name = '';
    ```
-   `name` 先用 key 占位，正式名称由第 3 步的播种 `DO UPDATE` 覆盖。
-3. **播种 catalog 元数据**：`INSERT INTO system_settings (key, name, value, value_type, default_value, description, group_name, is_secret, is_readonly, sort_order) VALUES (...) ON CONFLICT (key) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description, value_type = EXCLUDED.value_type, default_value = EXCLUDED.default_value, group_name = EXCLUDED.group_name, is_secret = EXCLUDED.is_secret, is_readonly = EXCLUDED.is_readonly, sort_order = EXCLUDED.sort_order`。**注意：`DO UPDATE` 只更新元数据列，绝不碰 `value`**——避免覆盖既有真实值；`value` 一律写 JSON null（`'null'::jsonb`）。
+   `name` 先用 key 占位，正式名称由 `settings.EnsureCatalog` 在启动时覆盖（见 §5.2）。
+3. **播种 catalog 元数据**：**本步骤取消**——元数据改由 `internal/settings/catalog.go` + `settings.EnsureCatalog` 在服务启动时同步（§5.2、§14 第 21 条）。迁移 SQL 不再插入 catalog 行。
+
+（历史版本此处是一段 `INSERT ... ON CONFLICT (key) DO UPDATE` 的播种 SQL，只更新元数据列、绝不碰 `value`；实施时按 §5.2 改为由代码侧目录统一负责，迁移里不再重复。）
 4. **搬迁 `users`（非敏感列，SQL 可做）**：取「第一个 admin」——`SELECT ... FROM users WHERE role = 'admin' AND is_active ORDER BY created_at LIMIT 1`；若一个 admin 都没有，退化为 `ORDER BY created_at LIMIT 1` 的最早用户（保证不丢凭据）。逐项写入对应 `auth.*` 键（`value` 列是 JSONB，用 `to_jsonb(...)` 包一层）：
    - `display_name`（为空时用 `username`）→ `auth.username`
    - `password_hash` → `auth.password_hash`（**明文复制**，见 §5.1 说明）
@@ -306,38 +317,48 @@ CREATE INDEX IF NOT EXISTS idx_system_settings_group
 5. **搬迁 `user_passkeys` / `user_recovery_codes`（JSON 聚合，SQL 可做）**：
    - `auth.passkeys` = `jsonb_agg(jsonb_build_object('id', p.id::text, 'credential_id', encode(p.credential_id,'base64'), 'user_handle', encode(p.user_handle,'base64'), 'public_key', encode(p.public_key,'base64'), 'algorithm', p.algorithm, 'aaguid', p.aaguid, 'sign_count', p.sign_count, 'transports', to_jsonb(p.transports), 'name', p.name, 'created_at', p.created_at::text, 'last_used_at', p.last_used_at::text))`，空集合写 `'[]'::jsonb`。
    - `auth.recovery_codes` = `jsonb_agg(jsonb_build_object('code_hash', code_hash, 'created_at', created_at::text, 'used_at', used_at::text))`，空集合写 `'[]'::jsonb`。
-6. **改 `audit_logs`**：先 `ADD COLUMN IF NOT EXISTS username TEXT NOT NULL DEFAULT 'DiTing'`，再 `UPDATE audit_logs a SET username = COALESCE(u.username, 'DiTing') FROM users u WHERE u.id = a.user_id`（在删 `users` 之前回填），最后 `DROP COLUMN IF EXISTS user_id`，再建 `CREATE INDEX IF NOT EXISTS idx_audit_logs_username_time ON audit_logs(username, created_at DESC)`。旧的 `idx_audit_logs_user_time` 随列删除自动消失。
-7. **删列**（顺序无关，但要在删表之前）：
+6. **改 `audit_logs`**：先 `ADD COLUMN IF NOT EXISTS username TEXT NOT NULL DEFAULT 'DiTing'`，再 `UPDATE audit_logs SET username = 'system' WHERE user_id IS NULL`（系统触发的行），再 `UPDATE audit_logs a SET username = COALESCE(u.username, 'DiTing') FROM users u WHERE u.id = a.user_id`（在删 `users` 之前回填），最后建 `CREATE INDEX IF NOT EXISTS idx_audit_logs_username_time ON audit_logs(username, created_at DESC)`。
+7. **删列 / 删表（放在 0008 收尾迁移里做）**：
+   删四列（这几列没有任何索引依赖，可安全删除）：
    ```sql
-   ALTER TABLE sessions         DROP COLUMN IF EXISTS user_id;
    ALTER TABLE auth_challenges  DROP COLUMN IF EXISTS user_id;
    ALTER TABLE mcp_tokens       DROP COLUMN IF EXISTS created_by;
    ALTER TABLE export_templates DROP COLUMN IF EXISTS created_by;
    ALTER TABLE system_settings  DROP COLUMN IF EXISTS updated_by;
    ```
-   `idx_sessions_user` 随 `sessions.user_id` 删除自动消失（部分索引）。
-8. **删表**（放最后）：
+   摘两个外键约束（**列保留**，见下方说明）：
+   ```sql
+   ALTER TABLE sessions  DROP CONSTRAINT IF EXISTS sessions_user_id_fkey;
+   ALTER TABLE audit_logs DROP CONSTRAINT IF EXISTS audit_logs_user_id_fkey;
+   ```
+   删三张表（放最后）：
    ```sql
    DROP TABLE IF EXISTS user_passkeys;
    DROP TABLE IF EXISTS user_recovery_codes;
    DROP TABLE IF EXISTS users;
    ```
 
-**对旧表存在性的处理**：第 4–6 步涉及 `users` / `user_passkeys` / `user_recovery_codes`。这些表在跑完 0001/0003 之后总是存在，但迁移脚本仍要用 `to_regclass('public.xxx') IS NULL` 做守卫，以便手工执行 `docs/db/` 脚本、或只跑部分迁移的库里不出错。守卫写法：
+> **`sessions.user_id` 与 `audit_logs.user_id` 两列保留不删**（实施时的偏离，见 §14 第 23 条）：历史迁移 `0001_auth.sql:46` 与 `:108` 分别在这两列上建了 `idx_sessions_user`、`idx_audit_logs_user_time` 索引，而已发布的迁移**不可修改**（迁移器按校验和校验，`migrate.go:99-111`）。若 0008 删掉这两列，docs/db 升级脚本被 DBA 手工执行后再跑 `diting migrate` 时，重放 0001 会因「列不存在」报 `column "user_id" does not exist`。因此本轮只摘掉这两个外键约束，两列保留（单用户模式下恒为 NULL），等将来重写 0001 基线时再一并删除。
+
+> **0008 的破坏性语句必须限定 schema**：迁移执行时连接的 `search_path` 可能是 `"<测试 schema>, public"`，裸表名的 `DROP TABLE IF EXISTS users` 在目标 schema 没有该表时会**沿 search_path 落到 public**，误伤真实应用库。因此 0008 用一个 `DO $$` 块，先从 `pg_class`/`pg_namespace` 反查「当前 search_path 下第一个含 `system_settings` 表的 schema」作为目标，再用 `EXECUTE format('... %I ...', v_schema)` 执行所有删列/删表语句；查不到目标 schema 时 `RAISE NOTICE` 后直接返回。
+
+**对旧表存在性的处理**：第 4–6 步涉及 `users` / `user_passkeys` / `user_recovery_codes`。这些表在跑完 0001/0003 之后总是存在，但迁移脚本仍要用 `to_regclass('users') IS NULL` 做守卫，以便手工执行 `docs/db/` 脚本、或只跑部分迁移的库里不出错。守卫写法：
 
 ```sql
 DO $$
 BEGIN
-   IF to_regclass('public.users') IS NULL THEN
+   IF to_regclass('users') IS NULL THEN
       RETURN;
    END IF;
    ...搬迁语句...
 END $$;
 ```
 
-**幂等性**：重复执行时第 4–6 步的 `ON CONFLICT DO UPDATE` 覆盖为同值，第 7–8 步 `IF EXISTS` 保护，播种只更新元数据列（不改 `value`）——整体可重复执行。
+> 守卫里用**不带 schema 前缀**的 `to_regclass('users')`：迁移执行时的 `search_path` 指向目标库（测试库是 `"<测试 schema>, public"`），带 `public.` 前缀反而会固定指向真实应用库。同时迁移正文里不允许出现 `public.` 限定名（`internal/store/migrate_test.go` 的 `TestMigration_NoPublicQualifiedNames` 会守住这条）。
 
-**回滚**：`docs/db/2026-12-05-v0.4.0-single-user-settings-rollback.sql`——重建 `users` 表（用 `0001_auth.sql:15-32` 的原始 DDL）、把 `system_settings` 的 `auth.*` 键写回单行用户、把 `auth.passkeys` / `auth.recovery_codes` 从 JSON 还原成行。**限制：回滚只能还原一个用户**，多用户数据在迁移时已被丢弃。
+**幂等性**：重复执行时第 4–6 步的 `ON CONFLICT DO UPDATE` 覆盖为同值，0008 的 `IF EXISTS` 保护，元数据由 `EnsureCatalog` 只更新元数据列（不改 `value`）——整体可重复执行。
+
+**回滚**：`docs/db/2026-12-05-v0.4.0-single-user-settings-rollback.sql`——重建 `users` 表（用 `0001_auth.sql:15-32` 的原始 DDL）、把 `system_settings` 的 `auth.*` 键写回单行用户、把 `auth.passkeys` / `auth.recovery_codes` 从 JSON 还原成行、加回被删的四个外键列与两个外键约束、删掉 v0.4.0 引入的 KV 元数据列与 `audit_logs.username`。**限制：回滚只能还原一个用户**，多用户数据在迁移时已被丢弃。脚本可重复执行（约束用 `pg_constraint` 判断后再加）。
 
 ---
 
@@ -437,7 +458,7 @@ func (s *Service) Delete(ctx context.Context, key string) error
 - `diting admin reset-password <用户名> [--allow-remote]` → `diting admin reset-password [--allow-remote]`：不再接受用户名参数（单用户），改为重置 `system_settings` 的 `auth.password_hash`；仍置 `auth.must_change_password = true`、清零失败计数与锁定、撤销全部会话与**全部未消费的 challenge**（`cmd/diting/admin.go:174` 原为 `WHERE user_id = $1`，删列后改为无条件 `WHERE consumed_at IS NULL`）、写审计 `auth.password_reset_cli`。
 - `diting setup-token [--generate]`：**表与键名都不变**（`auth.setup_token` 本来就在 `system_settings` 里），只需把 `svc.Set(ctx, settings.KeySetupToken, raw, true, nil)`（`cmd/diting/admin.go:303`）改成新签名 `svc.Set(ctx, settings.KeySetupToken, raw, true)`，命令行为不变。
 - `diting mcp-token`：`resolveTokenOwner`（`cmd/diting/cmdtoken.go:225`）删除（`created_by` 列已删），创建令牌时不再解析归属用户。
-- `serve.go`：`bootstrapSetupToken`（`cmd/diting/serve.go:169`）的「是否已初始化」判据从 `SELECT count(*) FROM users` 改为「`system_settings` 里 `auth.password_hash` 是否存在且值非 JSON null」；`appVersion`（`serve.go:32`）同步为 `v0.4.0`。
+- `serve.go`：`bootstrapSetupToken`（`cmd/diting/serve.go:169`）的「是否已初始化」判据从 `SELECT count(*) FROM users` 改为「`system_settings` 里 `auth.password_hash` 是否存在且值非 JSON null」；`appVersion`（`serve.go:32`）同步为 `v0.5.0`。
 
 ### 6.5 审计
 
@@ -503,12 +524,13 @@ func (s *Service) Delete(ctx context.Context, key string) error
 | 认证 | `POST /auth/logout`、`GET /auth/me` | 已实现 | `GET /auth/me` 返回体见 §6.3 |
 | 个人中心 | `POST/PATCH /profile/password` | 已实现 | 改为读写 `system_settings` |
 | 个人中心 | `GET /profile`、`POST /profile/otp/setup`、`/profile/otp/confirm`、`/profile/otp/disable`、`GET/POST /profile/passkeys`、`POST /profile/passkeys/options`、`POST /profile/passkeys/verify`、`DELETE /profile/passkeys/{id}`、`POST /profile/recovery-codes` | 本轮（骨架） | 未实现时返回 `501` |
-| 系统设置 | `GET /settings`、`PUT /settings`、`POST /settings/test` | 本轮 | `GET /settings` 按 `group_name` 返回 `system_settings` 的元数据与值（敏感项只回显 configured + hint）；`PUT /settings` 批量写入可编辑键；`/settings/test` 做连通性测试 |
-| MCP 令牌 | `GET /mcp-tokens`、`POST /mcp-tokens`、`DELETE /mcp-tokens/{id}` | 后续 | 后端目前只有 `internal/mcp/tokens.go` 的底层能力，无 HTTP 端点 |
+| 系统设置 | `GET /settings` | 本轮（已实现） | 按分组返回 `system_settings` 的元数据与值（敏感项只回显 `configured` + `hint`），字段全 snake_case |
+| 系统设置 | `PATCH /settings`、`POST /settings/test` | 本轮（已实现，与 M2 合并） | 按 key 更新（`null` 表示清除该项、回到环境变量口径）/ embedding 与 rerank 连通性测试 |
+| MCP 令牌 | `GET /mcp-tokens`、`POST /mcp-tokens`、`POST /mcp-tokens/{id}/revoke` | 已实现（与 M1.5 合并） | 单用户模式下去掉 `created_by` 外键列，审计以 `username` 标识操作者 |
 | 检索 | `POST /vulnerabilities/search` | 已实现 | 与 MCP 工具共用 service |
-| 导出 | `POST /export`、`GET/POST /export/templates`、`DELETE /export/templates/{id}` | 后续 | M3 |
-| 运维 | `GET /etl/sources`、`POST /etl/sources/{name}/sync`、`GET /etl/backfill`、`GET /healthz` | 后续 | M2 |
-| 审计 | `GET /audit-logs` | 后续 | 目前**没有后端实现**（前端 `web/app/(app)/admin/audit/page.tsx` 是占位页）；本轮只把 `audit_logs.username` 列改好 |
+| 导出 | `POST /export`、`GET/POST /export/templates`、`DELETE /export/templates/{id}` | 已实现（与 M3 合并） | 模板不再记录 `created_by` 外键 |
+| 运维 | `GET /etl/sources`、`POST /etl/sources/{name}/sync`、`GET /etl/backfill`、`GET /healthz` | 已实现（与 M2/M3 合并） | 触发同步的操作者从 `actorID *uuid.UUID` 改为 `actor string`（用户名） |
+| 审计 | `GET /audit-logs` | 已实现（与 M3 合并） | 查询参数由 `user_id`（uuid）改为 `username`；SQL 去掉 `LEFT JOIN users`，直接读 `audit_logs.username` |
 
 **删除**：`GET/POST /users`、`PATCH /users/{id}`、`POST /users/{id}/reset-password` 整组删除。
 
@@ -519,31 +541,33 @@ func (s *Service) Delete(ctx context.Context, key string) error
   "items": [
     {
       "key": "embedding.base_url",
-      "name": "Embedding 服务地址",
+      "label": "向量服务地址",
       "description": "OpenAI 兼容的 Embedding 接口地址",
       "group": "embedding",
-      "value_type": "string",
+      "type": "string",
+      "read_only": false,
       "value": "https://api.example.com/v1",
-      "default_value": "",
-      "is_secret": false,
-      "is_readonly": false,
-      "sort_order": 10
+      "source": "database"
     },
     {
       "key": "embedding.api_key",
-      "name": "Embedding API Key",
+      "label": "向量服务令牌",
       "group": "embedding",
-      "value_type": "string",
-      "value": "",
-      "is_secret": true,
+      "type": "secret",
+      "read_only": false,
       "configured": true,
       "hint": "…ab12",
-      "is_readonly": false,
-      "sort_order": 20
+      "source": "database"
     }
   ]
 }
 ```
+
+> **合并后的口径（2026-12-06）**：设置接口与 M1.5 的设置管理页面合并，最终采用「界面词表 + 库列词表」双层设计——
+> `type` 是界面词表（`string` / `secret` / `int` / `duration` / `bool` / `json`），决定控件与校验；
+> `value_type` 是库列词表（`string` / `number` / `bool` / `json`），受 `system_settings.value_type` 的 CHECK 约束；
+> 由 `valueTypeOf(uiType)` 固定映射（`int` → `number`、`bool` → `bool`、`json` → `json`、其余 → `string`）。
+> 目录（`internal/settings/catalog.go`）是唯一来源：`auth` 组的敏感项（`auth.password_hash`、`auth.setup_token` 等）只进内部目录、不进设置页。
 
 ---
 
@@ -572,7 +596,7 @@ WebAuthn 仍直接用浏览器原生 `navigator.credentials`（`create` / `get` 
 - `docs/superpowers/specs/2026-12-04-diting-design.md`：§6.1 换成单用户表结构、§6.3 的 `export_templates` 去掉 `created_by`、§6.8 的 `system_settings` 段落改写为「通用 KV 表 + 元数据列」、§7 换成改造后的认证流程、§9 换成新接口表、§12 删掉 `/admin/users`、附录 A 的 PRD 同步条目更新。
 - `docs/DiTing-PRD.md`：第 5 节（账号与权限）改写为单用户模式；涉及「多用户」「角色」的需求条目同步修订。
 - `docs/db/2026-12-05-v0.4.0-single-user-settings.sql`：升级脚本（与迁移 0006 一致）；`docs/db/2026-12-05-v0.4.0-single-user-settings-rollback.sql`：回滚脚本。
-- `CHANGELOG.md`：新增 `### v0.4.0 2026-12-05` 段落，按「添加了什么功能 / 修复了什么问题 / 修改或优化了那些东西」三段式。
+- `CHANGELOG.md`：新增 `### v0.5.0 2026-12-06` 段落，按「添加了什么功能 / 修复了什么问题 / 修改或优化了那些东西」三段式。
 - `README.md`：登录说明、部署说明里涉及「初始化创建管理员账号」的描述改为单用户流程；`diting admin reset-password` 用法更新。
 - `docs/web-frontend.md`：页面清单去掉 `/admin/users`、新增 `/setup`；接口对应关系更新。
 
@@ -580,9 +604,9 @@ WebAuthn 仍直接用浏览器原生 `navigator.credentials`（`create` / `get` 
 
 ## 11. 版本号与里程碑
 
-- 版本：v0.3.0 → **v0.4.0**（次版本号：整模块重构，符合 AGENTS.md §5）。
+- 版本：v0.3.0 → **v0.5.0**（次版本号：整模块重构，符合 AGENTS.md §5）。原定 v0.4.0，但 M2 向量能力分支也使用 v0.4.0，合并发布时把本设计顺延为 v0.5.0（见 §15）。
 - 里程碑位置：本设计属于 M1.5（多因子认证完整实现）的前置改造——M1.5 的 OTP/Passkey 实现要落在新的存储模型上，先把模型改掉再实现因子。
-- 推送远程时需：升级版本号、添加 `v0.4.0` tag、提交中文提交信息。
+- 推送远程时需：升级版本号、添加 `v0.5.0` tag、提交中文提交信息。
 
 ---
 
@@ -618,8 +642,8 @@ WebAuthn 仍直接用浏览器原生 `navigator.credentials`（`create` / `get` 
 
 - `internal/settings/catalog.go`（键名常量与元数据）。
 - `internal/auth/passkey.go`、`internal/auth/recovery.go`。
-- `internal/store/migrations/0006_single_user_settings.sql`。
-- `docs/db/2026-12-05-v0.4.0-single-user-settings.sql`、`docs/db/2026-12-05-v0.4.0-single-user-settings-rollback.sql`。
+- `internal/store/migrations/0007_single_user_settings.sql`、`internal/store/migrations/0008_drop_users.sql`。
+- `docs/db/2026-12-05-v0.4.0-single-user-settings.sql`、`docs/db/2026-12-05-v0.4.0-single-user-settings-rollback.sql`、`docs/db/2026-12-05-v0.4.0-drop-users.sql`（脚本文件名沿用 v0.4.0 前缀，与已发布的 v0.4.0 向量能力脚本并存）。
 - `web/app/setup/page.tsx`。
 
 **删除文件**
@@ -646,14 +670,14 @@ WebAuthn 仍直接用浏览器原生 `navigator.credentials`（`create` / `get` 
 | `internal/mcp/audit_sink.go` | `:34` `UserID: ev.UserID` → `Username: ev.Username` |
 | `cmd/diting/admin.go` | `runAdminResetPassword` 去用户名参数；`:170`/`:174` 撤销语句改无条件；`:303` 的 `svc.Set` 改新签名（`:236`/`:271` 读 setup token 不变） |
 | `cmd/diting/cmdtoken.go` | 删 `resolveTokenOwner`（`:225`）及其调用 |
-| `cmd/diting/serve.go` | `bootstrapSetupToken`（`:169`）判据改 `auth.password_hash`；`appVersion`（`:32`）→ `v0.4.0` |
+| `cmd/diting/serve.go` | `bootstrapSetupToken`（`:169`）判据改 `auth.password_hash`；`appVersion`（`:32`）→ `v0.5.0` |
 | `internal/store/migrate_test.go` | `:26`、`:51-53` 的表与列断言更新 |
 | `internal/api/api_test.go`、`internal/api/smoke_test.go`、`internal/api/handlers_profile_test.go`、`internal/mcp/*_test.go`、`internal/auth/*_test.go`、`cmd/diting/admin_test.go` | 随实现同步 |
 | `web/lib/types.ts` | 类型调整（见 §9） |
 | `web/components/app-shell.tsx`、`web/components/protected.tsx` | 删用户管理与角色相关逻辑 |
 | `web/app/login/page.tsx`、`web/app/(app)/profile/page.tsx`、`web/app/(app)/admin/settings/page.tsx`、`web/app/(app)/admin/{audit,etl,tokens}/page.tsx` | 见 §9 |
 
-> `internal/store/migrate.go` **无需修改**——迁移文件由 `//go:embed migrations/*.sql`（`migrate.go:22`）自动加载，命名规范由 `migrationNamePattern`（`migrate.go:37`，`^([0-9]{4})_([a-z0-9_]+)\.sql$`）约束，`0006_single_user_settings.sql` 符合。
+> `internal/store/migrate.go` **无需修改**——迁移文件由 `//go:embed migrations/*.sql`（`migrate.go:22`）自动加载，命名规范由 `migrationNamePattern`（`migrate.go:37`，`^([0-9]{4})_([a-z0-9_]+)\.sql$`）约束，`0007_single_user_settings.sql` 符合。
 
 **已定的判断（实现时直接照做，不需要再问）**
 
@@ -664,7 +688,7 @@ WebAuthn 仍直接用浏览器原生 `navigator.credentials`（`create` / `get` 
 5. `auth.password_hash` 与 `auth.recovery_codes` 存哈希（明文哈希字符串），`is_secret = false`；真正需要保密的只有 API Key、OTP 种子、初始化令牌。
 6. `audit_logs.username` 口径：用户操作写 `DiTing`，系统触发写 `'system'`。
 7. 迁移全程纯 SQL，无 Go 侧启动期 backfill；所有对旧表的访问用 `to_regclass('public.xxx') IS NULL` 守卫。
-8. 迁移文件与升级脚本命名：`0006_single_user_settings.sql` / `2026-12-05-v0.4.0-single-user-settings.sql`。
+8. 迁移文件与升级脚本命名：`0007_single_user_settings.sql` / `2026-12-05-v0.4.0-single-user-settings.sql`。
 
 **待确认（可以边做边定，不阻塞）**
 
@@ -698,6 +722,32 @@ WebAuthn 仍直接用浏览器原生 `navigator.credentials`（`create` / `get` 
 | 17 | 「第一个 admin」未定义 | 定义为 `role='admin' AND is_active ORDER BY created_at LIMIT 1`，退化取最早用户 → §5.5 第 4 步 |
 | 18 | `serve.go` 判据只改了一半 | 明确改为「`auth.password_hash` 存在且非空」；`appVersion` 同步 v0.4.0 → §6.4 |
 | 19 | `internal/store/migrate.go` 无需改动 | 确认 embed 自动加载（`migrate.go:22`）与命名规范（`:37`），从「如需登记」改为「无需修改」 → §13 |
-| 20 | **表名 `sys_kv` 与项目命名风格不符、且带来无谓的建表/搬迁成本** | **用户 2026-12-05 确认沿用 `system_settings`**：表原地扩列、不新建不搬数据；Go 包 `internal/settings` 原地扩展；密文信封与加解密代码零变更；`value` 保持 JSONB；迁移与升级脚本改名 `0006_single_user_settings.sql` / `2026-12-05-v0.4.0-single-user-settings.sql` → §1、§4.1、§4.3、§5.1、§5.4、§5.5、§6.1、§13 |
+| 20 | **表名 `sys_kv` 与项目命名风格不符、且带来无谓的建表/搬迁成本** | **用户 2026-12-05 确认沿用 `system_settings`**：表原地扩列、不新建不搬数据；Go 包 `internal/settings` 原地扩展；密文信封与加解密代码零变更；`value` 保持 JSONB；迁移与升级脚本改名 `0007_single_user_settings.sql` / `2026-12-05-v0.4.0-single-user-settings.sql` → §1、§4.1、§4.3、§5.1、§5.4、§5.5、§6.1、§13 |
+| 21 | **实施偏离：catalog 元数据改由代码侧单一来源负责** | 原设计让迁移 SQL 播种元数据、Go 侧再抄一份，两份目录必然漂移。改为只保留 `internal/settings/catalog.go` 一份目录，服务启动时 `settings.EnsureCatalog(ctx)` 同步进表（只更新元数据列、绝不碰 `value`）；迁移 SQL 不再播种 → §5.2、§5.5 第 3 步、§6.1 |
+| 22 | **实施偏离：迁移拆成 0007（扩容搬迁）与 0008（收尾删表）两个文件** | 原设计是一个 0006 文件。拆开后「加法」与「破坏性删表」分离，出问题回滚容易；且本分支编号因另一分支占用 0006 而顺延为 0007 / 0008 → §5.5 |
+| 23 | **实施偏离：`sessions.user_id` 与 `audit_logs.user_id` 两列保留不删** | 历史迁移 `0001_auth.sql:46/:108` 在这两列上建了索引，已发布的迁移不可修改（校验和校验）；删列会让「docs 脚本先执行、`diting migrate` 后重放 0001」的场景报 `column "user_id" does not exist`。本轮只摘外键约束，列保留（恒为 NULL），等重写 0001 基线时再删 → §5.4、§5.5 第 7 步 |
+| 24 | **实施发现：破坏性迁移必须限定 schema** | 迁移执行时 `search_path` 可能是 `"<测试 schema>, public"`，裸表名的 `DROP TABLE IF EXISTS users` 会落到 public（真实应用库）。0008 改为先反查目标 schema（`pg_class`/`pg_namespace` + `current_schemas(false)`）再用 `EXECUTE format('... %I ...', v_schema)` 执行 → §5.5 |
+| 25 | **实施发现：敏感项的值为 JSON null 时不能解密** | `auth.otp_secret` 的 `is_secret` 为真但值是 JSON null（尚未绑定 OTP），直接调 `decrypt` 会报「密文长度不合法」，导致整个设置列表接口挂掉。`settings.Get` / `All` / `Items` 三处都要跳过解密并回 `configured=false` → §6.1 |
+| 26 | **实施发现：登录前未初始化要用独立的错误码** | 沿用 `setup_token_not_configured` 会与「初始化令牌不正确」混淆。新增 `setup_not_configured`：登录时系统未初始化 → 404 `setup_not_configured`；`POST /setup` 令牌不对 → 403 `setup_token_not_configured` → §8 |
 
 已核对无误的部分：文档引用的全部 Go 符号与列名（`users.go:14/64/68`、`api.go:132/246/268`、`session.go:156`、`ratelimit.go:17-28`、`settings.go:30-53`、`recorder.go:62`、`admin.go:100/236/271/303`、`cmdtoken.go:225`、`serve.go:169`）；`users` 表列名（`0001_auth.sql:22-33`）；`system_settings` 现有 DDL（`0003_etl_settings.sql:61-67`：`key`/`value JSONB NOT NULL`/`is_secret`/`updated_by`/`updated_at`）；迁移机制（每迁移独立事务，`migrate.go:204-224`）；迁移文件名规范（`migrate.go:37`）；`POST /setup` 当前公开（`api.go:97`）；IP 限流依赖 `audit_logs.detail->>'failed'`（`ratelimit.go:126`）不受删列影响；Argon2id 与 CSRF 策略不变；`internal/settings` 的调用点（`cmd/diting/admin.go:234/236/270/271/302/303`、`cmd/diting/serve.go:75/199/202/239`、`cmd/diting/sync.go:114`）。
+
+
+---
+
+## 15. 与 M1.5 / M2 / M3 的合并（2026-12-06）
+
+本设计（单用户模式 + 通用 KV 存储）与 `feat/m1-backend` 分支（M1.5 设置管理、M2 向量能力、M3 ETL / 审计 / 合规导出）在 2026-12-06 合并，合并带来一批语义调整，均已在本设计内同步：
+
+| # | 合并带来的问题 | 处理 |
+|---|---|---|
+| 27 | **版本号撞车**：两个分支都用 v0.4.0 | M2 向量能力保留 v0.4.0（2026-12-06），本设计顺延为 **v0.5.0**（2026-12-06）；`appVersion` 与 MCP 兜底版本号同步 → §11 |
+| 28 | **设置目录两份**：`internal/settings/catalog.go` 原本两份（我方 29 键 map + 集成侧 15 键 slice） | 统一为一份 slice + 一份内部 `authCatalog`；`Type`（界面词表）与 `ValueType`（库列词表）分层，`valueTypeOf()` 固定映射 → §5.2、§8 |
+| 29 | **设置接口形状不一致**：我方只读 GET、集成侧 GET/PATCH/test | 采用集成侧完整实现（GET/PATCH/test），字段名以集成侧为准；`auth` 组敏感项只进内部目录、不进设置页 → §8 |
+| 30 | **`settings.Set` 的 `by *uuid.UUID` 参数**：集成侧会写 `updated_by` 列，而该列已被本设计的 0008 迁移删除 | `Set` 统一为 4 参 `Set(ctx, key, value, secret)`，不再写 `updated_by` → §6.1 |
+| 31 | **`requireAdmin` 依赖 `users.role`** | 单用户模式下系统只有一个身份，`requireAdmin` 保留但恒放行（区分管理类路由的语义标记）→ §6.3 |
+| 32 | **审计查询依赖 `LEFT JOIN users`** | `audit.Query` 去掉 `UserID *uuid.UUID`，改 `Username string`；SQL 直接读 `audit_logs.username`，过滤参数由 `user_id` 改为 `username` → §5.4、§8 |
+| 33 | **`mcp_tokens.created_by` / `export_templates.created_by` 外键列** | 两列已被 0008 迁移删除；令牌与导出模板不再记录创建者外键，审计以 `username` 标识 → §5.4 |
+| 34 | **触发同步的 `actorID *uuid.UUID`** | 改为 `actor string`（用户名）；`audit.Event` 的 `UserID` 字段在合并前已改为 `Username` → §6.3 |
+| 35 | **迁移编号双方都用 0007 / 0008** | 迁移 version 取「文件名去掉 `.sql`」全串（`internal/store/migrate.go:41`），同号不同名互不冲突；排序为 `0007_embedding_vectors` < `0007_single_user_settings` < `0008_drop_users` < `0008_embedding_retry_backoff`，互不依赖 → §5.5 |
+| 36 | **集成侧测试大量依赖 `users` 表** | 全部改为单用户口径：不建用户行、会话不带用户、`NewLimiter` 传 settings 服务、`SyncTrigger` 用字符串操作者 → §12 |

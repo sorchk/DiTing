@@ -30,12 +30,14 @@ AVD 可选补充源	P2	通过网页抓取聚合阿里云 AVD（https://avd.aliyu
 语义重排序（可选）	P2	配置 Rerank 模型且请求显式开启时启用；未配置或未开启时保持原始排序；3s 超时自动降级并标记。
 多维度排序与分页	P1	默认按 CVSS v3 评分降序；支持按发布时间、漏洞类型排序；单页条数可配置。
 索引策略	P1	默认 HNSW（余弦距离）；M2 阶段压测增量写入性能，若每日同步延迟超标则评估 IVFFlat 备选。
-2.3 认证与用户体系
+2.3 认证与账号体系
+谛听自 v0.5.0 起采用**单用户模式**：系统只有一个身份，不设用户表、不做账号注册与角色区分，显示名默认 **DiTing**。账号状态（用户名、密码哈希、OTP 开关、Passkey、恢复码、锁定状态等）统一存放在 `system_settings` 的 `auth.*` 键里；登录只需第一因子密码。
 功能点	优先级	描述与验收标准
-用户密码认证	P0	第一因子必选。密码使用 Argon2id 哈希存储。支持登录/登出。
-TOTP 二次认证	P1	可选启用。RFC 6238 标准，6 位数字、30s 窗口、SHA1、±1 步长容差。otp_enabled 仅在用户成功输入一次有效 TOTP 后置位；未确认时 otp_confirmed_at 为 NULL。生成 8 组恢复码（哈希存储，一次性使用）。
-Passkey 认证	P1	基于 WebAuthn。支持两种模式：①作为第二因子（密码 + Passkey）；②作为独立登录入口（discoverable credentials，无需先输密码）。一个用户可注册多设备。sign_count 每次验证后更新，新值不大于旧值时标记异常。
-个人中心	P1	修改显示名称/邮箱（需当前密码）；修改密码（需当前密码 + OTP/Passkey）；启用/禁用 OTP（禁用需密码 + 有效 OTP）；注册/删除 Passkey（删除需密码 + 该 Passkey 验证）；查看/重新生成恢复码（需密码 + OTP/Passkey，明文仅展示一次）。
+系统初始化	P0	首次启动未初始化时，用初始化令牌完成一次初始化：设定显示名（默认 DiTing）与密码，密码用 Argon2id 哈希写入 `auth.password_hash`，并置 `auth.must_change_password = TRUE`。已完成初始化后该接口返回 409 `setup_already_completed`。
+用户密码认证	P0	第一因子必选。密码使用 Argon2id 哈希存储。登录只需密码，不填用户名；成功后下发 HttpOnly Cookie 会话。未初始化时登录返回 404 `setup_not_configured`。
+TOTP 二次认证	P1	可选启用。RFC 6238 标准，6 位数字、30s 窗口、SHA1、±1 步长容差。otp_enabled 仅在成功输入一次有效 TOTP 后置位；未确认时 otp_confirmed_at 为 NULL。生成 8 组恢复码（哈希存储，一次性使用）。密钥与恢复码分别存 `auth.otp_secret`、`auth.recovery_codes`（JSON 数组）。
+Passkey 认证	P1	基于 WebAuthn。支持两种模式：①作为第二因子（密码 + Passkey）；②作为独立登录入口（discoverable credentials，无需先输密码）。一个账号可注册多设备。sign_count 每次验证后更新，新值不大于旧值时标记异常。凭证存 `auth.passkeys`（JSON 数组）。
+个人中心	P1	修改显示名称（需当前密码；单用户模式无邮箱）；修改密码（需当前密码 + OTP/Passkey）；启用/禁用 OTP（禁用需密码 + 有效 OTP）；注册/删除 Passkey（删除需密码 + 该 Passkey 验证）；查看/重新生成恢复码（需密码 + OTP/Passkey，明文仅展示一次）。
 会话管理	P0	Web 端使用 HttpOnly + Secure + SameSite=Lax Cookie 维持会话。MCP 端使用**静态 Bearer Token**（管理员在管理端创建，库中只存 SHA-256 摘要，明文仅创建时展示一次），不复用 Web session cookie。**偏差说明**：原定「短期 JWT（1h）」未采用——内网部署里令牌需要长期有效且可随时吊销，静态令牌 + 管理端吊销更贴合运维实际；详见附录 B。
 2.4 MCP 服务层
 功能点	优先级	描述与验收标准
@@ -88,55 +90,56 @@ AI 推理	本地独立服务	Embedding/Rerank 通过 Xinference/FlagEmbedding �
 
 5. 数据库表结构（核心新增/变更）
 sql
+-- 说明：自 v0.5.0 起本系统为单用户模式，不再有 users / user_passkeys / user_recovery_codes 三张表。
+-- 账号状态统一存放在 system_settings 的 auth.* 键里（键名见下表），并由 internal/settings/catalog.go
+-- 提供展示元数据（名称、说明、类型、只读标记、排序）。
 
--- 用户表
-CREATE TABLE users (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    username TEXT UNIQUE NOT NULL,
-    display_name TEXT,
-    email TEXT,
-    password_hash TEXT NOT NULL,           -- Argon2id
-    otp_secret_encrypted BYTEA,            -- AES-GCM 加密
-    otp_enabled BOOLEAN DEFAULT FALSE,
-    otp_confirmed_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ DEFAULT NOW(),
-    updated_at TIMESTAMPTZ DEFAULT NOW()
+-- 通用 KV / 系统设置表（承载全部账号状态与系统配置）
+CREATE TABLE system_settings (
+    key TEXT PRIMARY KEY,                  -- 唯一键，如 auth.username / embedding.base_url
+    name TEXT NOT NULL DEFAULT '',         -- 显示用名称
+    value JSONB NOT NULL DEFAULT 'null'::jsonb,  -- 值；JSON null 表示未设置
+    value_type TEXT NOT NULL DEFAULT 'string'
+        CHECK (value_type IN ('string','number','bool','json')),
+    default_value JSONB,                  -- 默认值
+    description TEXT,                     -- 说明
+    group_name TEXT NOT NULL DEFAULT 'system',  -- 分组：auth / embedding / rerank / ai / etl
+    is_secret BOOLEAN NOT NULL DEFAULT FALSE,   -- 敏感项，值以 {"enc":true,"data":"<base64>"} 信封加密存储
+    is_readonly BOOLEAN NOT NULL DEFAULT FALSE, -- 只读项（账号相关键均为只读）
+    sort_order INT NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+CREATE INDEX idx_system_settings_group ON system_settings(group_name, sort_order, key);
 
--- Passkey 凭证
-CREATE TABLE user_passkeys (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    credential_id BYTEA NOT NULL UNIQUE,
-    public_key BYTEA NOT NULL,
-    algorithm INTEGER NOT NULL,
-    aaguid TEXT,
-    sign_count INTEGER DEFAULT 0,
-    transports TEXT[],
-    name TEXT,
-    created_at TIMESTAMPTZ DEFAULT NOW(),
-    last_used_at TIMESTAMPTZ
-);
+-- 账号相关键（值存 system_settings，无独立表）
+--   auth.username            显示名，默认 "DiTing"
+--   auth.user_handle         WebAuthn user handle（base64）
+--   auth.password_hash       Argon2id 哈希
+--   auth.password_updated_at 密码最近修改时间（RFC3339 UTC）
+--   auth.must_change_password 是否强制改密（bool）
+--   auth.failed_login_attempts 连续失败次数（number）
+--   auth.locked_until        账号锁定截止时间（RFC3339 UTC，未锁定为 null）
+--   auth.last_login_at       最近登录时间
+--   auth.otp_enabled         OTP 开关（bool）
+--   auth.otp_secret          OTP 密钥（加密信封）
+--   auth.otp_confirmed_at    OTP 确认时间
+--   auth.passkeys            Passkey 凭证列表（JSON 数组）
+--   auth.recovery_codes      恢复码列表（JSON 数组，哈希存储）
+--   auth.setup_token         系统初始化令牌（加密信封）
 
--- 恢复码
-CREATE TABLE user_recovery_codes (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    code_hash TEXT NOT NULL,               -- SHA-256
-    used_at TIMESTAMPTZ
-);
-
--- 审计日志
+-- 审计日志（username 取代 user_id）
 CREATE TABLE audit_logs (
     id BIGSERIAL PRIMARY KEY,
-    user_id UUID REFERENCES users(id),
+    username TEXT NOT NULL DEFAULT 'DiTing',    -- 'DiTing' 或 'system'
+    mcp_token_id UUID,
     action TEXT NOT NULL,                  -- 'mcp.tool_call', 'auth.login', 'auth.otp_enable'
     detail JSONB,
+    ip INET,
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
-CREATE INDEX idx_audit_logs_user_time ON audit_logs(user_id, created_at DESC);
+CREATE INDEX idx_audit_logs_username_time ON audit_logs(username, created_at DESC);
 
-otp_enabled 激活逻辑：用户扫描二维码后输入验证码。服务端验证通过时，在同一个事务中设置 otp_enabled = TRUE 且 otp_confirmed_at = NOW()。验证未通过则不修改任何字段，避免“secret 已存但 OTP 未激活”的死锁。
+otp_enabled 激活逻辑：系统初始化时用户扫描二维码后输入验证码。服务端验证通过时，在同一个事务中把 system_settings 的 auth.otp_enabled 置为 TRUE、auth.otp_confirmed_at 置为当前时间。验证未通过则不修改任何键，避免“secret 已存但 OTP 未激活”的死锁。
 6. 部署配置变量
 bash
 

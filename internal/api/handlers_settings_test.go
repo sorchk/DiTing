@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/auth"
@@ -70,7 +69,7 @@ func newSettingsEnv(t *testing.T) *settingsEnv {
 			Sessions: auth.NewSessionManager(pool, cfg.SessionTTL),
 			Settings: settingsSvc,
 		},
-		limiter: auth.NewLimiter(pool),
+		limiter: auth.NewLimiter(pool, settingsSvc),
 	}
 
 	gin.SetMode(gin.TestMode)
@@ -84,20 +83,14 @@ func newSettingsEnv(t *testing.T) *settingsEnv {
 	return env
 }
 
-// login 创建一个管理员并建立会话，返回会话 Cookie 值。
-func (e *settingsEnv) login(t *testing.T, username string) string {
+// login 建立一个登录会话，返回会话 Cookie 值。
+//
+// 单用户模式下没有用户表：会话不绑定用户，直接创建即可。
+func (e *settingsEnv) login(t *testing.T, _ string) string {
 	t.Helper()
 
-	var userID uuid.UUID
-	if err := e.pool.QueryRow(t.Context(),
-		`INSERT INTO users (username, password_hash, role, is_active)
-		 VALUES ($1, $2, 'admin', TRUE) RETURNING id`,
-		username, "test-only-hash").Scan(&userID); err != nil {
-		t.Fatalf("创建用户失败：%v", err)
-	}
-
 	token, err := auth.NewSessionManager(e.pool, time.Hour).
-		Create(t.Context(), userID, "password", "127.0.0.1", "test-agent")
+		Create(t.Context(), "password", "127.0.0.1", "test-agent")
 	if err != nil {
 		t.Fatalf("创建会话失败：%v", err)
 	}

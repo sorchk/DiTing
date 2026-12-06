@@ -2,18 +2,16 @@ package api
 
 import (
 	"crypto/subtle"
-	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 
 	"github.com/diting/diting/internal/audit"
 	"github.com/diting/diting/internal/auth"
+	"github.com/diting/diting/internal/settings"
 )
 
 // dummyHash 是用户不存在时用于抹平响应时间的哑元哈希。
@@ -35,23 +33,25 @@ const (
 )
 
 // setupRequest 是初始化请求。
+//
+// 单用户模式：不再由调用方指定用户名与角色，显示名可选（默认 DiTing）。
 type setupRequest struct {
-	Username       string `json:"username"`
 	Password       string `json:"password"`
 	DisplayName    string `json:"display_name"`
-	Email          string `json:"email"`
 	BootstrapToken string `json:"bootstrap_token"`
 }
 
 // loginRequest 是登录请求。
+//
+// 单用户模式：系统只有一个用户，登录只需要密码。
 type loginRequest struct {
-	Username string `json:"username"`
 	Password string `json:"password"`
 }
 
-// handleSetup 执行首次初始化：创建首个 admin 用户。
+// handleSetup 执行首次初始化：为系统唯一用户设置密码。
 //
-// 只在 users 表为空时可用；需要提供初始化令牌（请求头或请求体）。
+// 只在「尚未设置密码」时可用；需要提供初始化令牌（请求头或请求体）。
+// 已初始化时返回 409，且不覆盖已有的密码哈希。
 func (s *server) handleSetup(c *gin.Context) {
 	var req setupRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -79,20 +79,20 @@ func (s *server) handleSetup(c *gin.Context) {
 		return
 	}
 
-	if code, msg, ok := validateUsernamePassword(req.Username, req.Password); !ok {
-		respondError(c, http.StatusBadRequest, code, msg)
+	if len(req.Password) < minPasswordLength {
+		respondError(c, http.StatusBadRequest, codeWeakPassword, "密码长度至少 8 位")
 		return
 	}
 
 	ctx := c.Request.Context()
 
-	// 已有用户后不允许再次初始化。
-	var count int
-	if err := s.deps.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
-		respondError(c, http.StatusInternalServerError, codeInternal, "查询用户数量失败")
+	// 已设置过密码后不允许再次初始化（幂等保护：不覆盖已有哈希）。
+	initialized, err := s.isInitialized(ctx)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, codeInternal, "读取初始化状态失败")
 		return
 	}
-	if count > 0 {
+	if initialized {
 		respondError(c, http.StatusConflict, codeSetupDone, "系统已完成初始化")
 		return
 	}
@@ -103,66 +103,60 @@ func (s *server) handleSetup(c *gin.Context) {
 		return
 	}
 
-	const q = `INSERT INTO users (username, display_name, email, password_hash, role, is_active)
-	           VALUES ($1, $2, $3, $4, $5, TRUE)
-	        RETURNING id, created_at`
-	var (
-		newID     uuid.UUID
-		createdAt time.Time
-	)
-	err = s.deps.Pool.QueryRow(ctx, q,
-		req.Username,
-		nullableString(req.DisplayName),
-		nullableString(req.Email),
-		hash,
-		roleAdmin,
-	).Scan(&newID, &createdAt)
+	handle, err := randomUserHandle()
 	if err != nil {
-		respondError(c, http.StatusInternalServerError, codeInternal, "创建管理员失败")
+		respondError(c, http.StatusInternalServerError, codeInternal, "生成用户句柄失败")
 		return
 	}
 
-	user := userRecord{
-		ID:           newID,
-		Username:     req.Username,
-		PasswordHash: hash,
-		Role:         roleAdmin,
-		IsActive:     true,
-		CreatedAt:    createdAt,
+	displayName := strings.TrimSpace(req.DisplayName)
+	if displayName == "" {
+		displayName = defaultUsername
 	}
-	if req.DisplayName != "" {
-		user.DisplayName = &req.DisplayName
-	}
-	if req.Email != "" {
-		user.Email = &req.Email
+
+	if err := s.saveInitialAccount(ctx, displayName, handle, hash); err != nil {
+		respondError(c, http.StatusInternalServerError, codeInternal, "初始化账号失败")
+		return
 	}
 
 	s.writeAudit(c, audit.Event{
-		UserID: &newID,
-		Action: audit.ActionUserCreate,
-		Detail: map[string]any{"username": req.Username, "role": roleAdmin, "via": "setup"},
-		IP:     s.clientIP(c),
+		Username: displayName,
+		Action:   audit.ActionUserCreate,
+		Detail:   map[string]any{"username": displayName, "via": "setup"},
+		IP:       s.clientIP(c),
 	})
 
-	c.JSON(http.StatusCreated, newUserView(user))
+	c.JSON(http.StatusCreated, gin.H{
+		"ok":                   true,
+		"username":             displayName,
+		"must_change_password": true,
+	})
 }
 
 // handleLogin 处理登录。
 //
-// 用户不存在与密码错误返回完全相同的 401，避免暴露账号是否存在。
+// 单用户模式：请求体只有密码，系统只认一个身份（显示名取自 KV，默认 DiTing）。
+// 密码错误统一返回 401，不区分「用户不存在」与「密码错误」。
 func (s *server) handleLogin(c *gin.Context) {
 	var req loginRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		respondError(c, http.StatusBadRequest, codeInvalidRequest, "请求体格式不正确")
 		return
 	}
-	if strings.TrimSpace(req.Username) == "" {
-		respondError(c, http.StatusBadRequest, codeInvalidRequest, "用户名不能为空")
-		return
-	}
 
 	ctx := c.Request.Context()
 	ip := s.clientIP(c)
+
+	// 未初始化时明确告知前端去走初始化流程。
+	initialized, err := s.isInitialized(ctx)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, codeInternal, "读取初始化状态失败")
+		return
+	}
+	if !initialized {
+		respondError(c, http.StatusNotFound, codeNotInitialized, "系统尚未初始化")
+		return
+	}
 
 	// IP 维度限流：一小时内失败次数超限后冷却 15 分钟。
 	blocked, until, err := s.limiter.IPBlock(ctx, ip)
@@ -177,7 +171,7 @@ func (s *server) handleLogin(c *gin.Context) {
 	}
 
 	// 账号维度限流：锁定期间即使密码正确也拒绝。
-	locked, until, err := s.limiter.AccountLock(ctx, req.Username)
+	locked, until, err := s.limiter.AccountLock(ctx)
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, codeInternal, "校验账号锁定状态失败")
 		return
@@ -188,79 +182,83 @@ func (s *server) handleLogin(c *gin.Context) {
 		return
 	}
 
-	user, err := s.findUserByUsername(ctx, req.Username)
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		// 用户不存在时也做一次哈希校验，抹平时间差，避免通过响应时间枚举账号。
+	user, err := s.loadCurrentUser(ctx)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, codeInternal, "读取账号状态失败")
+		return
+	}
+
+	// 密码哈希是敏感项：未设置时 Get 返回 nil（不报错）。
+	raw, _, err := s.deps.Settings.Get(ctx, settings.KeyAuthPasswordHash)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, codeInternal, "读取密码哈希失败")
+		return
+	}
+	passwordHash, _ := raw.(string)
+	if passwordHash == "" {
 		auth.VerifyPassword(dummyHash, req.Password)
-		s.recordLoginFailure(c, nil, req.Username)
-		respondError(c, http.StatusUnauthorized, codeInvalidCredentials, "用户名或密码不正确")
-		return
-	case err != nil:
-		respondError(c, http.StatusInternalServerError, codeInternal, "查询用户失败")
+		s.recordLoginFailure(c, user.Username)
+		respondError(c, http.StatusUnauthorized, codeInvalidCredentials, "密码不正确")
 		return
 	}
 
-	if !user.IsActive {
-		auth.VerifyPassword(user.PasswordHash, req.Password)
-		s.recordLoginFailure(c, &user.ID, req.Username)
-		respondError(c, http.StatusUnauthorized, codeInvalidCredentials, "用户名或密码不正确")
-		return
-	}
-
-	if !auth.VerifyPassword(user.PasswordHash, req.Password) {
-		if err := s.limiter.RecordFailure(ctx, &user.ID, req.Username); err != nil {
+	if !auth.VerifyPassword(passwordHash, req.Password) {
+		if err := s.limiter.RecordFailure(ctx); err != nil {
 			respondError(c, http.StatusInternalServerError, codeInternal, "记录登录失败次数失败")
 			return
 		}
-		s.recordLoginFailure(c, &user.ID, req.Username)
-		respondError(c, http.StatusUnauthorized, codeInvalidCredentials, "用户名或密码不正确")
+		s.recordLoginFailure(c, user.Username)
+		respondError(c, http.StatusUnauthorized, codeInvalidCredentials, "密码不正确")
 		return
 	}
 
-	// 登录成功：清零失败计数、刷新最后登录时间、建立会话。
-	if err := s.limiter.Reset(ctx, user.ID); err != nil {
+	// 登录成功：清零失败计数、刷新最后登录时间。
+	if err := s.limiter.Reset(ctx); err != nil {
 		respondError(c, http.StatusInternalServerError, codeInternal, "重置登录失败计数失败")
 		return
 	}
-	if _, err := s.deps.Pool.Exec(ctx, `UPDATE users SET last_login_at = NOW() WHERE id = $1`, user.ID); err != nil {
+	if err := s.deps.Settings.Set(ctx, settings.KeyAuthLastLoginAt,
+		time.Now().UTC().Format(time.RFC3339), false); err != nil {
 		respondError(c, http.StatusInternalServerError, codeInternal, "更新登录时间失败")
 		return
 	}
 
 	// 启用了第二因子的账号：此时**还没有会话**，只签发一个 5 分钟有效的
 	// challenge，等用户完成第二因子后再建立会话（设计文档 §7 登录流程）。
-	factors, err := s.availableFactors(ctx, user.ID)
+	//
+	// 单用户模式下因子状态全在 system_settings 的 auth.* 键里，
+	// 因此这里不按用户 ID 查表，而是直接读设置。
+	factors, err := s.availableFactors(ctx)
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, codeInternal, "读取二次因子状态失败")
 		return
 	}
 	if len(factors) > 0 {
+		// 有 TOTP 就优先按验证码挑战；只有恢复码时按恢复码挑战。
 		kind := challengeKindLoginOTP
 		if !containsFactor(factors, factorOTP) {
 			kind = challengeKindLoginRecovery
 		}
-		challengeID, err := s.createChallenge(ctx, user.ID, kind, ip)
+		challengeID, err := s.createLoginChallenge(ctx, kind, ip)
 		if err != nil {
 			respondError(c, http.StatusInternalServerError, codeInternal, "创建验证流程失败")
 			return
 		}
 		s.writeAudit(c, audit.Event{
-			UserID: &user.ID,
-			Action: audit.ActionLogin,
-			Detail: map[string]any{"failed": false, "stage": "password", "username": user.Username},
-			IP:     ip,
+			Username: user.Username,
+			Action:   audit.ActionLogin,
+			Detail:   map[string]any{"failed": false, "stage": "password", "username": user.Username},
+			IP:       ip,
 		})
 		c.JSON(http.StatusOK, gin.H{
-			"user":                   newUserView(user),
-			"requires_second_factor": true,
-			"challenge_id":           challengeID.String(),
-			"available_factors":      factors,
+			"need_second_factor": true,
+			"challenge_id":       challengeID,
+			"available_factors":  factors,
 		})
 		return
 	}
 
-	token, err := s.deps.Sessions.Create(ctx, user.ID, "password", ip, c.Request.UserAgent())
+	token, err := s.deps.Sessions.Create(ctx, "password", ip, c.Request.UserAgent())
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, codeInternal, "创建会话失败")
 		return
@@ -268,16 +266,13 @@ func (s *server) handleLogin(c *gin.Context) {
 	s.setSessionCookie(c, token)
 
 	s.writeAudit(c, audit.Event{
-		UserID: &user.ID,
-		Action: audit.ActionLogin,
-		Detail: map[string]any{"failed": false, "username": user.Username},
-		IP:     ip,
+		Username: user.Username,
+		Action:   audit.ActionLogin,
+		Detail:   map[string]any{"failed": false, "username": user.Username},
+		IP:       ip,
 	})
 
-	c.JSON(http.StatusOK, gin.H{
-		"user":                   newUserView(user),
-		"requires_second_factor": false,
-	})
+	c.JSON(http.StatusOK, gin.H{"ok": true, "username": user.Username})
 }
 
 // handleLogout 撤销当前会话。
@@ -292,10 +287,10 @@ func (s *server) handleLogout(c *gin.Context) {
 				return
 			}
 			s.writeAudit(c, audit.Event{
-				UserID: &sess.UserID,
-				Action: audit.ActionLogout,
-				Detail: map[string]any{},
-				IP:     s.clientIP(c),
+				Username: usernameOf(c),
+				Action:   audit.ActionLogout,
+				Detail:   map[string]any{},
+				IP:       s.clientIP(c),
 			})
 		}
 	}
@@ -305,6 +300,8 @@ func (s *server) handleLogout(c *gin.Context) {
 }
 
 // handleMe 返回当前登录用户的信息。
+//
+// 单用户模式下没有用户表：账号信息与 MFA 状态都来自 system_settings。
 func (s *server) handleMe(c *gin.Context) {
 	user := currentUserOf(c)
 	if user == nil {
@@ -312,21 +309,35 @@ func (s *server) handleMe(c *gin.Context) {
 		return
 	}
 
-	record, err := s.loadUserCtx(c.Request.Context(), user.ID)
-	if err != nil {
-		respondError(c, http.StatusInternalServerError, codeInternal, "查询用户失败")
-		return
+	var lastLoginAt any
+	if raw, _, err := s.deps.Settings.Get(c.Request.Context(), settings.KeyAuthLastLoginAt); err == nil {
+		lastLoginAt = raw
 	}
-	c.JSON(http.StatusOK, newUserView(record))
+	var createdAt any
+	if raw, _, err := s.deps.Settings.Get(c.Request.Context(), settings.KeyAuthPasswordUpdatedAt); err == nil {
+		createdAt = raw
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"username":             user.Username,
+		"display_name":         user.Username,
+		"must_change_password": user.MustChangePassword,
+		"otp_enabled":          user.OTPEnabled,
+		"passkey_count":        user.PasskeyCount,
+		"last_login_at":        lastLoginAt,
+		"created_at":           createdAt,
+	})
 }
 
 // recordLoginFailure 写入失败登录审计。
-func (s *server) recordLoginFailure(c *gin.Context, userID *uuid.UUID, username string) {
+//
+// IP 维度限流靠审计里的 detail.failed 统计，因此失败必须落审计。
+func (s *server) recordLoginFailure(c *gin.Context, username string) {
 	s.writeAudit(c, audit.Event{
-		UserID: userID,
-		Action: audit.ActionLogin,
-		Detail: map[string]any{"failed": true, "username": username},
-		IP:     s.clientIP(c),
+		Username: username,
+		Action:   audit.ActionLogin,
+		Detail:   map[string]any{"failed": true, "username": username},
+		IP:       s.clientIP(c),
 	})
 }
 
@@ -369,17 +380,6 @@ func (s *server) clearSessionCookie(c *gin.Context) {
 // clientIP 取请求来源 IP。
 func (s *server) clientIP(c *gin.Context) string {
 	return c.ClientIP()
-}
-
-// validateUsernamePassword 校验用户名与密码。
-func validateUsernamePassword(username, password string) (code, message string, ok bool) {
-	if strings.TrimSpace(username) == "" {
-		return codeInvalidRequest, "用户名不能为空", false
-	}
-	if len(password) < minPasswordLength {
-		return codeWeakPassword, "密码长度至少 8 位", false
-	}
-	return "", "", true
 }
 
 // nullableString 把空串转成 NULL。

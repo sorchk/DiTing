@@ -1,15 +1,18 @@
 "use client";
 
-// 登录页：密码登录 + 可选的二次因子（动态口令 / 恢复码）登录。
+// 登录页：单用户模式，登录只需要密码；启用了二次因子时再走一步验证。
+//
+// 系统只有一个身份（默认 DiTing），因此没有用户名输入框。
 //
 // 后端契约：
-//   POST /auth/login          → {user, requires_second_factor, challenge_id?, available_factors?}
-//   POST /auth/login/otp      → {user, auth_level}
-//   POST /auth/login/recovery → {user, auth_level}
+//   POST /auth/login          → {ok, username} 或 {need_second_factor, challenge_id, available_factors}
+//   POST /auth/login/otp      → {ok, username, auth_level}
+//   POST /auth/login/recovery → {ok, username, auth_level}
 //
-// requires_second_factor 为 true 时还没有建立会话，必须再走一步验证。
+// need_second_factor 为 true 时还没有建立会话，必须再走一步验证。
 
 import { useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { KeyRound, Loader2, LogIn, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
@@ -20,8 +23,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp";
 import { Label } from "@/components/ui/label";
-import { errorMessage, apiPost } from "@/lib/api";
-import type { LoginResponse, SecondFactorLoginResponse } from "@/lib/types";
+import { ApiError, apiGet, apiPost, errorMessage } from "@/lib/api";
+import type { LoginResponse, SecondFactorLoginResponse, SessionUser } from "@/lib/types";
 
 /** 二次因子方式。 */
 type Factor = "otp" | "recovery";
@@ -37,40 +40,54 @@ function LoginPage() {
   const router = useRouter();
   const { setUser } = useAuth();
 
-  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [pending, setPending] = useState<PendingSecondFactor | null>(null);
   const [otpCode, setOtpCode] = useState("");
   const [recoveryCode, setRecoveryCode] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  // 系统尚未初始化时为真：展示「前往初始化」的提示条。
+  const [notInitialized, setNotInitialized] = useState(false);
+
+  /** 二次因子通过后统一取一次用户信息，决定跳转目标。 */
+  async function finishLogin() {
+    const me = await apiGet<SessionUser>("/auth/me");
+    setUser(me);
+    toast.success("登录成功");
+    router.replace(me.must_change_password ? "/profile" : "/search");
+  }
 
   async function handlePasswordLogin(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitting) return;
-    if (!username.trim() || !password) {
-      toast.error("请输入用户名和密码");
+    if (!password) {
+      toast.error("请输入密码");
       return;
     }
 
     setSubmitting(true);
+    setNotInitialized(false);
     try {
-      const resp = await apiPost<LoginResponse>("/auth/login", {
-        username: username.trim(),
-        password,
-      });
-      if (resp.requires_second_factor) {
-        const factors = (resp.available_factors ?? []) as Factor[];
+      const result = await apiPost<LoginResponse>("/auth/login", { password });
+
+      // 需要二次因子：后端尚未建立会话，先停在第二步。
+      if (result.need_second_factor) {
+        const factors = (result.available_factors ?? []) as Factor[];
         setPending({
-          challengeId: resp.challenge_id ?? "",
+          challengeId: result.challenge_id ?? "",
           factors: factors.length > 0 ? factors : ["otp"],
         });
-        toast.info("该账号已开启二次验证，请完成验证");
+        setPassword("");
+        toast.info("系统已开启二次验证，请完成验证");
         return;
       }
-      setUser(resp.user);
-      toast.success("登录成功");
-      router.replace(resp.user.must_change_password ? "/profile" : "/search");
+
+      // 登录成功：再取一次资料（登录响应只带用户名），
+      // 据此决定跳个人中心（强制改密）还是检索页。
+      await finishLogin();
     } catch (error) {
+      if (error instanceof ApiError && error.code === "setup_not_configured") {
+        setNotInitialized(true);
+      }
       toast.error(errorMessage(error));
     } finally {
       setSubmitting(false);
@@ -87,13 +104,11 @@ function LoginPage() {
 
     setSubmitting(true);
     try {
-      const resp = await apiPost<SecondFactorLoginResponse>("/auth/login/otp", {
+      await apiPost<SecondFactorLoginResponse>("/auth/login/otp", {
         challenge_id: pending.challengeId,
         code: otpCode,
       });
-      setUser(resp.user);
-      toast.success("登录成功");
-      router.replace(resp.user.must_change_password ? "/profile" : "/search");
+      await finishLogin();
     } catch (error) {
       toast.error(errorMessage(error));
     } finally {
@@ -111,13 +126,11 @@ function LoginPage() {
 
     setSubmitting(true);
     try {
-      const resp = await apiPost<SecondFactorLoginResponse>("/auth/login/recovery", {
+      await apiPost<SecondFactorLoginResponse>("/auth/login/recovery", {
         challenge_id: pending.challengeId,
         code: recoveryCode.trim(),
       });
-      setUser(resp.user);
-      toast.success("登录成功");
-      router.replace(resp.user.must_change_password ? "/profile" : "/search");
+      await finishLogin();
     } catch (error) {
       toast.error(errorMessage(error));
     } finally {
@@ -163,7 +176,7 @@ function LoginPage() {
               <CardHeader>
                 <CardTitle className="text-xl">二次验证</CardTitle>
                 <CardDescription>
-                  账号 {username} 已开启二次验证，请完成以下任一验证方式。
+                  系统已开启二次验证，请完成以下任一验证方式。
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-6">
@@ -234,21 +247,30 @@ function LoginPage() {
             <Card>
               <CardHeader>
                 <CardTitle className="text-xl">登录</CardTitle>
-                <CardDescription>使用系统账号登录谛听。</CardDescription>
+                <CardDescription>谛听是单用户系统，使用密码即可登录。</CardDescription>
               </CardHeader>
               <CardContent>
+                {notInitialized ? (
+                  <div className="mb-4 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
+                    <p className="font-medium">系统尚未初始化</p>
+                    <p className="mt-1 text-xs text-muted-foreground">
+                      需要先为系统设置密码并完成初始化。
+                    </p>
+                    <Button size="sm" className="mt-2" render={<Link href="/setup" />}>
+                      前往初始化
+                    </Button>
+                  </div>
+                ) : null}
+
                 <form className="space-y-4" onSubmit={handlePasswordLogin}>
                   <div className="space-y-2">
-                    <Label htmlFor="username">用户名</Label>
-                    <Input
-                      id="username"
-                      name="username"
-                      autoComplete="username"
-                      autoFocus
-                      value={username}
-                      onChange={(event) => setUsername(event.target.value)}
-                      placeholder="请输入用户名"
-                    />
+                    <Label>系统用户</Label>
+                    <div className="rounded-md border bg-muted/40 px-3 py-2 text-sm">
+                      DiTing
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      单用户模式：系统只有一个身份，登录只需输入密码。
+                    </p>
                   </div>
                   <div className="space-y-2">
                     <Label htmlFor="password">密码</Label>
@@ -257,6 +279,7 @@ function LoginPage() {
                       name="password"
                       type="password"
                       autoComplete="current-password"
+                      autoFocus
                       value={password}
                       onChange={(event) => setPassword(event.target.value)}
                       placeholder="请输入密码"

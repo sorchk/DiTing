@@ -283,7 +283,7 @@ function McpTokensAdmin() {
 /** MCP 令牌管理页。 */
 export default function McpTokensPage() {
   return (
-    <Protected adminOnly>
+    <Protected>
       <McpTokensAdmin />
     </Protected>
   );

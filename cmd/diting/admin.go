@@ -14,8 +14,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/audit"
@@ -27,9 +27,9 @@ import (
 
 // adminUsageText 是 admin 子命令的用法说明。
 const adminUsageText = `用法：
-  diting admin reset-password <用户名> [--allow-remote]
+  diting admin reset-password [--allow-remote]
 
-本机破窗：用新密码重置指定用户，并撤销其全部会话与未消费的 challenge。
+本机破窗：用新密码重置系统唯一用户的密码，并撤销其全部会话与未消费的 challenge。
 新密码通过环境变量 DITING_NEW_PASSWORD 提供；未提供时生成随机密码并打印一次。
 
 参数：
@@ -94,9 +94,9 @@ func splitArgs(args []string) (flagArgs, positional []string) {
 //
 // 行为（设计文档 §7:520）：
 //   - 生成新密码（未提供 DITING_NEW_PASSWORD 时随机生成并打印一次）；
-//   - 置 must_change_password = TRUE，用户首次登录后必须自行改密；
-//   - 撤销该用户全部会话与未消费的 challenge；
-//   - 写审计 user.password_reset_cli。
+//   - 置 auth.must_change_password = TRUE，用户首次登录后必须自行改密；
+//   - 撤销全部会话与未消费的 challenge；
+//   - 写审计 auth.password_reset_cli。
 func runAdminResetPassword(args []string) error {
 	fs := flag.NewFlagSet("admin reset-password", flag.ContinueOnError)
 	fs.Usage = func() { fmt.Fprint(fs.Output(), adminUsageText) }
@@ -106,11 +106,7 @@ func runAdminResetPassword(args []string) error {
 		return err
 	}
 
-	username := strings.TrimSpace(firstOrEmpty(positional))
-	if username == "" {
-		fmt.Print(adminUsageText)
-		return errors.New("缺少用户名参数")
-	}
+	_ = positional // 单用户模式下不需要用户名参数
 	dsn, err := config.DatabaseURL(os.Getenv)
 	if err != nil {
 		return fmt.Errorf("读取数据库连接串失败：%w", err)
@@ -131,10 +127,19 @@ func runAdminResetPassword(args []string) error {
 	}
 	defer pool.Close()
 
-	var userID uuid.UUID
-	err = pool.QueryRow(ctx, `SELECT id FROM users WHERE username = $1`, username).Scan(&userID)
+	encKey, err := config.OTPEncryptionKey(os.Getenv)
 	if err != nil {
-		return fmt.Errorf("查找用户 %q 失败：%w", username, err)
+		return fmt.Errorf("读取加密密钥失败：%w", err)
+	}
+	svc := settings.New(pool, encKey)
+
+	// 显示名只用于提示；未初始化时回落默认值。
+	displayName, _, err := svc.GetString(ctx, settings.KeyAuthUsername)
+	if err != nil {
+		return fmt.Errorf("读取显示名失败：%w", err)
+	}
+	if strings.TrimSpace(displayName) == "" {
+		displayName = "DiTing"
 	}
 
 	newPassword := strings.TrimSpace(os.Getenv("DITING_NEW_PASSWORD"))
@@ -155,35 +160,44 @@ func runAdminResetPassword(args []string) error {
 		return fmt.Errorf("密码哈希失败：%w", err)
 	}
 
-	const q = `UPDATE users
-	              SET password_hash = $2,
-	                  must_change_password = TRUE,
-	                  failed_login_attempts = 0,
-	                  locked_until = NULL,
-	                  updated_at = NOW()
-	            WHERE id = $1`
-	if _, err := pool.Exec(ctx, q, userID, hash); err != nil {
-		return fmt.Errorf("重置密码失败：%w", err)
+	// 认证状态存在 system_settings：一次写入新哈希并把强制改密标记置回 true，
+	// 同时清零失败计数与锁定，避免旧锁定挡住新密码。
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, item := range []struct {
+		key   string
+		value any
+	}{
+		{settings.KeyAuthPasswordHash, hash},
+		{settings.KeyAuthPasswordUpdatedAt, now},
+		{settings.KeyAuthMustChangePassword, true},
+		{settings.KeyAuthFailedLoginAttempts, 0},
+		{settings.KeyAuthLockedUntil, nil},
+	} {
+		if err := svc.Set(ctx, item.key, item.value, false); err != nil {
+			return fmt.Errorf("重置密码失败：%w", err)
+		}
 	}
 
+	// 单用户模式下所有会话 / challenge 都属于同一个主体，无条件撤销。
 	if _, err := pool.Exec(ctx,
-		`UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`, userID); err != nil {
+		`UPDATE sessions SET revoked_at = NOW() WHERE revoked_at IS NULL`); err != nil {
 		return fmt.Errorf("撤销会话失败：%w", err)
 	}
 	if _, err := pool.Exec(ctx,
-		`UPDATE auth_challenges SET consumed_at = NOW() WHERE user_id = $1 AND consumed_at IS NULL`, userID); err != nil {
+		`UPDATE auth_challenges SET consumed_at = NOW() WHERE consumed_at IS NULL`); err != nil {
 		return fmt.Errorf("撤销未消费的 challenge 失败：%w", err)
 	}
 
 	recorder := audit.New(pool)
 	if err := recorder.Write(ctx, audit.Event{
-		Action: audit.ActionUserPasswordResetCLI,
-		Detail: map[string]any{"username": username},
+		Username: "system",
+		Action:   audit.ActionUserPasswordResetCLI,
+		Detail:   map[string]any{"username": displayName},
 	}); err != nil {
 		return fmt.Errorf("写审计失败：%w", err)
 	}
 
-	fmt.Printf("已重置用户 %s 的密码，并撤销其全部会话与未消费的 challenge。\n", username)
+	fmt.Printf("已重置用户 %s 的密码，并撤销全部会话与未消费的 challenge。\n", displayName)
 	if generated {
 		fmt.Printf("新密码（只显示这一次）：%s\n", newPassword)
 	}
@@ -300,7 +314,7 @@ func generateSetupToken(ctx context.Context, pool *pgxpool.Pool) (string, error)
 		return "", err
 	}
 	svc := settings.New(pool, encKey)
-	if err := svc.Set(ctx, settings.KeySetupToken, raw, true, nil); err != nil {
+	if err := svc.Set(ctx, settings.KeySetupToken, raw, true); err != nil {
 		return "", err
 	}
 	return raw, nil

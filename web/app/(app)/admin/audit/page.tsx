@@ -311,7 +311,7 @@ function AuditAdmin() {
 /** 审计日志页。 */
 export default function AuditAdminPage() {
   return (
-    <Protected adminOnly>
+    <Protected>
       <AuditAdmin />
     </Protected>
   );

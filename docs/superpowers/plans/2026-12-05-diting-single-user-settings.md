@@ -1,5 +1,10 @@
 # 单用户模式与通用 KV 存储（system_settings）实施计划
 
+> **实施后记（2026-12-06）**：本计划已全部实施完成（T1–T9）。随后与 `feat/m1-backend`（M1.5 设置管理 / M2 向量能力 / M3 ETL·审计·合规导出）合并，合并带来的语义调整与最终口径记录在设计文档
+> `docs/superpowers/specs/2026-12-05-diting-single-user-kv-design.md` §15（版本号由 v0.4.0 顺延为 **v0.5.0**；设置目录与设置接口与 M1.5 合并；`requireAdmin` 单用户下恒放行；审计查询改按 `username`；`mcp_tokens.created_by` / `export_templates.created_by` 外键列随 0008 迁移删除）。
+> 计划正文保留原始任务编号与文件名（迁移 `0007_single_user_settings` / `0008_drop_users`，脚本 `2026-12-05-v0.4.0-*`）作为实施记录。
+
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use subagent-driven-development (recommended) or executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 把谛听从多用户改为单用户（唯一显示名 `DiTing`，登录只需密码，MFA 为可选加强），并把 `system_settings` 原地升级为承载全部系统状态的通用 KV 表（带名称/说明/默认值/类型/分组等元数据）。
@@ -46,8 +51,8 @@
 | `internal/settings/catalog.go` | 键名常量 + 键位元数据（名称/说明/类型/分组/敏感/只读/排序/默认值）的**唯一来源** |
 | `internal/auth/passkey.go` | Passkey 凭据 JSON 结构、序列化、`sign_count` 克隆检测 |
 | `internal/auth/recovery.go` | 恢复码生成、哈希、匹配与一次性标记 |
-| `internal/store/migrations/0006_single_user_settings.sql` | 扩容迁移：`system_settings` 扩列 + 元数据回填 + `users`/凭据数据搬迁 + `audit_logs.username` 新增 |
-| `internal/store/migrations/0007_drop_users.sql` | 收尾迁移：删 5 处外键列 + `audit_logs.user_id`，删 `users`/`user_passkeys`/`user_recovery_codes` |
+| `internal/store/migrations/0007_single_user_settings.sql` | 扩容迁移：`system_settings` 扩列 + 元数据回填 + `users`/凭据数据搬迁 + `audit_logs.username` 新增 |
+| `internal/store/migrations/0008_drop_users.sql` | 收尾迁移：删 5 处外键列 + `audit_logs.user_id`，删 `users`/`user_passkeys`/`user_recovery_codes` |
 | `docs/db/2026-12-05-v0.4.0-single-user-settings.sql` | 0006 的升级脚本（结构一致） |
 | `docs/db/2026-12-05-v0.4.0-drop-users.sql` | 0007 的升级脚本（结构一致） |
 | `docs/db/2026-12-05-v0.4.0-single-user-settings-rollback.sql` | 回滚脚本（尽力还原一个用户） |
@@ -73,7 +78,7 @@
 | `internal/audit/recorder.go` | `Event.UserID *uuid.UUID` → `Username string` |
 | `internal/mcp/tokens.go`、`auth.go`、`jsonrpc.go`、`audit_sink.go` | 去 `created_by` / `UserID` |
 | `internal/api/api.go` | 删 `/users` 路由组与 `requireAdmin`；`currentUser` 精简；`requireAuth` 改读 settings；`Deps` 加 `Settings` |
-| `internal/api/handlers_auth.go` | `handleSetup`/`handleLogin` 请求体改造 + 二因子骨架 |
+| `internal/api/handlers_auth.go` | `handleSetup`/`handleLogin` 请求体改造 + 二因��骨架 |
 | `internal/api/handlers_profile.go` | 改密走 settings；删「重置他人密码」；撤销改无条件 |
 | `cmd/diting/admin.go`、`cmdtoken.go`、`serve.go` | 去用户名参数、去 `resolveTokenOwner`、初始化判据改 `auth.password_hash` |
 | `internal/store/migrate_test.go` | 补 0006/0007 断言与 docs 脚本清单 |
@@ -85,7 +90,7 @@
 ### Task 1: 扩容迁移 0006 —— 扩列 + 元数据回填 + 数据搬迁
 
 **Files:**
-- Create: `internal/store/migrations/0006_single_user_settings.sql`
+- Create: `internal/store/migrations/0007_single_user_settings.sql`
 - Create: `docs/db/2026-12-05-v0.4.0-single-user-settings.sql`
 - Modify: `internal/store/migrate_test.go`（新增 `TestMigrate_SingleUserSettingsColumns`、`TestMigrate_SingleUserMovesUserData`，并把新脚本加进 `TestDocsDbScripts_MatchMigrations`（:806-812）与 `TestMigrate_CoexistsWithDocsScripts`（:904+）的 scripts 列表）
 
@@ -122,15 +127,15 @@ VALUES ('admin', '运维管理员', '$argon2id$v=19$m=65536,t=3,p=4$xxx$yyy', 'a
 Run: `go test ./internal/store/ -run 'TestMigrate_SingleUser' -v`
 Expected: FAIL —— 报 `column "name" does not exist` 或 `relation "idx_system_settings_group" does not exist`。
 
-- [ ] **Step 4: 写迁移文件 `internal/store/migrations/0006_single_user_settings.sql`**
+- [ ] **Step 4: 写迁移文件 `internal/store/migrations/0007_single_user_settings.sql`**
 
 内容（逐字写入；注释用中文）：
 
 ```sql
--- 0006_single_user_settings.sql
+-- 0007_single_user_settings.sql
 -- 单用户模式 + system_settings 通用 KV 化（扩容阶段）。
 -- 本迁移只做加法：不删列、不删表，旧版二进制仍可在迁移后的库上正常运行。
--- 破坏性清理见 0007_drop_users.sql。
+-- 破坏性清理见 0008_drop_users.sql。
 
 -- 1) system_settings 扩列：名称、类型、默认值、说明、分组、只读、排序
 ALTER TABLE system_settings ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
@@ -285,7 +290,7 @@ Expected: PASS（含 `TestDocsDbScripts_MatchMigrations`、`TestMigrate_Coexists
 - [ ] **Step 8: 提交**
 
 ```bash
-git add internal/store/migrations/0006_single_user_settings.sql docs/db/2026-12-05-v0.4.0-single-user-settings.sql internal/store/migrate_test.go
+git add internal/store/migrations/0007_single_user_settings.sql docs/db/2026-12-05-v0.4.0-single-user-settings.sql internal/store/migrate_test.go
 git commit -m "feat(db): system_settings 扩列并搬迁用户认证数据到 auth.* 键"
 ```
 
@@ -663,7 +668,7 @@ git commit -m "feat(cli): 单用户模式下重置密码与初始化令牌适配
 ### Task 7: 收尾迁移 0007 —— 删列删表
 
 **Files:**
-- Create: `internal/store/migrations/0007_drop_users.sql`
+- Create: `internal/store/migrations/0008_drop_users.sql`
 - Create: `docs/db/2026-12-05-v0.4.0-drop-users.sql`
 - Modify: `internal/store/migrate_test.go`
 
@@ -685,10 +690,10 @@ git commit -m "feat(cli): 单用户模式下重置密码与初始化令牌适配
 Run: `go test ./internal/store/ -run 'TestMigrate_SingleUserDropsUserTables|TestMigrate_AuthTableColumns' -v`
 Expected: FAIL —— `users` 表仍存在。
 
-- [ ] **Step 3: 写 `internal/store/migrations/0007_drop_users.sql`**
+- [ ] **Step 3: 写 `internal/store/migrations/0008_drop_users.sql`**
 
 ```sql
--- 0007_drop_users.sql
+-- 0008_drop_users.sql
 -- 单用户模式收尾：删除全部指向 users 的外键列，并删除用户相关表。
 -- 前置条件：0006 已把 users / user_passkeys / user_recovery_codes 的数据搬进 system_settings，
 -- 且应用代码已不再读写这些表与列。
@@ -728,7 +733,7 @@ Expected: PASS。
 - [ ] **Step 8: 提交**
 
 ```bash
-git add internal/store/migrations/0007_drop_users.sql docs/db/2026-12-05-v0.4.0-drop-users.sql internal/store/migrate_test.go
+git add internal/store/migrations/0008_drop_users.sql docs/db/2026-12-05-v0.4.0-drop-users.sql internal/store/migrate_test.go
 git commit -m "feat(db): 删除 users 及用户外键列，完成单用户模式收尾"
 ```
 

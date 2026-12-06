@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 
 	"github.com/diting/diting/internal/audit"
 	"github.com/diting/diting/internal/config"
@@ -95,10 +94,10 @@ func TestTriggerETLSyncAccepted(t *testing.T) {
 	env := newOpsEnv(t)
 
 	var gotSource string
-	var gotActor *uuid.UUID
-	env.server.deps.SyncTrigger = func(source string, actorID *uuid.UUID) error {
+	var gotActor string
+	env.server.deps.SyncTrigger = func(source string, actor string) error {
 		gotSource = source
-		gotActor = actorID
+		gotActor = actor
 		return nil
 	}
 
@@ -120,8 +119,8 @@ func TestTriggerETLSyncAccepted(t *testing.T) {
 	if gotSource != "nvd" {
 		t.Errorf("触发器收到的来源 = %q，期望 nvd", gotSource)
 	}
-	if gotActor == nil {
-		t.Error("触发器应收到触发者（管理员）ID")
+	if gotActor == "" {
+		t.Error("触发器应收到触发者用户名")
 	}
 }
 
@@ -129,7 +128,7 @@ func TestTriggerETLSyncAccepted(t *testing.T) {
 func TestTriggerETLSyncRejectsUnknownSource(t *testing.T) {
 	env := newOpsEnv(t)
 
-	env.server.deps.SyncTrigger = func(source string, actorID *uuid.UUID) error {
+	env.server.deps.SyncTrigger = func(source string, actor string) error {
 		t.Error("未启用的来源不应触发同步")
 		return nil
 	}
@@ -154,7 +153,7 @@ func TestTriggerETLSyncConflictWhenRunning(t *testing.T) {
 		t.Fatalf("写入 sync_runs 失败：%v", err)
 	}
 
-	env.server.deps.SyncTrigger = func(source string, actorID *uuid.UUID) error {
+	env.server.deps.SyncTrigger = func(source string, actor string) error {
 		t.Error("正在同步的来源不应重复触发")
 		return nil
 	}
@@ -269,7 +268,6 @@ func TestListAuditLogsInvalidParams(t *testing.T) {
 	env := newOpsEnv(t)
 
 	cases := []string{
-		auditLogsTestPath + "?user_id=not-a-uuid",
 		auditLogsTestPath + "?mcp_token_id=not-a-uuid",
 		auditLogsTestPath + "?from=yesterday",
 		auditLogsTestPath + "?page=abc",
@@ -282,6 +280,40 @@ func TestListAuditLogsInvalidParams(t *testing.T) {
 		if rr.Code != http.StatusBadRequest {
 			t.Errorf("路径 %s 应返回 400，实际 %d", path, rr.Code)
 		}
+	}
+}
+
+// TestListAuditLogsFilterByUsername 断言按用户名过滤审计日志。
+//
+// 单用户模式下审计记录用 username 标识操作者，不再有用户 ID。
+func TestListAuditLogsFilterByUsername(t *testing.T) {
+	env := newOpsEnv(t)
+
+	if env.server.deps.Audit == nil {
+		env.server.deps.Audit = audit.New(env.pool)
+	}
+	if err := env.server.deps.Audit.Write(t.Context(), audit.Event{
+		Username: "DiTing",
+		Action:   audit.ActionMCPToolCall,
+		Detail:   map[string]any{"tool": "search"},
+	}); err != nil {
+		t.Fatalf("写入审计事件失败：%v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, auditLogsTestPath+"?username=DiTing", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: env.cookie})
+	rr := httptest.NewRecorder()
+	env.router.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("状态码应为 200，实际 %d（响应体：%s）", rr.Code, rr.Body.String())
+	}
+	var resp auditLogsResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析响应失败：%v", err)
+	}
+	if len(resp.Items) != 1 || resp.Items[0].Username != "DiTing" {
+		t.Errorf("按用户名过滤的结果不符：%+v", resp.Items)
 	}
 }
 
@@ -358,7 +390,7 @@ func TestListETLSourcesIncludesEnabledAVD(t *testing.T) {
 	env := newOpsEnv(t)
 	env.server.deps.Settings = settings.New(env.pool, []byte("0123456789abcdef0123456789abcdef"))
 
-	if err := env.server.deps.Settings.Set(context.Background(), settings.KeyETLAVDEnabled, "true", false, nil); err != nil {
+	if err := env.server.deps.Settings.Set(context.Background(), settings.KeyETLAVDEnabled, "true", false); err != nil {
 		t.Fatalf("写入 AVD 开关失败：%v", err)
 	}
 

@@ -27,6 +27,7 @@ import type { SettingItem, SettingsResponse, SettingsTestResponse } from "@/lib/
 
 /** 分组标题与说明。 */
 const GROUP_META: Record<string, { title: string; description: string }> = {
+  auth: { title: "认证", description: "单用户模式下的账号状态，只读展示。" },
   embedding: { title: "向量服务", description: "语义检索的向量模型接入参数。" },
   rerank: { title: "重排服务", description: "检索结果重排（rerank）服务接入参数。" },
   ai: { title: "AI 代理", description: "访问外部服务时使用的代理。" },
@@ -34,7 +35,7 @@ const GROUP_META: Record<string, { title: string; description: string }> = {
 };
 
 /** 分组展示顺序。 */
-const GROUP_ORDER = ["embedding", "rerank", "ai", "etl"];
+const GROUP_ORDER = ["auth", "embedding", "rerank", "ai", "etl"];
 
 /** 设置项类型是布尔。 */
 function isBoolItem(item: SettingItem): boolean {
@@ -328,7 +329,7 @@ function SettingsAdmin() {
 /** 系统设置页。 */
 export default function SettingsAdminPage() {
   return (
-    <Protected adminOnly>
+    <Protected>
       <SettingsAdmin />
     </Protected>
   );

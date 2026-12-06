@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 
 	"github.com/diting/diting/internal/audit"
 	"github.com/diting/diting/internal/embedding"
@@ -123,18 +122,12 @@ func (s *server) handleUpdateSettings(c *gin.Context) {
 			return
 		}
 
-		var actorID *uuid.UUID
-		if user := currentUserOf(c); user != nil {
-			id := user.ID
-			actorID = &id
-		}
-
 		if clear {
 			if err := s.deps.Settings.Delete(ctx, key); err != nil {
 				respondError(c, http.StatusInternalServerError, codeInternal, "清除设置失败")
 				return
 			}
-		} else if err := s.deps.Settings.Set(ctx, key, value, item.Type == settings.TypeSecret, actorID); err != nil {
+		} else if err := s.deps.Settings.Set(ctx, key, value, item.IsSecret); err != nil {
 			respondError(c, http.StatusInternalServerError, codeInternal, "写入设置失败")
 			return
 		}
@@ -142,9 +135,10 @@ func (s *server) handleUpdateSettings(c *gin.Context) {
 	}
 
 	s.writeAudit(c, audit.Event{
-		Action: audit.ActionSettingsUpdate,
-		Detail: map[string]any{"keys": changed},
-		IP:     s.clientIP(c),
+		Username: currentUsernameOf(c),
+		Action:   audit.ActionSettingsUpdate,
+		Detail:   map[string]any{"keys": changed},
+		IP:       s.clientIP(c),
 	})
 
 	c.JSON(http.StatusOK, gin.H{"updated": changed})
@@ -181,9 +175,10 @@ func (s *server) handleTestSettings(c *gin.Context) {
 	}
 
 	s.writeAudit(c, audit.Event{
-		Action: audit.ActionSettingsTest,
-		Detail: map[string]any{"target": target, "ok": resp.OK},
-		IP:     s.clientIP(c),
+		Username: currentUsernameOf(c),
+		Action:   audit.ActionSettingsTest,
+		Detail:   map[string]any{"target": target, "ok": resp.OK},
+		IP:       s.clientIP(c),
 	})
 
 	c.JSON(http.StatusOK, resp)
@@ -350,7 +345,7 @@ func (s *server) settingsItemView(ctx context.Context, item settings.Item) (sett
 
 	envDefault := s.envDefaultFor(item.Key)
 
-	if item.Type == settings.TypeSecret {
+	if item.IsSecret {
 		configured := strings.TrimSpace(envDefault) != ""
 		hint := ""
 		if s.deps.Settings != nil {

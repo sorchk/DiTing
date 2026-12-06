@@ -60,10 +60,11 @@ type Response struct {
 }
 
 // TokenInfo 是 MCP 令牌信息。
+//
+// 单用户模式下令牌没有「归属用户」的概念，因此不含创建人字段。
 type TokenInfo struct {
-	ID        uuid.UUID
-	Name      string
-	CreatedBy uuid.UUID
+	ID   uuid.UUID
+	Name string
 }
 
 // TokenVerifier 校验 MCP 令牌。
@@ -76,8 +77,11 @@ type TokenVerifier interface {
 var ErrInvalidToken = errors.New("令牌无效")
 
 // AuditEvent 是一条审计事件。
+//
+// Username 的取值口径与 audit.Event 一致：用户操作写 DiTing，
+// 系统触发留空（由 audit 包统一记成 system）。
 type AuditEvent struct {
-	UserID     *uuid.UUID
+	Username   string
 	MCPTokenID *uuid.UUID
 	Action     string
 	Detail     string
@@ -176,7 +180,7 @@ func discoverResponse(id json.RawMessage, deps Deps) *Response {
 	}
 	version := deps.ServerVersion
 	if version == "" {
-		version = "0.4.0"
+		version = "0.6.0"
 	}
 	return &Response{
 		JSONRPC: "2.0",
@@ -336,7 +340,7 @@ func mergeMetaEnhancement(base map[string]any, deps Deps, state *EnhancementStat
 	}
 	version := deps.ServerVersion
 	if version == "" {
-		version = "0.4.0"
+		version = "0.6.0"
 	}
 	base[MetaServerInfo] = ServerMeta(name, version)
 	// 回显协商后的协议版本，客户端可直接确认双方版本一致。
