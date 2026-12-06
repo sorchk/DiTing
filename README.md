@@ -12,14 +12,14 @@
 | --- | --- | --- |
 | 多源 ETL | cvelistV5 / NVD / OSV 每日增量同步（OSV 为全量快照包 + ETag 短路）；CNNVD 走手工导入；AVD 为默认关闭的可选补充源 | ✅ |
 | 漏洞检索 | 结构化模糊 + 版本区间判定 + 排序分页；关键字按「标题/描述包含」匹配（命中 trigram 索引）；真实数据量下 P95 263ms（目标 ≤500ms） | ✅ |
-| 账号与认证 | 单用户模式：显示名默认 DiTing，登录只需密码；会话、TOTP 动态口令二次因子与一次性恢复码 | 密码登录 ✅，TOTP/恢复码 ✅ M1.5-01/05，浏览器实测 ✅ M1.5-09（见 `docs/browser-compat.md`），Passkey ⏳ M1.5-02～04 |
+| 账号与认证 | 单用户模式：显示名默认 DiTing，登录只需密码；会话、TOTP 动态口令二次因子、一次性恢复码与 Passkey（WebAuthn） | 密码登录 ✅，TOTP/恢复码 ✅ M1.5-01/05，浏览器实测 ✅ M1.5-09（见 `docs/browser-compat.md`），Passkey ✅ M1.5-02～04 |
 | MCP 服务 | 自研 Streamable HTTP MCP（2026-07-28 规范，兼带 2025-11-25 兼容层） | ✅ |
 | 管理接口 | MCP 令牌、系统设置（KV 元数据驱动）、审计 | ✅ |
 | 语义检索 | pgvector + Embedding（OpenAI 兼容）；未配置/故障/回填未完成时自动降级并标记原因 | ✅ M2 |
 | 结果重排 | Cross-Encoder 重排（OpenAI 兼容 `/v1/rerank`）；未配置/超时/异常时保留原排序并标记原因 | ✅ M3-01 |
 | 运维与审计 | 同步状态、手动触发同步、向量回填进度；审计日志按动作/时间只读查询 | ✅ M3-04 |
 | 合规导出 | 按检索口径导出 CSV / Excel，字段映射可自定义并存成模板，编号可追溯 | ✅ M3-03 |
-| Web 前端 | Next.js 静态导出，由 Go 内嵌托管；初始化、登录（含二次因子）、个人中心（OTP 绑定与恢复码）、检索、令牌管理、系统设置、同步运维、审计日志、合规导出可用 | ✅ |
+| Web 前端 | Next.js 静态导出，由 Go 内嵌托管；初始化、登录（密码 + OTP / 恢复码 / Passkey 二次因子，Passkey 免密登录）、个人中心（OTP 绑定、恢复码、Passkey 管理）、检索、令牌管理、系统设置、同步运维、审计日志、合规导出可用 | ✅ |
 
 ## 架构
 
@@ -176,6 +176,7 @@ docs/                  设计与计划文档、数据库升级脚本
 
 - 部署文档：`docs/deployment.md`（内网运维独立上线手册：环境变量、反向代理、初始化与破窗、MCP 接入、磁盘预算、备份、故障排查、上线安全清单）
 - 设计文档：`docs/superpowers/specs/2026-12-04-diting-design.md`
+- Passkey 设计文档：`docs/superpowers/specs/2026-12-06-diting-passkey-design.md`
 - 实施计划：`docs/superpowers/plans/2026-12-04-diting-m1-backend.md`
 - 开发说明：`docs/README-dev.md`
 - 前端说明：`docs/web-frontend.md`

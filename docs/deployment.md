@@ -99,7 +99,7 @@ Makefile 目标：`build`（前端 + 后端）、`test`、`lint`、`migrate`、`
 
 | 变量 | 默认 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `WEBAUTHN_RP_ID` | `localhost` | 用 Passkey 时必填 | 必须是浏览器地址栏里的域名，**不能是 IP**。 |
+| `WEBAUTHN_RP_ID` | `localhost` | 用 Passkey 时必填 | 必须是浏览器地址栏里的域名，**不能是 IP**。配成 IP 时服务照常启动，但 Passkey 功能会自动关闭（登录页不显示入口，`GET /api/v1/auth/passkey/status` 会说明原因）。 |
 | `WEBAUTHN_RP_ORIGIN` | 等于 `PUBLIC_ORIGIN` | 否 | **必须与 `PUBLIC_ORIGIN` 一致**，否则启动即报配置错误。 |
 | `WEBAUTHN_RP_NAME` | `谛听` | 否 | 显示名。 |
 
@@ -665,6 +665,7 @@ curl -sS http://127.0.0.1:9191/healthz
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
 | 启动报 `WEBAUTHN_RP_ORIGIN ... 必须与 PUBLIC_ORIGIN 一致` | 两个 origin 不一致 | 改成同一个值 |
+| 登录页没有「使用 Passkey 登录」按钮 | Passkey 未启用：浏览器不支持 WebAuthn，或 `WEBAUTHN_RP_ID` 配成了 IP / 与实际访问域名不一致 | 看 `GET /api/v1/auth/passkey/status` 的 `available` 与 `reason`；把 RP ID 改成浏览器地址栏里的域名 |
 | 迁移报 `type "vector" does not exist` | 没装 pgvector | 超级用户装 `CREATE EXTENSION vector` |
 | 迁移报 `column does not have dimensions` | HNSW 建在无维度列上 | 确认迁移顺序完整（0007 必须在前面） |
 | 写操作返回 403 `csrf_failed` | 缺 `X-DiTing-Request: 1` 或 Origin 不匹配 | 从 `PUBLIC_ORIGIN` 发请求，带上该头 |

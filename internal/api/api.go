@@ -59,6 +59,11 @@ const (
 	// codeChallengeInvalid 表示二次因子验证流程（challenge）无效、已过期或已被消费。
 	codeChallengeInvalid = "challenge_invalid"
 	codeInternal         = "internal_error"
+	// codePasskeyUnavailable 表示服务端没有启用 Passkey
+	//（典型原因：WEBAUTHN_RP_ID 配成了 IP，浏览器不允许）。
+	codePasskeyUnavailable = "passkey_unavailable"
+	// codeNotFound 表示目标对象不存在。
+	codeNotFound = "not_found"
 )
 
 // Deps 是构造路由所需的依赖。
@@ -110,11 +115,17 @@ type Deps struct {
 type server struct {
 	deps    Deps
 	limiter *auth.Limiter
+	// passkeys 是 Passkey 协议服务。
+	//
+	// 构造失败（例如 WEBAUTHN_RP_ID 配成了 IP，浏览器不允许）为 nil：
+	// 这时 Passkey 相关接口返回 503，其余功能照常工作。
+	passkeys *auth.PasskeyService
 }
 
 // NewRouter 构造 gin 路由。
 func NewRouter(deps Deps) *gin.Engine {
 	s := &server{deps: deps, limiter: auth.NewLimiter(deps.Pool, deps.Settings)}
+	s.passkeys = newPasskeyService(deps.Cfg)
 
 	r := gin.New()
 	r.Use(gin.Recovery())
@@ -128,10 +139,11 @@ func NewRouter(deps Deps) *gin.Engine {
 	v1.POST("/auth/logout", s.handleLogout)
 	v1.GET("/auth/me", s.requireAuth(), s.handleMe)
 
-	// 二次因子登录：路径与设计文档 §8 对齐。
-	// OTP 与恢复码已在下面注册真实实现；Passkey 尚未实现，统一返回 501。
-	v1.POST("/auth/login/passkey/options", s.handleNotImplemented("Passkey 登录"))
-	v1.POST("/auth/login/passkey/verify", s.handleNotImplemented("Passkey 登录"))
+	// Passkey（M1.5-02 / M1.5-03 / M1.5-04）：
+	// 免密登录（可发现凭据）与「密码 + Passkey」的第二因子登录。
+	v1.GET("/auth/passkey/status", s.handlePasskeyStatus)
+	v1.POST("/auth/login/passkey/options", s.handleLoginPasskeyOptions)
+	v1.POST("/auth/login/passkey/verify", s.handleLoginPasskeyVerify)
 
 	// 单用户模式：用户管理接口整组删除（GET/POST /users、PATCH /users/{id}、
 	// POST /users/{id}/reset-password），破窗改由 `diting admin reset-password` 承担。
@@ -155,6 +167,13 @@ func NewRouter(deps Deps) *gin.Engine {
 	profile.POST("/otp/confirm", s.handleOTPConfirm)
 	profile.POST("/otp/disable", s.handleOTPDisable)
 	profile.POST("/recovery/regenerate", s.handleRecoveryRegenerate)
+
+	// Passkey 管理（M1.5-02 / M1.5-04）：注册、列表、删除。
+	profile.GET("/passkeys", s.handleListPasskeys)
+	profile.POST("/passkeys/options", s.handlePasskeyRegisterOptions)
+	profile.POST("/passkeys/verify", s.handlePasskeyRegisterVerify)
+	profile.POST("/passkeys/reauth", s.handlePasskeyReauthOptions)
+	profile.DELETE("/passkeys/:id", s.handleDeletePasskey)
 
 	// MCP 端点：独立于 REST 前缀，用 Bearer Token 认证。
 	if deps.MCPHandler != nil {

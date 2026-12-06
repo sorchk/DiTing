@@ -3,6 +3,11 @@
 // 字段名与后端 internal/api 的 JSON 序列化结果一一对应（snake_case），
 // 设计文档 §9 约定前端与后端使用同一套 snake_case 字段名。
 
+import type { PasskeyAssertionOptions, PasskeyCreationOptions } from "@/lib/passkey";
+
+// WebAuthn 选项类型定义在 lib/passkey，这里转出去方便统一引用。
+export type { PasskeyAssertionOptions, PasskeyCreationOptions };
+
 /**
  * 当前登录用户（GET /auth/me 的返回体）。
  *
@@ -283,3 +288,50 @@ export interface ProfileUpdateResponse {
   ok: boolean;
   username: string;
 }
+
+/**
+ * Passkey 可用性（GET /auth/passkey/status）。
+ *
+ * available 为 false 时通常是用 IP 访问：浏览器要求 WebAuthn 的
+ * 依赖方 ID 必须是域名。
+ */
+export interface PasskeyStatus {
+  available: boolean;
+  rp_id: string;
+  reason?: string;
+}
+
+/** Passkey 凭据视图（GET /profile/passkeys 的一项）。 */
+export interface PasskeyCredentialView {
+  id: string;
+  name: string;
+  created_at: string;
+  last_used_at: string | null;
+  transports: string[];
+  aaguid: string;
+  backup_eligible: boolean;
+  backup_state: boolean;
+}
+
+/** Passkey 凭据列表响应（GET /profile/passkeys）。 */
+export interface PasskeyListResponse {
+  passkeys: PasskeyCredentialView[];
+}
+
+/**
+ * Passkey 挑战响应（POST /profile/passkeys/options、/profile/passkeys/reauth、
+ * /auth/login/passkey/options）。
+ *
+ * public_key 就是 WebAuthn 的选项对象，前端交给 navigator.credentials 即可。
+ */
+export interface PasskeyOptionsResponse {
+  challenge_id: string;
+  public_key: PasskeyCreationOptions | PasskeyAssertionOptions;
+}
+
+/** Passkey 注册结果（POST /profile/passkeys/verify）。 */
+export interface PasskeyRegisterResponse {
+  ok: boolean;
+  passkey: PasskeyCredentialView;
+}
+

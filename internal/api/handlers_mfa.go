@@ -654,6 +654,14 @@ func (s *server) consumeChallenge(ctx context.Context, id uuid.UUID) bool {
 
 // completeLogin 建立会话并返回登录结果。
 func (s *server) completeLogin(c *gin.Context, authLevel string) {
+	s.completeLoginStage(c, authLevel, "second_factor")
+}
+
+// completeLoginStage 建立会话并返回登录结果，同时记录登录阶段。
+//
+// stage 是审计里的阶段标识：second_factor 表示密码之后又走了一次因子，
+// passkey 表示本次登录由 Passkey 完成。
+func (s *server) completeLoginStage(c *gin.Context, authLevel, stage string) {
 	ctx := c.Request.Context()
 	ip := s.clientIP(c)
 
@@ -667,7 +675,7 @@ func (s *server) completeLogin(c *gin.Context, authLevel string) {
 	s.writeAudit(c, audit.Event{
 		Username: usernameOf(c),
 		Action:   audit.ActionLogin,
-		Detail:   map[string]any{"failed": false, "stage": "second_factor", "auth_level": authLevel},
+		Detail:   map[string]any{"failed": false, "stage": stage, "auth_level": authLevel},
 		IP:       ip,
 	})
 

@@ -57,7 +57,7 @@ Gin 桥接	P0	MCP handler 实现 http.Handler 接口，通过 gin.WrapH 挂载�
 层级	指定技术	集成要点与边界
 后端框架	Go + Gin	业务路由使用 Gin。MCP handler 实现 http.Handler，通过 gin.WrapH 桥接，不将 MCP 逻辑写入 Gin Context。
 MCP 传输	自研 Streamable HTTP	对齐 2026-07-28 无状态规范。抽象层接口为 HandleJSONRPC(ctx, req) (*JSONRPCResponse, error)，传输细节（JSON/SSE 响应决策）在 HTTP 层处理。
-Passkey	**未引入**（原定 github.com/go-passkeys/go-passkeys）	Passkey 属 M1.5-02～04，尚未实现。计划口径：relying party 侧凭证验证，RP ID 与 Origin 必须与实际访问地址严格一致（见部署文档 §3.2 的 WEBAUTHN_RP_ID / WEBAUTHN_RP_ORIGIN）。
+Passkey	github.com/go-webauthn/webauthn v0.18.2	已实现（M1.5-02～04）。relying party 侧凭证验证：注册与断言都走上游协议库，凭据列表存 `auth.passkeys`（JSON 数组），WebAuthn 挑战态存 `auth_challenges.state`。RP ID 与 Origin 必须与实际访问地址严格一致（见部署文档 §3.2 的 WEBAUTHN_RP_ID / WEBAUTHN_RP_ORIGIN）；用 IP 访问时浏览器不允许使用 Passkey，服务端会据此关闭该功能。
 TOTP	**自实现**（internal/auth/totp.go，未引入 github.com/pquerna/otp）	RFC 6238 标准实现：6 位数字、30s 窗口、SHA1、±1 步长容差。secret 使用 AES-GCM 加密后存储（密钥来自 OTP_ENCRYPTION_KEY 环境变量），恢复码只存 SHA-256 摘要。自实现的原因：避免为一个 200 行的算法引入第三方依赖（TOTP 依赖极简原则）。
 密码哈希	golang.org/x/crypto/argon2	Argon2id，参数：time=3, memory=64MB, threads=4。
 JWT	**未引入**（原定 github.com/golang-jwt/jwt/v5）	MCP 改用静态 Bearer Token（摘要校验，见 §2.3 偏差说明），不需要签发与验签。
@@ -193,7 +193,7 @@ M1.5: 多因子认证完整实现
 
     TOTP 配置流程（二维码 + 验证码确认 + 恢复码生成）。
 
-    Passkey 注册/验证（go-passkeys，多设备支持，sign_count 更新）。
+    Passkey 注册/验证（go-webauthn，多设备支持，sign_count 更新）。
 
     个人中心全部功能。
 
@@ -238,16 +238,16 @@ M3: 重排序 + 可选源 + 交付
     ☑
 
     Passkey 注册（多设备，命名）
-    □
+    ☑
 
     Passkey 登录（作为第二因子）
-    □
+    ☑
 
     Passkey 独立登录（discoverable credentials）
-    □
+    ☑
 
     Passkey 删除（需密码 + 该 Passkey 验证）
-    □
+    ☑
 
     恢复码查看/重新生成（需密码 + OTP/Passkey）（明文只在生成时展示一次，不能再次查看；已上线）
     ☑
@@ -358,13 +358,13 @@ pnpm ls @radix-ui/* && exit 1 || echo "OK: No Radix UI found"
 # 后端依赖（实际使用的全部依赖）
 go get golang.org/x/crypto/argon2   # 口令散列（Argon2id）
 # 其余原定依赖均未引入，实现改为标准库自研或改口径：
-#   go-passkeys   → Passkey 尚未实现（M1.5-02～04）
 #   pquerna/otp   → TOTP 自实现（internal/auth/totp.go，RFC 6238）
 #   golang-jwt   → MCP 改用静态 Bearer Token（摘要校验）
 #   gocolly       → AVD 用 net/http + 正则解析（列表页服务端渲染）
 go get github.com/gin-gonic/gin    # HTTP 框架
 go get github.com/jackc/pgx/v5      # PostgreSQL 驱动
 go get github.com/google/uuid       # UUID
+go get github.com/go-webauthn/webauthn  # Passkey（WebAuthn）协议栈
 ```
 
 附录 B: 与实现的偏差对照
@@ -377,8 +377,8 @@ go get github.com/google/uuid       # UUID
 | B2 | TOTP 用 github.com/pquerna/otp | 自实现 internal/auth/totp.go（RFC 6238，6 位/30s/SHA1/±1 步） | 算法本体约 200 行，为它引入第三方依赖不划算；已用 RFC 官方测试向量校验 | §3、§9 |
 | B3 | ETL 爬虫用 github.com/gocolly/colly | net/http + 行/单元格正则 | AVD 列表页是服务端渲染表格，正则足够；站点分页页有反爬保护，DOM 解析也解决不了分页 | §3、§2.1 |
 | B4 | AVD 列表页含「漏洞类型」字段 | 实际字段为 AVD 编号、标题、CWE、披露时间、关联 CVE（无类型） | 站点实际渲染内容如此 | §2.1 |
-| B5 | Passkey 用 go-passkeys（已进技术栈表） | 尚未实现，依赖也未引入 | M1.5-02～04 排在 MFA 主线之后；实现前需先裁定是否允许新增 Go 依赖 | §3、§9（4 项未勾选） |
+| B5 | Passkey 用 go-passkeys（已进技术栈表） | 改用 github.com/go-webauthn/webauthn v0.18.2（M1.5-02～04 已实现） | go-passkeys 未进入可用版本；上游 go-webauthn 覆盖注册、断言、可发现凭据与克隆检测，且不引入 UI 库 | §3、§9（4 项已勾选） |
 | B6 | JWT 技术栈列入 go.mod 依赖清单 | 未引入 | 随 B1 一并取消 | §3、附录 A |
 | B7 | 关键字过滤按整段文本相似度（`similarity(...) > 0.15`）匹配 | 按「标题或描述包含关键字」匹配（ILIKE 子串包含；多个词需全部出现、大小写不敏感） | 整段文本相似度阈值实际不成立：真库实测 product='nginx' 的 491 条漏洞加上关键字后只剩 4 条，属于误杀；且 `similarity()` 走不了 trigram 索引，真库实测全表扫描 25 秒。改用 ILIKE 后能命中 `idx_vuln_text_trgm`（Bitmap Index Scan），真库实测 keyword='nginx' 约 22ms | §2.5、§9 验收项 |
 
-尚未落地但已在 PRD 内的项：Passkey 全套（M1.5-02～04）、单用户模式 + system_settings 通用 KV 重构。
+尚未落地但已在 PRD 内的项：无（Passkey 全套 M1.5-02～04 与单用户模式 + system_settings 通用 KV 重构均已落地）。

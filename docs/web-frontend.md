@@ -101,9 +101,9 @@ make web-check      # 前端静态检查全集
 | 页面 | 状态 | 用到的接口 |
 | --- | --- | --- |
 | `/setup` | 已实现 | `POST /api/v1/setup`（`{password,display_name,bootstrap_token}`） |
-| `/login` | 已实现 | `POST /api/v1/auth/login`（`{password}`，单用户模式不填用户名） |
+| `/login` | 已实现 | `POST /api/v1/auth/login`（`{password}`，单用户模式不填用户名）；`POST /api/v1/auth/login/otp`、`/auth/login/recovery`、`/auth/login/passkey/options` + `/auth/login/passkey/verify`（二次因子与免密登录）；`GET /api/v1/auth/passkey/status`（决定是否显示 Passkey 入口） |
 | `/search` | 已实现 | `POST /api/v1/vulnerabilities/search` |
-| `/profile` | 部分实现 | `POST /api/v1/profile/password`；OTP/Passkey/恢复码待后端 |
+| `/profile` | 已实现 | `POST /api/v1/profile/password`、`PATCH /api/v1/profile`、`GET /api/v1/profile/factors`；`POST /api/v1/profile/otp/setup`、`/otp/confirm`、`/otp/disable`；`POST /api/v1/profile/recovery/regenerate`；`GET /api/v1/profile/passkeys`、`POST /profile/passkeys/options` + `/profile/passkeys/verify`（注册）、`POST /profile/passkeys/reauth` + `DELETE /profile/passkeys/:id`（删除，需密码 + 该 Passkey 验证） |
 | `/admin/tokens` | 已实现 | `GET/POST /api/v1/mcp-tokens`、`POST /api/v1/mcp-tokens/:id/revoke` |
 | `/admin/etl` | 已实现 | `GET /api/v1/etl/sources`、`POST /api/v1/etl/sources/:name/sync`、`GET /api/v1/etl/backfill` |
 | `/admin/settings` | 已实现 | `GET /api/v1/settings`（按元数据渲染）、`PATCH /api/v1/settings`（保存 / 清除单项）、`POST /api/v1/settings/test`（连通性测试） |
@@ -138,7 +138,10 @@ make web-check      # 前端静态检查全集
 
 ## 6. 还没做的部分
 
-- 登录页的 OTP / Passkey / 恢复码三种方式（等后端 `/auth/login/otp`、`/auth/login/passkey/*`、`/auth/login/recovery`；后端已就位但返回 501 `not_implemented`）。
-- 个人中心的 OTP 二维码、Passkey 管理、恢复码重新生成（等 `/profile/otp/*`、`/profile/passkeys`、`/profile/recovery-codes`）。
-- 登录页与个人中心的二次因子入口（后端 `/auth/login/otp`、`/auth/login/passkey/*`、`/auth/login/recovery` 与 `/profile/otp/*`、`/profile/passkeys`、`/profile/recovery-codes` 已就位但返回 501 `not_implemented`）。
 - 语义检索 / Rerank 开关（M2 后端就绪后打开开关与降级提示）。
+
+已经做掉的部分（v0.6.0 起）：
+
+- 登录页的 OTP / 恢复码二次因子（后端 `/auth/login/otp`、`/auth/login/recovery`）。
+- 登录页的 Passkey 入口：免密登录（`/auth/login/passkey/options` + `/auth/login/passkey/verify`，可发现凭据）与作为第二因子的 Passkey 校验；浏览器不支持 WebAuthn 或服务端未启用时自动隐藏入口。
+- 个人中心的 OTP 二维码绑定、恢复码重新生成、Passkey 注册（多设备命名）与删除（需当前密码 + 该 Passkey 一次验证）。

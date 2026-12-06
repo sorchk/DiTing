@@ -8,13 +8,15 @@
 //   POST /auth/login          → {ok, username} 或 {need_second_factor, challenge_id, available_factors}
 //   POST /auth/login/otp      → {ok, username, auth_level}
 //   POST /auth/login/recovery → {ok, username, auth_level}
+//   POST /auth/login/passkey/options → {challenge_id, public_key}
+//   POST /auth/login/passkey/verify  → {ok, username, auth_level}
 //
 // need_second_factor 为 true 时还没有建立会话，必须再走一步验证。
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { KeyRound, Loader2, LogIn, ShieldCheck } from "lucide-react";
+import { Fingerprint, KeyRound, Loader2, LogIn, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
 
 import { useAuth } from "@/components/auth-provider";
@@ -24,10 +26,18 @@ import { Input } from "@/components/ui/input";
 import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp";
 import { Label } from "@/components/ui/label";
 import { ApiError, apiGet, apiPost, errorMessage } from "@/lib/api";
-import type { LoginResponse, SecondFactorLoginResponse, SessionUser } from "@/lib/types";
+import { getPasskeyAssertion, isPasskeySupported } from "@/lib/passkey";
+import type {
+  LoginResponse,
+  PasskeyAssertionOptions,
+  PasskeyOptionsResponse,
+  PasskeyStatus,
+  SecondFactorLoginResponse,
+  SessionUser,
+} from "@/lib/types";
 
 /** 二次因子方式。 */
-type Factor = "otp" | "recovery";
+type Factor = "otp" | "recovery" | "passkey";
 
 /** 待完成的二次因子登录。 */
 interface PendingSecondFactor {
@@ -47,6 +57,26 @@ function LoginPage() {
   const [submitting, setSubmitting] = useState(false);
   // 系统尚未初始化时为真：展示「前往初始化」的提示条。
   const [notInitialized, setNotInitialized] = useState(false);
+  // 服务端是否可用 Passkey（用 IP 访问时不可用）。
+  const [passkeyAvailable, setPasskeyAvailable] = useState(false);
+  // Passkey 仪式进行中：单独一个忙碌态，避免和密码登录互相干扰。
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+
+  // 登录页要决定是否展示「使用 Passkey 登录」按钮，需要先问服务端。
+  useEffect(() => {
+    if (!isPasskeySupported()) return;
+    let cancelled = false;
+    apiGet<PasskeyStatus>("/auth/passkey/status")
+      .then((status) => {
+        if (!cancelled) setPasskeyAvailable(status.available);
+      })
+      .catch(() => {
+        // 拿不到状态就不显示 Passkey 入口，不影响密码登录。
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   /** 二次因子通过后统一取一次用户信息，决定跳转目标。 */
   async function finishLogin() {
@@ -54,6 +84,51 @@ function LoginPage() {
     setUser(me);
     toast.success("登录成功");
     router.replace(me.must_change_password ? "/profile" : "/search");
+  }
+
+  /**
+   * 走一遍 Passkey 断言并提交校验。
+   *
+   * challengeID 为空表示免密登录（可发现凭据）；
+   * 非空表示「密码 + Passkey」的第二因子。
+   */
+  async function runPasskeyAssertion(challengeID: string) {
+    const options = await apiPost<PasskeyOptionsResponse>("/auth/login/passkey/options", {
+      challenge_id: challengeID,
+    });
+    const credential = await getPasskeyAssertion(options.public_key as PasskeyAssertionOptions);
+    await apiPost<SecondFactorLoginResponse>("/auth/login/passkey/verify", {
+      challenge_id: options.challenge_id,
+      credential,
+    });
+  }
+
+  /** 免密登录：用 Passkey 直接登录。 */
+  async function handlePasskeyLogin() {
+    if (passkeyBusy) return;
+    setPasskeyBusy(true);
+    try {
+      await runPasskeyAssertion("");
+      await finishLogin();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setPasskeyBusy(false);
+    }
+  }
+
+  /** 第二因子：用 Passkey 完成「密码 + Passkey」登录。 */
+  async function handlePasskeyFactor() {
+    if (passkeyBusy || !pending) return;
+    setPasskeyBusy(true);
+    try {
+      await runPasskeyAssertion(pending.challengeId);
+      await finishLogin();
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setPasskeyBusy(false);
+    }
   }
 
   async function handlePasswordLogin(event: React.FormEvent<HTMLFormElement>) {
@@ -238,6 +313,28 @@ function LoginPage() {
                   </form>
                 ) : null}
 
+                {pending.factors.includes("passkey") ? (
+                  <div className="space-y-2">
+                    <Button
+                      type="button"
+                      className="w-full"
+                      variant="outline"
+                      disabled={passkeyBusy}
+                      onClick={handlePasskeyFactor}
+                    >
+                      {passkeyBusy ? (
+                        <Loader2 className="size-4 animate-spin" aria-hidden />
+                      ) : (
+                        <Fingerprint className="size-4" aria-hidden />
+                      )}
+                      用 Passkey 验证
+                    </Button>
+                    <p className="text-xs text-muted-foreground">
+                      使用已注册的 Passkey 完成第二步验证，密码仍然需要先输入。
+                    </p>
+                  </div>
+                ) : null}
+
                 <Button type="button" variant="ghost" className="w-full" onClick={backToPassword}>
                   返回重新输入密码
                 </Button>
@@ -294,6 +391,28 @@ function LoginPage() {
                     登录
                   </Button>
                 </form>
+
+                {passkeyAvailable ? (
+                  <div className="mt-4 space-y-2">
+                    <Button
+                      type="button"
+                      className="w-full"
+                      variant="outline"
+                      disabled={passkeyBusy}
+                      onClick={handlePasskeyLogin}
+                    >
+                      {passkeyBusy ? (
+                        <Loader2 className="size-4 animate-spin" aria-hidden />
+                      ) : (
+                        <Fingerprint className="size-4" aria-hidden />
+                      )}
+                      使用 Passkey 登录
+                    </Button>
+                    <p className="text-xs text-muted-foreground">
+                      已注册 Passkey 的设备可以直接用系统解锁验证登录，无需输入密码。
+                    </p>
+                  </div>
+                ) : null}
               </CardContent>
             </Card>
           )}

@@ -1,5 +1,29 @@
 # 变更日志
 
+### v0.6.1  2026-12-06
+
+把 Passkey（WebAuthn）整套补齐：注册、作为第二因子登录、免密登录（可发现凭据）、删除，PRD 验收表 M1.5-02～04 全部落地。协议栈用 github.com/go-webauthn/webauthn v0.18.2，凭据列表仍存 `system_settings` 的 `auth.passkeys`，WebAuthn 挑战态存 `auth_challenges.state`（不需要新增表结构与迁移脚本）。
+
+1. 添加了什么功能
+   - **Passkey 注册**：个人中心新增「Passkey」页签，可注册多条凭据并逐条命名（默认名「Passkey N」），列表显示注册时间、最近使用时间与备份状态；浏览器不支持 WebAuthn 或服务端未启用时只隐藏入口，不影响其它设置。
+   - **Passkey 免密登录**：登录页新增「使用 Passkey 登录」，走可发现凭据模式（`allowCredentials` 留空，由浏览器让用户从本机已注册的 Passkey 里挑一个），校验通过直接建立 `auth_level=passkey` 的会话。
+   - **Passkey 作为第二因子**：密码校验通过后若系统已注册过 Passkey，`available_factors` 追加 `"passkey"`，第二步可选择用 Passkey 验证，建立 `auth_level=password+passkey` 的会话。
+   - **Passkey 删除**：删除需同时提供当前密码与该凭据的一次有效断言（先调 `POST /profile/passkeys/reauth` 拿挑战，断言通过后再删），缺一不可；删除后写审计 `auth.passkey_delete`。
+   - **克隆检测**：每次验证后比较 `sign_count`，新值不大于旧值（且不都是 0）即视为疑似克隆，写审计 `auth.passkey_clone_suspected` 并拒绝登录，要求重新注册。
+   - **能力探测**：新增公开接口 `GET /api/v1/auth/passkey/status`（返回 `available` / `rp_id` / `reason`），登录页据此决定是否显示 Passkey 入口。
+
+2. 修复了什么问题
+   - 修复 `POST /auth/login/passkey/options` 与 `/auth/login/passkey/verify` 长期返回 501 `not_implemented` 的问题：两个入口改为真实实现。
+   - 修复 WebAuthn 校验会因凭据缺少备份标志而误判失败的问题：`auth.passkeys` 的每条凭据补上 `backup_eligible` / `backup_state` / `user_verified` 三个标志位，校验时与认证器回报值一致比对。
+   - 修复第二因子场景下 Passkey 校验通过后原登录挑战仍可被复用（等于绕过 Passkey 去走验证码登录）的问题：Passkey 挑战里记录第一因子挑战 ID，校验通过后一并消费。
+
+3. 修改或优化了那些东西
+   - **依赖**：新增 github.com/go-webauthn/webauthn v0.18.2（含 fxamacker/cbor、go-webauthn/x、go-viper/mapstructure、google/go-tpm、tinylib/msgp、x448/float16、philhofer/fwd 等间接依赖）。
+   - **配置**：`WEBAUTHN_RP_ID` 配成 IP 时服务照常启动但自动关闭 Passkey（浏览器要求 RP ID 必须是域名），关闭原因由 `/auth/passkey/status` 给出；`WEBAUTHN_RP_ORIGIN` 与 `PUBLIC_ORIGIN` 不一致仍在启动时报配置错误。
+   - **用户验证口径**：免密登录要求断言的 UV 标志为真（Passkey 是唯一凭据，必须完成用户验证）；作为第二因子时密码已验证过，允许仅用户在场（UP）。
+   - **前端**：登录页与个人中心接入浏览器原生 `navigator.credentials`，不引入第三方认证 UI 库；新增 `web/lib/passkey.ts` 负责 base64url 与 ArrayBuffer 的转换。
+   - **文档**：PRD 验收表勾选 Passkey 四项、技术栈与附录 B5 同步为 go-webauthn；前端文档的「还没做的部分」清掉 OTP/恢复码/Passkey 三条；部署文档补充 Passkey 不可用的排查口径；新增设计文档 `docs/superpowers/specs/2026-12-06-diting-passkey-design.md`。
+
 ### v0.6.0  2026-12-06
 
 把二次因子认证（TOTP 动态口令 + 一次性恢复码）搬进单用户模式：账号没有独立的用户表，认证状态全部落在 `system_settings` 的 `auth.*` 键里，登录第一步只输密码，第二步按需校验动态口令或恢复码。

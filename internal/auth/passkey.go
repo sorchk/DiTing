@@ -34,6 +34,15 @@ type PasskeyCredential struct {
 	CreatedAt string `json:"created_at"`
 	// LastUsedAt 是最近一次使用时间（RFC3339，UTC），未使用过为 nil。
 	LastUsedAt *string `json:"last_used_at"`
+	// BackupEligible 表示该凭据可被备份/同步（WebAuthn 的 BE 标志）。
+	//
+	// 登录校验时服务端会拿它和认证器回报的 BE 标志比对，不一致直接判失败，
+	// 因此必须持久化。
+	BackupEligible bool `json:"backup_eligible"`
+	// BackupState 表示该凭据当前已被备份/同步（WebAuthn 的 BS 标志）。
+	BackupState bool `json:"backup_state"`
+	// UserVerified 表示注册时是否做过用户验证（WebAuthn 的 UV 标志）。
+	UserVerified bool `json:"user_verified"`
 }
 
 // LoadPasskeys 读取已注册的 Passkey 凭据。

@@ -234,10 +234,14 @@ func (s *server) handleLogin(c *gin.Context) {
 		return
 	}
 	if len(factors) > 0 {
-		// 有 TOTP 就优先按验证码挑战；只有恢复码时按恢复码挑战。
-		kind := challengeKindLoginOTP
-		if !containsFactor(factors, factorOTP) {
-			kind = challengeKindLoginRecovery
+		// 按可用因子选挑战类型：有验证码就用验证码，只有 Passkey 时用
+		// Passkey，只有恢复码时用恢复码。
+		kind := challengeKindLoginRecovery
+		switch {
+		case containsFactor(factors, factorOTP):
+			kind = challengeKindLoginOTP
+		case containsFactor(factors, factorPasskey):
+			kind = challengeKindLoginPasskey
 		}
 		challengeID, err := s.createLoginChallenge(ctx, kind, ip)
 		if err != nil {

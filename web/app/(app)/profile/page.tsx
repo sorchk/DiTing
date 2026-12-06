@@ -13,9 +13,14 @@
 //   POST /profile/recovery/regenerate    → {recovery_codes[]}（需当前密码，已启用 OTP 时还需口令）
 //   PATCH /profile                       → 修改显示名称（需当前密码）
 //   POST /profile/password               → 改密码（已启用 OTP 时还需口令）
+//   GET  /profile/passkeys                → 已注册的 Passkey 列表
+//   POST /profile/passkeys/options        → 注册挑战
+//   POST /profile/passkeys/verify         → 校验注册响应并保存
+//   POST /profile/passkeys/reauth         → 删除前的再认证挑战
+//   DELETE /profile/passkeys/:id          → 删除（需当前密码 + 该 Passkey 断言）
 
 import { useCallback, useEffect, useState } from "react";
-import { KeyRound, Loader2, ShieldAlert, ShieldCheck } from "lucide-react";
+import { Fingerprint, KeyRound, Loader2, ShieldAlert, ShieldCheck } from "lucide-react";
 import QRCode from "qrcode";
 import { toast } from "sonner";
 
@@ -28,10 +33,17 @@ import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { apiGet, apiPatch, apiPost, errorMessage } from "@/lib/api";
+import { apiDelete, apiGet, apiPatch, apiPost, errorMessage } from "@/lib/api";
 import { formatDateTime } from "@/lib/format";
+import { createPasskey, getPasskeyAssertion, isPasskeySupported } from "@/lib/passkey";
 import type {
   OTPSetupResponse,
+  PasskeyAssertionOptions,
+  PasskeyCreationOptions,
+  PasskeyCredentialView,
+  PasskeyListResponse,
+  PasskeyOptionsResponse,
+  PasskeyStatus,
   ProfileFactors,
   ProfileUpdateResponse,
   RecoveryCodesResponse,
@@ -66,9 +78,23 @@ function ProfileContent() {
 
   const [newCodes, setNewCodes] = useState<string[]>([]);
 
+  const [passkeys, setPasskeys] = useState<PasskeyCredentialView[]>([]);
+  const [passkeyStatus, setPasskeyStatus] = useState<PasskeyStatus | null>(null);
+  const [passkeyName, setPasskeyName] = useState("");
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  // 待删除的 Passkey：删除需要「当前密码 + 该 Passkey 的一次断言」。
+  const [deleteTarget, setDeleteTarget] = useState<PasskeyCredentialView | null>(null);
+  const [deletePassword, setDeletePassword] = useState("");
+
   // 拉取二次因子状态。取数与写状态分开，避免在 effect 里直接同步 setState。
   const fetchFactors = useCallback(async () => {
     return apiGet<ProfileFactors>("/profile/factors");
+  }, []);
+
+  // 拉取 Passkey 列表。
+  const fetchPasskeys = useCallback(async () => {
+    const data = await apiGet<PasskeyListResponse>("/profile/passkeys");
+    return data.passkeys ?? [];
   }, []);
 
   useEffect(() => {
@@ -87,6 +113,84 @@ function ProfileContent() {
       active = false;
     };
   }, [fetchFactors, user?.display_name]);
+
+  // Passkey 可用性与列表：页面进来就拉一次。
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const [status, items] = await Promise.all([
+          apiGet<PasskeyStatus>("/auth/passkey/status"),
+          fetchPasskeys(),
+        ]);
+        if (!active) return;
+        setPasskeyStatus(status);
+        setPasskeys(items);
+      } catch {
+        // Passkey 不可用时只隐藏入口，不影响其它设置。
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [fetchPasskeys]);
+
+  /** 注册一个新的 Passkey。 */
+  async function handlePasskeyRegister() {
+    if (passkeyBusy) return;
+    setPasskeyBusy(true);
+    try {
+      const options = await apiPost<PasskeyOptionsResponse>("/profile/passkeys/options", {
+        name: passkeyName.trim(),
+      });
+      const credential = await createPasskey(options.public_key as PasskeyCreationOptions);
+      await apiPost("/profile/passkeys/verify", {
+        challenge_id: options.challenge_id,
+        credential,
+      });
+      setPasskeyName("");
+      setPasskeys(await fetchPasskeys());
+      setFactors(await fetchFactors());
+      await refresh();
+      toast.success("Passkey 已注册");
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setPasskeyBusy(false);
+    }
+  }
+
+  /** 删除一个 Passkey：当前密码 + 该 Passkey 的一次断言，缺一不可。 */
+  async function handlePasskeyDelete() {
+    if (passkeyBusy || !deleteTarget) return;
+    if (!deletePassword) {
+      toast.error("请输入当前密码");
+      return;
+    }
+
+    setPasskeyBusy(true);
+    try {
+      const options = await apiPost<PasskeyOptionsResponse>("/profile/passkeys/reauth", {
+        passkey_id: deleteTarget.id,
+      });
+      const credential = await getPasskeyAssertion(options.public_key as PasskeyAssertionOptions);
+      await apiDelete(`/profile/passkeys/${deleteTarget.id}`, {
+        password: deletePassword,
+        challenge_id: options.challenge_id,
+        credential,
+      });
+      setDeleteTarget(null);
+      setDeletePassword("");
+      setPasskeys(await fetchPasskeys());
+      setFactors(await fetchFactors());
+      await refresh();
+      toast.success("Passkey 已删除");
+    } catch (error) {
+      toast.error(errorMessage(error));
+    } finally {
+      setPasskeyBusy(false);
+    }
+  }
 
   async function handleChangePassword(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -370,6 +474,7 @@ function ProfileContent() {
               <TabsTrigger value="password">修改密码</TabsTrigger>
               <TabsTrigger value="otp">OTP</TabsTrigger>
               <TabsTrigger value="recovery">恢复码</TabsTrigger>
+              <TabsTrigger value="passkey">Passkey</TabsTrigger>
             </TabsList>
 
             <TabsContent value="password">
@@ -638,6 +743,149 @@ function ProfileContent() {
                   重新生成恢复码
                 </Button>
               </form>
+            </TabsContent>
+
+            <TabsContent value="passkey" className="space-y-6">
+              {passkeyStatus?.available === false ? (
+                <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
+                  <div className="flex items-center gap-2 font-medium">
+                    <ShieldAlert className="size-4 text-amber-600" aria-hidden />
+                    Passkey 当前不可用
+                  </div>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {passkeyStatus.reason ?? "服务端未启用 Passkey。"}
+                  </p>
+                </div>
+              ) : null}
+
+              <div className="rounded-lg border border-dashed p-4 text-sm">
+                <p className="font-medium">Passkey</p>
+                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                  Passkey 是绑定在设备上的生物识别或 PIN 凭据：注册后可以用它免密登录，
+                  也可以作为密码之后的第二因子。删除需要当前密码加上该 Passkey 的一次验证。
+                </p>
+              </div>
+
+              {passkeys.length > 0 ? (
+                <ul className="space-y-3">
+                  {passkeys.map((item) => (
+                    <li key={item.id} className="rounded-lg border p-4 text-sm">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Fingerprint className="size-4" aria-hidden />
+                          <span className="font-medium">{item.name}</span>
+                          {item.backup_state ? (
+                            <span className="rounded border px-1.5 py-0.5 text-xs text-muted-foreground">
+                              已同步
+                            </span>
+                          ) : null}
+                        </div>
+                        {deleteTarget?.id === item.id ? null : (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            onClick={() => {
+                              setDeleteTarget(item);
+                              setDeletePassword("");
+                            }}
+                          >
+                            删除
+                          </Button>
+                        )}
+                      </div>
+                      <p className="mt-2 text-xs text-muted-foreground">
+                        注册于 {formatDateTime(item.created_at)} · 最近使用{" "}
+                        {item.last_used_at ? formatDateTime(item.last_used_at) : "从未"}
+                      </p>
+                      {deleteTarget?.id === item.id ? (
+                        <div className="mt-3 space-y-3 border-t pt-3">
+                          <div className="space-y-2">
+                            <Label htmlFor={`delete-password-${item.id}`}>当前密码</Label>
+                            <Input
+                              id={`delete-password-${item.id}`}
+                              type="password"
+                              autoComplete="current-password"
+                              value={deletePassword}
+                              onChange={(event) => setDeletePassword(event.target.value)}
+                              placeholder="请输入当前密码"
+                            />
+                          </div>
+                          <p className="text-xs text-muted-foreground">
+                            提交后会弹出系统验证窗口，请用该 Passkey 完成一次验证。
+                          </p>
+                          <div className="flex gap-2">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              disabled={passkeyBusy}
+                              onClick={() => {
+                                setDeleteTarget(null);
+                                setDeletePassword("");
+                              }}
+                            >
+                              取消
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="destructive"
+                              disabled={passkeyBusy}
+                              onClick={() => void handlePasskeyDelete()}
+                            >
+                              {passkeyBusy ? (
+                                <Loader2 className="size-4 animate-spin" aria-hidden />
+                              ) : (
+                                <Fingerprint className="size-4" aria-hidden />
+                              )}
+                              验证并删除
+                            </Button>
+                          </div>
+                        </div>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-sm text-muted-foreground">还没有注册任何 Passkey。</p>
+              )}
+
+              {passkeyStatus?.available !== false ? (
+                <form
+                  className="max-w-md space-y-4"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void handlePasskeyRegister();
+                  }}
+                >
+                  <div className="space-y-2">
+                    <Label htmlFor="passkey-name">设备名称</Label>
+                    <Input
+                      id="passkey-name"
+                      value={passkeyName}
+                      onChange={(event) => setPasskeyName(event.target.value)}
+                      placeholder="例如：MacBook Pro"
+                    />
+                    <p className="text-xs text-muted-foreground">
+                      留空则自动命名为「Passkey N」。多个设备请分别注册，便于识别与删除。
+                    </p>
+                  </div>
+                  <Button type="submit" disabled={passkeyBusy || !isPasskeySupported()}>
+                    {passkeyBusy ? (
+                      <Loader2 className="size-4 animate-spin" aria-hidden />
+                    ) : (
+                      <Fingerprint className="size-4" aria-hidden />
+                    )}
+                    注册新 Passkey
+                  </Button>
+                  {!isPasskeySupported() ? (
+                    <p className="text-xs text-muted-foreground">
+                      当前浏览器不支持 Passkey，请换用支持 WebAuthn 的浏览器。
+                    </p>
+                  ) : null}
+                </form>
+              ) : null}
             </TabsContent>
           </Tabs>
         </CardContent>
