@@ -376,7 +376,6 @@ go get github.com/google/uuid       # UUID
 | B4 | AVD 列表页含「漏洞类型」字段 | 实际字段为 AVD 编号、标题、CWE、披露时间、关联 CVE（无类型） | 站点实际渲染内容如此 | §2.1 |
 | B5 | Passkey 用 go-passkeys（已进技术栈表） | 尚未实现，依赖也未引入 | M1.5-02～04 排在 MFA 主线之后；实现前需先裁定是否允许新增 Go 依赖 | §3、§9（4 项未勾选） |
 | B6 | JWT 技术栈列入 go.mod 依赖清单 | 未引入 | 随 B1 一并取消 | §3、附录 A |
+| B7 | 关键字过滤按整段文本相似度（`similarity(...) > 0.15`）匹配 | 按「标题或描述包含关键字」匹配（ILIKE 子串包含；多个词需全部出现、大小写不敏感） | 整段文本相似度阈值实际不成立：真库实测 product='nginx' 的 491 条漏洞加上关键字后只剩 4 条，属于误杀；且 `similarity()` 走不了 trigram 索引，真库实测全表扫描 25 秒。改用 ILIKE 后能命中 `idx_vuln_text_trgm`（Bitmap Index Scan），真库实测 keyword='nginx' 约 22ms | §2.5、§9 验收项 |
 
-尚未落地但已在 PRD 内的项：Passkey 全套（M1.5-02～04）、HNSW 压测（M2-07）、keyword-only 慢路径优化（R15）、单用户模式 + system_settings 通用 KV 重构。
-
-本回答由 AI 生成，内容仅供参考，请仔细甄别
+尚未落地但已在 PRD 内的项：Passkey 全套（M1.5-02～04）、单用户模式 + system_settings 通用 KV 重构。

@@ -41,16 +41,28 @@ type Config struct {
 	Timeout time.Duration
 	// HTTPClient 可选，外部注入（例如带代理的客户端）。
 	HTTPClient *http.Client
+	// MaxInputRunes 为单条文本的最大字符数，超出部分截断。
+	// 留空时取 defaultMaxInputRunes。
+	MaxInputRunes int
 }
+
+// defaultMaxInputRunes 是单条文本的默认字符上限。
+//
+// 为什么要有上限：向量服务对超长输入直接返回 400（实测 bge-m3 在 2 万字符可用、
+// 2.5 万字符必失败），而真实数据里存在描述上万字符的漏洞（PoC 全文、复现步骤）。
+// 截断只影响召回排序的粒度——向量本来就是摘要，不影响可用性；
+// 不截断则这几条记录会永远失败，占着失败队列。
+const defaultMaxInputRunes = 8000
 
 // Client 是向量客户端。
 type Client struct {
-	baseURL    string
-	apiKey     string
-	model      string
-	dim        int
-	timeout    time.Duration
-	httpClient *http.Client
+	baseURL       string
+	apiKey        string
+	model         string
+	dim           int
+	timeout       time.Duration
+	httpClient    *http.Client
+	maxInputRunes int
 }
 
 // New 按配置创建客户端。地址、模型、维度缺一即返回 ErrNotConfigured。
@@ -63,13 +75,18 @@ func New(cfg Config) (*Client, error) {
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
+	maxRunes := cfg.MaxInputRunes
+	if maxRunes <= 0 {
+		maxRunes = defaultMaxInputRunes
+	}
 	return &Client{
-		baseURL:    base,
-		apiKey:     strings.TrimSpace(cfg.APIKey),
-		model:      strings.TrimSpace(cfg.Model),
-		dim:        cfg.Dim,
-		timeout:    timeout,
-		httpClient: cfg.HTTPClient,
+		baseURL:       base,
+		apiKey:        strings.TrimSpace(cfg.APIKey),
+		model:         strings.TrimSpace(cfg.Model),
+		dim:           cfg.Dim,
+		timeout:       timeout,
+		httpClient:    cfg.HTTPClient,
+		maxInputRunes: maxRunes,
 	}, nil
 }
 
@@ -102,7 +119,13 @@ func (c *Client) Embed(ctx context.Context, texts []string) ([][]float32, error)
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
-	body, err := json.Marshal(embedRequest{Model: c.model, Input: texts})
+	// 超长文本先截断，避免向量服务直接 400（见 defaultMaxInputRunes 的说明）。
+	inputs := make([]string, len(texts))
+	for i, t := range texts {
+		inputs[i] = truncateRunes(t, c.maxInputRunes)
+	}
+
+	body, err := json.Marshal(embedRequest{Model: c.model, Input: inputs})
 	if err != nil {
 		return nil, fmt.Errorf("embedding: 构造请求失败: %w", err)
 	}
@@ -193,6 +216,19 @@ func FormatVector(v []float32) string {
 	}
 	b.WriteByte(']')
 	return b.String()
+}
+
+// truncateRunes 按字符数截断文本（不是字节数——中文一个字三个字节，
+// 按字节截会把中文砍成乱码）。
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max])
 }
 
 func extractErrorMessage(raw []byte) string {

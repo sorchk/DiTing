@@ -45,7 +45,12 @@
    - **二次因子登录流程（M1.5-05）**：密码校验通过后，如果账号启用了二次因子，**不建立会话**，改为签发 5 分钟有效、一次性消费的 challenge（`auth_challenges` 表），返回 `requires_second_factor` / `challenge_id` / `available_factors`；用户再用动态口令（`POST /auth/login/otp`）或恢复码（`POST /auth/login/recovery`）完成验证后才建会话，会话记录本次的认证级别（`password` / `password+otp` / `recovery`）。两个入口都能消费同一个 challenge——凭哪种因子由用户自己选，各自校验自己的凭据。
    - **个人中心 API（M1.5-06）**：`GET /api/v1/profile/factors` 返回二次因子状态（是否启用 OTP、剩余恢复码数量）；`POST /api/v1/profile/otp/setup` 生成密钥与 `otpauth://` URI；`POST /api/v1/profile/otp/confirm` 确认启用；`POST /api/v1/profile/otp/disable` 停用（需当前密码 + 动态口令）；`POST /api/v1/profile/recovery/regenerate` 重新生成恢复码；`PATCH /api/v1/profile` 修改显示名称与邮箱（需当前密码）。**启用 TOTP 后，改密码也必须再过一次第二因子**——否则拿到会话的人改掉密码就能把原主锁在门外。
    - **前端登录页与个人中心（M1.5-07）**：登录页在密码校验通过后若需要二次验证，自动切到「动态口令 / 恢复码」步骤（口令用 `input-otp` 组件，恢复码给一次性输入框），不再出现「接口待实现」的占位页；个人中心把 OTP 与恢复码页签从占位换成真实界面——扫码绑定（二维码用 `qrcode` 渲染 `otpauth://` URI）、确认启用、停用、重新生成恢复码、修改显示名与邮箱；启用/重新生成后用一次性卡片展示恢复码并提示离线保存。
+   - **HNSW 压测与性能实测文档（M2-07）**：`internal/search/bench/hnsw_bench_test.go`（build tag `hnswbench`）在**真实库**上用 10 条真实检索词做向量检索，对 `hnsw.ef_search` ∈ {40,100,200} 各重复 20 次统计 P50/P95/P99，并用「关闭索引扫描」的暴力精确检索做延迟与召回对照。结果与结论写进 **`docs/perf/hnsw-benchmark.md`**：ef=40 时 P95 13ms、ef=100 时 P95 16.6ms，暴力精确检索 8.5–16.5 秒（差约三个数量级）；ef=40 的 recall@50 只有 0.607，ef=100 为 0.750、recall@10 为 1.000。
+   - **语义召回显式提高 `hnsw.ef_search` 到 100**：默认的 40 会漏掉一批真邻居（recall@50 仅 0.607），而语义召回的职责就是「补充召回」。检索侧在语义查询事务里 `SET LOCAL hnsw.ef_search = 100`，P95 只从 13ms 升到 16.6ms，仍远低于 M2 的 800ms 验收线。
+   - **全量向量回填已完成**：真实库 68 万条漏洞**全部向量化完成**（680,436 条，`embedding_jobs` 无 pending、无 failed），耗时 5 小时 18 分、平均约 24 条/秒。实测规模：HNSW 索引 **5.15 GB**、向量列 **2.60 GB**（部署文档的磁盘预算已按实测更新）。
 2. 修复了什么问题
+   - **修复关键字过滤把绝大多数结果误杀的问题（R15）**：原口径 `similarity((title||' '||description), 关键字) > 0.15` 要求「整段文本」与关键字的相似度超过 0.15，实际几乎不成立——真库实测 `product='nginx'` 的 491 条漏洞加上关键字后**只剩 4 条**。改为「标题或描述包含关键字」（ILIKE 子串包含；多个词需全部出现、大小写不敏感；`%`/`_` 按字面量匹配）。同时该谓词能命中 `idx_vuln_text_trgm`（Bitmap Index Scan），真库实测 keyword='nginx' 约 **22ms**，原先是走不了索引的**全表扫描 25 秒**。检索与合规导出两条路径共用同一套口径。
+   - **修复超长漏洞描述导致向量回填整批失败的问题**：真实数据里存在上万字符的 PoC 描述（最长 6.4 万字符），向量服务对超长输入直接返回 400，全量回填因此留下 3 条永久失败记录。Embedding 客户端现在把每条输入截断到 8000 字符（按字符而非字节，中文不会被砍坏），失败记录已全部补回成功。
    - 修复 MCP 工具入参 `enable_semantic` / `enable_rerank` 解析后即被丢弃、两个增强开关形同虚设的问题。
    - 修复 MCP `_meta` 的增强状态被硬编码成 `none`、调用方永远看不到真实降级原因的问题。
    - 修复工具调用审计只记动作名、查不到耗时的问题。

@@ -16,8 +16,8 @@ import (
 //   - 产品与版本维度的筛选**完全复用检索服务的候选产品与版本元组逻辑**
 //     （resolveProductScope / candidateVersionTuples），因此导出结果与
 //     检索结果在同一组条件下口径一致，不会出现「检索得到但导不出」；
-//   - 导出是一次性的重操作，允许走慢路径（关键字用 similarity() 而不是
-//     能命中索引的 % 运算符），换取与检索一致的语义；
+//   - 关键字口径与检索层完全一致（ILIKE 子串包含，见 keyword.go），
+//     保证「检索得到就能导出」；
 //   - 行数据以 pgx.Rows 流式返回，由调用方边读边写，5 万行不会全量进内存。
 
 // ExportMaxRows 单次导出的行数上限（设计文档 C5）。
@@ -187,12 +187,10 @@ func (s *Service) exportParts(scope *productScope, q ExportQuery) (string, strin
 		where += fmt.Sprintf(" AND v.published_at <= $%d", len(args))
 	}
 	if q.Keyword != "" {
-		// 与检索一致用 similarity() > 阈值（导出是重操作，允许慢路径）。
-		args = append(args, q.Keyword)
-		where += fmt.Sprintf(
-			" AND similarity((coalesce(v.title,'') || ' ' || coalesce(v.description,'')), $%d) > $%d",
-			len(args), len(args)+1)
-		args = append(args, keywordSimilarityThreshold)
+		// 与检索层同一套关键字口径（ILIKE 子串包含，见 keyword.go）。
+		var clause string
+		args, clause = appendKeywordFilter(args, q.Keyword)
+		where += clause
 	}
 	return hitsCTE, where, args, nil
 }
