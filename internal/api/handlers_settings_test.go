@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/auth"
@@ -61,7 +60,10 @@ func newSettingsEnv(t *testing.T) *settingsEnv {
 		ETLSyncInterval:     24 * time.Hour,
 	}
 
-	settingsSvc := settings.New(pool, []byte("0123456789abcdef0123456789abcdef"))
+	settingsSvc := settings.New(pool, testEncKey)
+	if err := settingsSvc.EnsureCatalog(t.Context()); err != nil {
+		t.Fatalf("初始化设置目录失败：%v", err)
+	}
 
 	s := &server{
 		deps: Deps{
@@ -70,7 +72,7 @@ func newSettingsEnv(t *testing.T) *settingsEnv {
 			Sessions: auth.NewSessionManager(pool, cfg.SessionTTL),
 			Settings: settingsSvc,
 		},
-		limiter: auth.NewLimiter(pool),
+		limiter: auth.NewLimiter(pool, settingsSvc),
 	}
 
 	gin.SetMode(gin.TestMode)
@@ -80,24 +82,20 @@ func newSettingsEnv(t *testing.T) *settingsEnv {
 	r.POST(settingsTestProbePath, s.requireAuth(), s.mustChangePasswordGuard(), s.handleTestSettings)
 
 	env := &settingsEnv{pool: pool, server: s, router: r, settings: settingsSvc}
-	env.cookie = env.login(t, "admin")
+	env.cookie = env.login(t)
 	return env
 }
 
-// login 创建一个管理员并建立会话，返回会话 Cookie 值。
-func (e *settingsEnv) login(t *testing.T, username string) string {
+// login 建立一个已登录会话，返回会话 Cookie 值。
+//
+// 单用户模式：账号状态写在 system_settings 的 auth.* 键上，
+// 这里先造好账号，再直接建立会话。
+func (e *settingsEnv) login(t *testing.T) string {
 	t.Helper()
 
-	var userID uuid.UUID
-	if err := e.pool.QueryRow(t.Context(),
-		`INSERT INTO users (username, password_hash, role, is_active)
-		 VALUES ($1, $2, 'admin', TRUE) RETURNING id`,
-		username, "test-only-hash").Scan(&userID); err != nil {
-		t.Fatalf("创建用户失败：%v", err)
-	}
-
+	seedTestAccount(t, e.settings, testAccount{Password: testPassword})
 	token, err := auth.NewSessionManager(e.pool, time.Hour).
-		Create(t.Context(), userID, "password", "127.0.0.1", "test-agent")
+		Create(t.Context(), "password", "127.0.0.1", "test-agent")
 	if err != nil {
 		t.Fatalf("创建会话失败：%v", err)
 	}
@@ -150,11 +148,13 @@ func TestListSettingsReturnsCatalog(t *testing.T) {
 	if _, ok := byKey[settings.KeyEmbeddingBaseURL]; !ok {
 		t.Fatal("缺少向量服务地址设置项")
 	}
-	if item := byKey[settings.KeyEmbeddingDim]; !item.ReadOnly {
-		t.Fatal("向量维度应当只读")
+	// 账号相关键一律只读：只能由专门的流程修改。
+	if item := byKey[settings.KeyAuthUsername]; !item.IsReadonly {
+		t.Fatal("auth.username 应当只读")
 	}
-	if item := byKey[settings.KeyETLSyncInterval]; item.Value != "24h0m0s" {
-		t.Fatalf("期望抓取周期回落到环境变量默认值 24h0m0s，实际 %q", item.Value)
+	// 抓取周期在目录里是「秒」。
+	if item := byKey[settings.KeyETLSyncInterval]; item.ValueType != settings.TypeNumber {
+		t.Fatalf("抓取周期的值类型 = %q，期望 number", item.ValueType)
 	}
 }
 
@@ -172,7 +172,7 @@ func TestListSettingsRequiresSession(t *testing.T) {
 func TestUpdateSettingsStoresValue(t *testing.T) {
 	env := newSettingsEnv(t)
 
-	body := `{"values":{"embedding.base_url":"http://127.0.0.1:9999","etl.sync_interval":"6h"}}`
+	body := `{"values":{"embedding.base_url":"http://127.0.0.1:9999","etl.sync_interval":21600}}`
 	rr := env.request(t, http.MethodPatch, settingsTestPath, body, true)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("期望 200，实际 %d：%s", rr.Code, rr.Body.String())
@@ -190,8 +190,8 @@ func TestUpdateSettingsStoresValue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取抓取周期失败：%v", err)
 	}
-	if interval != "6h" {
-		t.Fatalf("期望写入 6h，实际 %v", interval)
+	if interval != float64(21600) {
+		t.Fatalf("期望写入 21600 秒，实际 %v", interval)
 	}
 }
 
@@ -237,14 +237,14 @@ func TestUpdateSettingsRejectsUnknownKey(t *testing.T) {
 func TestUpdateSettingsRejectsReadOnlyKey(t *testing.T) {
 	env := newSettingsEnv(t)
 
-	rr := env.request(t, http.MethodPatch, settingsTestPath, `{"values":{"embedding.dim":512}}`, true)
+	rr := env.request(t, http.MethodPatch, settingsTestPath, `{"values":{"auth.username":"别人"}}`, true)
 	if rr.Code != http.StatusBadRequest {
 		t.Fatalf("期望 400，实际 %d", rr.Code)
 	}
 }
 
-// TestUpdateSettingsRejectsInvalidDuration 非法时长应当 400。
-func TestUpdateSettingsRejectsInvalidDuration(t *testing.T) {
+// TestUpdateSettingsRejectsInvalidNumber 非法数字应当 400。
+func TestUpdateSettingsRejectsInvalidNumber(t *testing.T) {
 	env := newSettingsEnv(t)
 
 	rr := env.request(t, http.MethodPatch, settingsTestPath, `{"values":{"etl.sync_interval":"六小时"}}`, true)

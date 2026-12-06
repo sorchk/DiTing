@@ -13,22 +13,18 @@ import (
 	"github.com/diting/diting/internal/testsupport"
 )
 
-// newTokenDB 建立已迁移的测试库与一个测试用户，返回库与该用户 id。
-func newTokenDB(t *testing.T) (*pgxpool.Pool, uuid.UUID) {
+// newTokenDB 建立已迁移的测试库。
+//
+// 单用户模式下令牌不再归属某个用户，因此测试不建 users 行，
+// 也不依赖 users 表（该表最终会被删除）。
+func newTokenDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	pool := testsupport.NewTestDB(t)
 	ctx := context.Background()
 	if err := store.Migrate(ctx, pool); err != nil {
 		t.Fatalf("迁移测试库失败：%v", err)
 	}
-
-	var userID uuid.UUID
-	if err := pool.QueryRow(ctx,
-		`INSERT INTO users (username, password_hash, role) VALUES ('tester', 'x', 'admin') RETURNING id`).
-		Scan(&userID); err != nil {
-		t.Fatalf("创建测试用户失败：%v", err)
-	}
-	return pool, userID
+	return pool
 }
 
 // TestGenerateToken 验证明文形态与散列可用性。
@@ -62,10 +58,10 @@ func TestGenerateToken(t *testing.T) {
 
 // TestCreateTokenStoresHashOnly 验证库里只留摘要与可公开前缀，并可用明文校验。
 func TestCreateTokenStoresHashOnly(t *testing.T) {
-	pool, userID := newTokenDB(t)
+	pool := newTokenDB(t)
 	ctx := context.Background()
 
-	plaintext, id, err := mcp.CreateToken(ctx, pool, "  claude-desktop  ", userID)
+	plaintext, id, err := mcp.CreateToken(ctx, pool, "  claude-desktop  ")
 	if err != nil {
 		t.Fatalf("创建令牌失败：%v", err)
 	}
@@ -105,13 +101,60 @@ func TestCreateTokenStoresHashOnly(t *testing.T) {
 	}
 }
 
+// TestCreateToken_NoCreatedBy 断言令牌的写入与查询都不再引用 created_by 列。
+//
+// 单用户模式下令牌天然属于本机，没有「归属用户」的概念。
+// 该列在收尾迁移里才会被物理删除，因此这里先把它删掉，
+// 创建 / 列出 / 校验三个动作仍必须全部成功（说明 SQL 里已无 created_by）。
+func TestCreateToken_NoCreatedBy(t *testing.T) {
+	pool := newTokenDB(t)
+	ctx := context.Background()
+
+	if _, err := pool.Exec(ctx, `ALTER TABLE mcp_tokens DROP COLUMN IF EXISTS created_by`); err != nil {
+		t.Fatalf("删除 created_by 列失败：%v", err)
+	}
+
+	plaintext, id, err := mcp.CreateToken(ctx, pool, "无归属令牌")
+	if err != nil {
+		t.Fatalf("创建令牌失败：%v", err)
+	}
+	if id == uuid.Nil {
+		t.Fatal("令牌 id 不应为空")
+	}
+
+	tokens, err := mcp.ListTokens(ctx, pool)
+	if err != nil {
+		t.Fatalf("列出令牌失败：%v", err)
+	}
+	if len(tokens) != 1 {
+		t.Fatalf("期望 1 条，实际 %d", len(tokens))
+	}
+	if tokens[0].ID != id {
+		t.Errorf("令牌 id = %s，期望 %s", tokens[0].ID, id)
+	}
+	if tokens[0].Name != "无归属令牌" {
+		t.Errorf("令牌名称 = %q，期望 无归属令牌", tokens[0].Name)
+	}
+
+	info, err := mcp.NewDBTokenVerifier(pool).Verify(ctx, plaintext)
+	if err != nil {
+		t.Fatalf("校验令牌失败：%v", err)
+	}
+	if info.ID != id {
+		t.Errorf("校验得到的令牌 id = %s，期望 %s", info.ID, id)
+	}
+	if info.Name != "无归属令牌" {
+		t.Errorf("校验得到的令牌名称 = %q，期望 无归属令牌", info.Name)
+	}
+}
+
 // TestCreateTokenRejectsEmptyName 验证空名称被拒绝且不落库。
 func TestCreateTokenRejectsEmptyName(t *testing.T) {
-	pool, userID := newTokenDB(t)
+	pool := newTokenDB(t)
 	ctx := context.Background()
 
 	for _, name := range []string{"", "   ", "\t\n"} {
-		if _, _, err := mcp.CreateToken(ctx, pool, name, userID); err == nil {
+		if _, _, err := mcp.CreateToken(ctx, pool, name); err == nil {
 			t.Errorf("名称 %q 应被拒绝", name)
 		}
 	}
@@ -127,7 +170,7 @@ func TestCreateTokenRejectsEmptyName(t *testing.T) {
 
 // TestListTokens 验证列表按创建时间倒序且带上前缀与吊销状态。
 func TestListTokens(t *testing.T) {
-	pool, userID := newTokenDB(t)
+	pool := newTokenDB(t)
 	ctx := context.Background()
 
 	empty, err := mcp.ListTokens(ctx, pool)
@@ -138,11 +181,11 @@ func TestListTokens(t *testing.T) {
 		t.Fatalf("初始应为空，实际 %d 条", len(empty))
 	}
 
-	first, firstID, err := mcp.CreateToken(ctx, pool, "first", userID)
+	first, firstID, err := mcp.CreateToken(ctx, pool, "first")
 	if err != nil {
 		t.Fatalf("创建令牌失败：%v", err)
 	}
-	second, _, err := mcp.CreateToken(ctx, pool, "second", userID)
+	second, secondID, err := mcp.CreateToken(ctx, pool, "second")
 	if err != nil {
 		t.Fatalf("创建令牌失败：%v", err)
 	}
@@ -173,7 +216,7 @@ func TestListTokens(t *testing.T) {
 	if tokens[1].Prefix == "" || !strings.HasPrefix(first, tokens[1].Prefix) {
 		t.Errorf("列表前缀异常：%q", tokens[1].Prefix)
 	}
-	if tokens[1].CreatedBy != userID {
-		t.Errorf("创建人 = %s，期望 %s", tokens[1].CreatedBy, userID)
+	if tokens[0].ID != secondID {
+		t.Errorf("令牌 id = %s，期望 %s", tokens[0].ID, secondID)
 	}
 }

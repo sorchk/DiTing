@@ -592,7 +592,7 @@ function countTemplateColumns(template: ExportTemplate): number {
 /** 页面入口：仅管理员可见。 */
 export default function ExportPage() {
   return (
-    <Protected adminOnly>
+    <Protected>
       <ExportAdmin />
     </Protected>
   );

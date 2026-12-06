@@ -173,6 +173,7 @@ cd /opt/diting && set -a && . ./.env && set +a
 - `--allow-remote` 必须显式加，否则拒绝写非本机数据库（防手滑）。
 - 迁移是顺序 SQL 文件，幂等，记录在 `schema_migrations`；已发布的迁移文件**不可修改**，改结构必须新增文件。
 - 每次结构变更都在 `docs/db/` 留一份等价升级脚本（`年-月-日-v版本号-功能名.sql`，首行 `SET search_path = public;`）。
+- ⚠️ **不要在跑完 `docs/db/` 里的全部脚本之后再跑 `diting migrate`**：删用户表的脚本 `2026-12-06-v0.4.0-drop-users.sql` 会先删掉 `sessions.user_id`，而历史迁移 0001 里有一条按 `sessions(user_id)` 建索引的语句（已发布、不可改），重放时必然报 `column "user_id" does not exist`。正常路径是**只跑 `diting migrate`**（它自己按 `schema_migrations` 记账）；`docs/db/` 的脚本是给 DBA 手工核对与应急使用的等价物。
 
 ### 步骤 4：拿初始化令牌
 
@@ -183,9 +184,9 @@ cd /opt/diting && set -a && . ./.env && set +a
 
 令牌来源优先级：环境变量 `SETUP_TOKEN` > 系统设置里保存的令牌（`serve` 首启自动生成）。
 
-### 步骤 5：创建首个管理员
+### 步骤 5：初始化系统密码
 
-初始化只在 `users` 表为空时可用：
+单用户模式：**系统只有一个账号**，登录时不需要用户名，只要密码。初始化只在系统尚未设置密码（`system_settings` 里的 `auth.password_hash` 为空）时可用：
 
 ```bash
 curl -sS -X POST http://127.0.0.1:9191/api/v1/setup \
@@ -193,13 +194,14 @@ curl -sS -X POST http://127.0.0.1:9191/api/v1/setup \
   -H 'X-DiTing-Request: 1' \
   -H "Origin: $PUBLIC_ORIGIN" \
   -H "X-Setup-Token: $TOKEN" \
-  -d '{"username":"admin","password":"<强密码>","display_name":"管理员"}'
+  -d '{"password":"<强密码>","display_name":"DiTing"}'
 ```
 
-- 令牌也可以放请求体的 `bootstrap_token` 字段。
+- 令牌也可以放请求体的 `bootstrap_token` 字段；**不传该字段表示不校验令牌**（仅建议在已经受限的内网里这么做）。
 - `POST` 也在 CSRF 守卫范围内：**必须带 `X-DiTing-Request: 1` 头，且 `Origin`（或 `Referer`）等于 `PUBLIC_ORIGIN`**，否则返回 403。
-- 用户名/密码规则由服务端校验；密码用 Argon2id 存储。
-- 初始化令牌错误 → `403 invalid_setup_token`；系统已初始化 → `409 setup_done`。
+- 密码规则由服务端校验；密码用 Argon2id 存储，落在 `system_settings` 的 `auth.password_hash`。
+- 初始化令牌错误 → `403 invalid_setup_token`；系统已初始化 → `409 setup_already_completed`。
+- 建议初始化后在 `/profile` 里绑定 TOTP 动态口令（可选，但强烈建议）。
 
 ### 步骤 6：启动服务
 
@@ -331,10 +333,10 @@ Go 进程只监听一个端口（默认 9191）。反代对外的端口（80/443
 
 | 手段 | 命令 | 作用 |
 | --- | --- | --- |
-| 打印初始化令牌 | `diting setup-token [--generate] [--allow-remote]` | 重新拿到初始化令牌（用于重新初始化或换管理员）。 |
-| 重置密码 | `diting admin reset-password <用户名> [--allow-remote]` | 本机破窗：重置指定用户密码，**并撤销其全部会话与未消费的 challenge**。新密码只显示一次。 |
+| 打印初始化令牌 | `diting setup-token [--generate] [--allow-remote]` | 重新拿到初始化令牌（用于重新初始化系统）。 |
+| 重置密码 | `diting admin reset-password [--allow-remote]` | 本机破窗：重置**系统账号**密码，**并撤销全部会话与未消费的 challenge**，同时把 `auth.must_change_password` 置真（下次登录必须改密）。新密码只显示一次。 |
 
-审计要点：这两条命令都会在库里留下痕迹——`reset-password` 写 `user.reset_password` 审计事件；`setup-token --generate` 写设置变更事件。
+审计要点：这两条命令都会在库里留下痕迹——`reset-password` 写 `user.password_reset_cli` 审计事件（操作者记为 `system`）；`setup-token --generate` 写设置变更事件。
 
 ---
 
@@ -347,7 +349,7 @@ Go 进程只监听一个端口（默认 9191）。反代对外的端口（80/443
 命令行（破窗/自动化）：
 
 ```bash
-./diting mcp-token create --name claude-desktop --user admin --allow-remote
+./diting mcp-token create --name claude-desktop --allow-remote
 ./diting mcp-token list --allow-remote
 ```
 
@@ -393,21 +395,21 @@ MCP 授权规范对 HTTP 传输是 **SHOULD** 遵循 OAuth 2.1 + RFC9728 元数�
 
 | 能力 | 状态 |
 | --- | --- |
-| 密码登录（Argon2id）、会话、限流 | ✅ 已上线 |
-| 管理员自助改密 | ✅ 已上线（`POST /api/v1/profile/password`） |
-| 管理员重置他人密码（临时密码一次显示 + 强制改密） | ✅ 已上线 |
+| 单用户密码登录（Argon2id）、会话、限流 | ✅ 已上线 |
+| 自助改密 | ✅ 已上线（`POST /api/v1/profile/password`） |
+| 本机重置系统密码（临时密码一次显示 + 强制改密） | ✅ 已上线（`diting admin reset-password`） |
 | TOTP 二步验证 + 恢复码 | ✅ 已上线（M1.5-01） |
 | 二次因子登录流程（challenge 表） | ✅ 已上线（M1.5-05） |
 | 个人中心 API 与界面 | ✅ 已上线（M1.5-06 / M1.5-07） |
 | Passkey 注册 / 验证 / 无用户名登录 | ⏳ **未实现**（M1.5-02～04） |
 
-数据库表（`auth_challenges` / `user_passkeys` / `user_recovery_codes`）在迁移 0001 建好，其中 `auth_challenges` 与 `user_recovery_codes` 已有业务逻辑在用，`user_passkeys` 仍然空着（等 Passkey）。
+单用户模式下 `users` / `user_passkeys` / `user_recovery_codes` 三张表已被迁移 0010 删除，账号状态全部改存 `system_settings` 的 `auth.*` 键；`auth_challenges` 表保留（去掉 `user_id` 列）用于二次因子 challenge。
 
 因此当前的口径是：
 
-- **密码是主因子**；账号可以在个人中心自助启用 TOTP 动态口令，也可以不启用。
+- **密码是主因子**；系统可以在个人中心自助启用 TOTP 动态口令，也可以不启用。
 - 启用 TOTP 后：登录需要「密码 + 动态口令或恢复码」；改密码、重新生成恢复码同样要过一次第二因子。
-- 恢复码一次性使用，只在启用/重新生成时展示一次；全部用尽后只能由管理员用 `diting admin reset-password` 破窗。
+- 恢复码一次性使用，只在启用/重新生成时展示一次；全部用尽后只能用 `diting admin reset-password` 破窗。
 - 破窗手段仍然是 §7 的 `diting admin reset-password`——启用二次因子不会关掉它。
 - Passkey 尚未上线，不要向用户承诺「可以用 Passkey 登录」。
 
@@ -570,7 +572,7 @@ SELECT relname, pg_size_pretty(pg_total_relation_size(relid))
 
 ## 13. 审计表容量与保留
 
-`audit_logs` 表结构：`id BIGSERIAL` / `user_id`（用户删除后置 NULL）/ `mcp_token_id`（令牌删除后置 NULL）/ `action` / `detail JSONB` / `ip INET` / `created_at`，另有 3 个索引（按用户、按令牌、按时间）。
+`audit_logs` 表结构（单用户模式）：`id BIGSERIAL` / `username TEXT NOT NULL`（用户操作记 `DiTing`，系统触发记 `system`）/ `mcp_token_id`（令牌删除后置 NULL）/ `action` / `detail JSONB` / `ip INET` / `created_at`，另有 3 个索引（按用户名、按令牌、按时间）。
 
 - 单行含索引约 **300–600 B**（`detail` 里塞了完整请求参数时会更大）。
 - 空表 40 KB。
@@ -685,7 +687,7 @@ curl -sS http://127.0.0.1:9191/healthz
 - [ ] `PUBLIC_ORIGIN` / `WEBAUTHN_RP_ORIGIN` / `WEBAUTHN_RP_ID` 三者一致且是域名不是 IP
 - [ ] TLS 已启用且 `SESSION_COOKIE_SECURE=true`
 - [ ] 初始化令牌已从 `.env` 移除或改成强随机值
-- [ ] 首个管理员密码已改过；演示账号已删除
+- [ ] 系统密码已改过（`auth.must_change_password` 已为 false）；已绑定 TOTP 或明确接受无二次因子
 - [ ] MCP 令牌按用途命名，明文已保存到客户端配置（**明文无法再查**）
 - [ ] 反代未信任任何 `X-Forwarded-For`（服务端也不信任）
 - [ ] 数据库账号权限最小化；`vector` 扩展由超级用户安装
@@ -701,7 +703,7 @@ curl -sS http://127.0.0.1:9191/healthz
 
 ### 19.1 怎么用
 
-管理端页面 `/admin/export`（仅管理员），对应接口：
+管理端页面 `/admin/export`，对应接口：
 
 | 接口 | 说明 |
 | --- | --- |

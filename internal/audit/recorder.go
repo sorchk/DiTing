@@ -61,9 +61,12 @@ const (
 )
 
 // Event 是一条审计事件。
+//
+// 单用户模式下没有 users 表，审计记录改为记用户名：
+// 用户操作写 "DiTing"，系统触发（CLI、定时任务、迁移）留空即写 "system"。
 type Event struct {
-	// UserID 是触发事件的用户（系统触发时可为空）。
-	UserID *uuid.UUID
+	// Username 是触发事件的用户名；为空时按 "system" 入库。
+	Username string
 	// MCPTokenID 是触发事件时使用的 MCP 令牌（可为空）。
 	MCPTokenID *uuid.UUID
 	// Action 是动作名，取值见本包的 Action* 常量。
@@ -84,28 +87,41 @@ func New(pool *pgxpool.Pool) *Recorder {
 	return &Recorder{pool: pool}
 }
 
-// Write 写入一条审计记录。
+// Log 写入一条审计记录。
 //
-// detail 为空时写入空 JSON 对象；IP 非法时写 NULL。
-func (r *Recorder) Write(ctx context.Context, e Event) error {
+// detail 为空时写入空 JSON 对象；IP 非法时写 NULL；
+// Username 为空时按 "system" 入库（系统触发的事件）。
+func (r *Recorder) Log(ctx context.Context, ev Event) error {
 	if r == nil || r.pool == nil {
 		return errors.New("审计记录器未配置数据库连接池")
 	}
-	if strings.TrimSpace(e.Action) == "" {
+	if strings.TrimSpace(ev.Action) == "" {
 		return errors.New("审计动作不能为空")
 	}
 
-	detail := e.Detail
+	detail := ev.Detail
 	if detail == nil {
 		detail = map[string]any{}
 	}
 
-	const q = `INSERT INTO audit_logs (user_id, mcp_token_id, action, detail, ip)
+	username := ev.Username
+	if username == "" {
+		username = "system"
+	}
+
+	const q = `INSERT INTO audit_logs (username, mcp_token_id, action, detail, ip)
 	           VALUES ($1, $2, $3, $4::jsonb, $5)`
-	if _, err := r.pool.Exec(ctx, q, e.UserID, e.MCPTokenID, e.Action, detail, parseIP(e.IP)); err != nil {
+	if _, err := r.pool.Exec(ctx, q, username, ev.MCPTokenID, ev.Action, detail, parseIP(ev.IP)); err != nil {
 		return fmt.Errorf("写入审计日志失败：%w", err)
 	}
 	return nil
+}
+
+// Write 写入一条审计记录。
+//
+// 这是 Log 的别名，保留是为了兼容既有调用点。
+func (r *Recorder) Write(ctx context.Context, e Event) error {
+	return r.Log(ctx, e)
 }
 
 // parseIP 把字符串转成 netip.Addr；非法值返回零值地址（写入 NULL）。

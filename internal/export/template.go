@@ -29,7 +29,6 @@ type Template struct {
 	Name         string          `json:"name"`
 	Format       string          `json:"format"`
 	FieldMapping json.RawMessage `json:"field_mapping"`
-	CreatedBy    *uuid.UUID      `json:"created_by"`
 	CreatedAt    time.Time       `json:"created_at"`
 	UpdatedAt    time.Time       `json:"updated_at"`
 }
@@ -51,7 +50,7 @@ func NewStore(pool *pgxpool.Pool) *Store {
 
 // List 列出全部模板（按名称排序）。
 func (s *Store) List(ctx context.Context) ([]Template, error) {
-	rows, err := s.pool.Query(ctx, `SELECT id, name, format, field_mapping, created_by, created_at, updated_at
+	rows, err := s.pool.Query(ctx, `SELECT id, name, format, field_mapping, created_at, updated_at
 	                                  FROM export_templates
 	                                 ORDER BY name`)
 	if err != nil {
@@ -74,7 +73,7 @@ func (s *Store) List(ctx context.Context) ([]Template, error) {
 
 // Get 取单个模板。
 func (s *Store) Get(ctx context.Context, id uuid.UUID) (Template, error) {
-	row := s.pool.QueryRow(ctx, `SELECT id, name, format, field_mapping, created_by, created_at, updated_at
+	row := s.pool.QueryRow(ctx, `SELECT id, name, format, field_mapping, created_at, updated_at
 	                                 FROM export_templates WHERE id = $1`, id)
 	t, err := scanTemplate(row)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -87,7 +86,7 @@ func (s *Store) Get(ctx context.Context, id uuid.UUID) (Template, error) {
 }
 
 // Create 新建模板。
-func (s *Store) Create(ctx context.Context, name, format string, mapping json.RawMessage, createdBy *uuid.UUID) (Template, error) {
+func (s *Store) Create(ctx context.Context, name, format string, mapping json.RawMessage) (Template, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return Template{}, errors.New("模板名称不能为空")
@@ -104,10 +103,10 @@ func (s *Store) Create(ctx context.Context, name, format string, mapping json.Ra
 	}
 
 	var id uuid.UUID
-	err := s.pool.QueryRow(ctx, `INSERT INTO export_templates (name, format, field_mapping, created_by)
-	                              VALUES ($1, $2, $3::jsonb, $4)
+	err := s.pool.QueryRow(ctx, `INSERT INTO export_templates (name, format, field_mapping)
+	                              VALUES ($1, $2, $3::jsonb)
 	                            RETURNING id`,
-		name, format, mapping, createdBy).Scan(&id)
+		name, format, mapping).Scan(&id)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
@@ -141,7 +140,7 @@ func scanTemplate(row scanner) (Template, error) {
 		t       Template
 		mapping []byte
 	)
-	if err := row.Scan(&t.ID, &t.Name, &t.Format, &mapping, &t.CreatedBy, &t.CreatedAt, &t.UpdatedAt); err != nil {
+	if err := row.Scan(&t.ID, &t.Name, &t.Format, &mapping, &t.CreatedAt, &t.UpdatedAt); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Template{}, err
 		}

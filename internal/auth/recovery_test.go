@@ -69,3 +69,69 @@ func TestHashRecoveryCode(t *testing.T) {
 		t.Error("不同恢复码的哈希不应相同")
 	}
 }
+
+// TestGenerateRecoveryCodesCount 校验可指定数量的恢复码生成。
+func TestGenerateRecoveryCodesCount(t *testing.T) {
+	codes, err := GenerateRecoveryCodesCount(3)
+	if err != nil {
+		t.Fatalf("生成恢复码失败：%v", err)
+	}
+	if len(codes) != 3 {
+		t.Fatalf("应生成 3 个恢复码，实际 %d", len(codes))
+	}
+
+	// 别名与主函数行为一致。
+	alias, err := GenerateRecoveryCodesN(3)
+	if err != nil {
+		t.Fatalf("生成恢复码失败：%v", err)
+	}
+	if len(alias) != 3 {
+		t.Fatalf("别名应生成 3 个恢复码，实际 %d", len(alias))
+	}
+
+	// 非法数量必须报错。
+	if _, err := GenerateRecoveryCodesCount(0); err == nil {
+		t.Error("数量为 0 时应报错")
+	}
+	if _, err := GenerateRecoveryCodesCount(-1); err == nil {
+		t.Error("数量为负时应报错")
+	}
+}
+
+// TestRecovery_VerifyRecoveryCode 校验恢复码命中 / 未命中 / 已使用不命中。
+func TestRecovery_VerifyRecoveryCode(t *testing.T) {
+	codes, err := GenerateRecoveryCodesCount(2)
+	if err != nil {
+		t.Fatalf("生成恢复码失败：%v", err)
+	}
+
+	usedAt := "2026-12-05T10:00:00Z"
+	list := []RecoveryCode{
+		{CodeHash: HashRecoveryCode(codes[0]), CreatedAt: "2026-12-05T09:00:00Z", UsedAt: &usedAt},
+		{CodeHash: HashRecoveryCode(codes[1]), CreatedAt: "2026-12-05T09:00:00Z"},
+	}
+
+	// 命中未使用的码：返回其下标。
+	idx, ok := VerifyRecoveryCode(list, codes[1])
+	if !ok {
+		t.Fatal("未使用的恢复码应命中")
+	}
+	if idx != 1 {
+		t.Errorf("命中下标 = %d，期望 1", idx)
+	}
+
+	// 已使用的码不算命中。
+	if idx, ok := VerifyRecoveryCode(list, codes[0]); ok {
+		t.Errorf("已使用的恢复码不应命中，实际返回下标 %d", idx)
+	}
+
+	// 不在列表里的码不命中。
+	if idx, ok := VerifyRecoveryCode(list, "ZZZZ-ZZZZ"); ok {
+		t.Errorf("列表外的恢复码不应命中，实际返回下标 %d", idx)
+	}
+
+	// 空列表不命中。
+	if idx, ok := VerifyRecoveryCode(nil, codes[0]); ok {
+		t.Errorf("空列表不应命中，实际返回下标 %d", idx)
+	}
+}

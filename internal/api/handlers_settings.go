@@ -2,8 +2,14 @@ package api
 
 // 系统设置接口（M1.5-10）：读取、更新与连通性测试。
 //
-// 设置项清单来自 internal/settings 的目录（唯一来源），后端只接受目录内的 key；
-// 敏感项存库加密，接口只回显「是否已配置」与末尾提示，不回显明文。
+// 设计要点：
+//   - **元数据驱动**：设置项的键名、展示名、值类型、分组、只读、排序、默认值
+//     全部来自 internal/settings 的目录（唯一来源），接口不再维护第二份清单；
+//   - 列表由 system_settings 里的实际行渲染（Settings.Items），目录里存在但
+//     库里还没有的键也会补上，保证界面拿到的表单是完整的；
+//   - 敏感项（is_secret）存库加密，接口只回显「是否已配置」与末尾提示，
+//     **绝不回显明文**；
+//   - 单用户模式下 auth.* 键承载账号状态，一律只读，只能由专门的流程修改。
 
 import (
 	"bytes"
@@ -13,12 +19,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 
 	"github.com/diting/diting/internal/audit"
 	"github.com/diting/diting/internal/embedding"
@@ -28,22 +34,34 @@ import (
 // settingsTestTimeout 是连通性测试的整体超时。
 const settingsTestTimeout = 10 * time.Second
 
-// 设置项视图。
+// settingsItemView 是单个设置项的视图。
+//
+// 字段与 internal/settings.Item 一一对应，敏感项的 Value 恒为空。
 type settingsItemView struct {
-	Key         string `json:"key"`
-	Label       string `json:"label"`
-	Group       string `json:"group"`
-	Type        string `json:"type"`
+	// Key 是存储键。
+	Key string `json:"key"`
+	// Name 是展示名。
+	Name string `json:"name"`
+	// Description 是一句话说明。
 	Description string `json:"description"`
-	ReadOnly    bool   `json:"read_only"`
-	// Value 是非敏感项的生效值（库中设置优先，其次环境变量）。
-	Value string `json:"value,omitempty"`
-	// Configured 表示敏感项是否已配置。
-	Configured bool `json:"configured,omitempty"`
-	// Hint 是敏感值的末尾提示（不足以还原令牌）。
-	Hint string `json:"hint,omitempty"`
-	// Source 说明生效值来自哪里：database 或 env。
-	Source string `json:"source,omitempty"`
+	// Group 是分组名。
+	Group string `json:"group"`
+	// ValueType 是值的 JSON 类型：string / number / bool / json。
+	ValueType string `json:"value_type"`
+	// Value 是当前值；敏感项恒为空字符串。
+	Value any `json:"value"`
+	// DefaultValue 是默认值。
+	DefaultValue any `json:"default_value"`
+	// IsSecret 表示该值加密存储。
+	IsSecret bool `json:"is_secret"`
+	// IsReadonly 表示该值只读。
+	IsReadonly bool `json:"is_readonly"`
+	// SortOrder 是同组内的展示顺序。
+	SortOrder int `json:"sort_order"`
+	// Configured 表示该项是否已设置（值不是 JSON null）。
+	Configured bool `json:"configured"`
+	// Hint 是敏感值的末尾提示，不足以还原明文。
+	Hint string `json:"hint"`
 }
 
 // settingsResponse 是设置列表响应。
@@ -53,7 +71,8 @@ type settingsResponse struct {
 
 // updateSettingsRequest 是更新设置的请求体。
 //
-// values 的取值语义：字符串/数字/布尔直接写入；null 表示清除该项（回到环境变量口径）。
+// values 的取值语义：字符串/数字/布尔直接写入；null 表示清除该项
+// （回到目录默认值 / 环境变量口径）。
 type updateSettingsRequest struct {
 	Values map[string]any `json:"values"`
 }
@@ -76,22 +95,45 @@ type settingsTestResponse struct {
 	LatencyMS int64 `json:"latency_ms"`
 }
 
-// handleListSettings 列出系统设置（仅 admin）。
+// handleListSettings 列出系统设置。
 func (s *server) handleListSettings(c *gin.Context) {
 	ctx := c.Request.Context()
-	items := make([]settingsItemView, 0, len(settings.Catalog()))
-	for _, item := range settings.Catalog() {
-		view, err := s.settingsItemView(ctx, item)
+
+	items := make([]settingsItemView, 0, len(settings.Catalog))
+	if s.deps.Settings != nil {
+		rows, err := s.deps.Settings.Items(ctx, "")
 		if err != nil {
 			respondError(c, http.StatusInternalServerError, codeInternal, "读取系统设置失败")
 			return
 		}
-		items = append(items, view)
+		for _, row := range rows {
+			items = append(items, newSettingsItemView(row))
+		}
 	}
+
+	// 目录里有、库里还没有的键也要出现在列表里：
+	// 这些键的值是「未设置」，前端照样要渲染出输入框。
+	seen := make(map[string]bool, len(items))
+	for _, item := range items {
+		seen[item.Key] = true
+	}
+	for key, meta := range settings.Catalog {
+		if seen[key] {
+			continue
+		}
+		item, ok := settings.CatalogItem(key)
+		if !ok {
+			continue
+		}
+		item.IsSecret = meta.IsSecret
+		items = append(items, newSettingsItemView(item))
+	}
+	sortSettingsItems(items)
+
 	c.JSON(http.StatusOK, settingsResponse{Items: items})
 }
 
-// handleUpdateSettings 更新系统设置（仅 admin）。
+// handleUpdateSettings 更新系统设置。
 func (s *server) handleUpdateSettings(c *gin.Context) {
 	var req updateSettingsRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -102,31 +144,30 @@ func (s *server) handleUpdateSettings(c *gin.Context) {
 		respondError(c, http.StatusBadRequest, codeInvalidRequest, "没有要更新的设置项")
 		return
 	}
+	if s.deps.Settings == nil {
+		respondError(c, http.StatusServiceUnavailable, codeInternal, "当前部署未启用系统设置")
+		return
+	}
 
 	ctx := c.Request.Context()
 	changed := make([]string, 0, len(req.Values))
 	for key, raw := range req.Values {
-		item, ok := settings.CatalogItem(key)
+		// 只有目录里存在且可写的键才允许修改。
+		meta, ok := settings.Catalog[key]
 		if !ok {
 			respondError(c, http.StatusBadRequest, codeInvalidRequest, fmt.Sprintf("未知的设置项 %q", key))
 			return
 		}
-		if item.ReadOnly {
+		if meta.IsReadonly {
 			respondError(c, http.StatusBadRequest, codeInvalidRequest,
 				fmt.Sprintf("设置项 %q 只读，不能直接修改", key))
 			return
 		}
 
-		value, clear, err := normalizeSettingValue(item, raw)
+		value, clear, err := normalizeSettingValue(meta, raw)
 		if err != nil {
 			respondError(c, http.StatusBadRequest, codeInvalidRequest, err.Error())
 			return
-		}
-
-		var actorID *uuid.UUID
-		if user := currentUserOf(c); user != nil {
-			id := user.ID
-			actorID = &id
 		}
 
 		if clear {
@@ -134,23 +175,25 @@ func (s *server) handleUpdateSettings(c *gin.Context) {
 				respondError(c, http.StatusInternalServerError, codeInternal, "清除设置失败")
 				return
 			}
-		} else if err := s.deps.Settings.Set(ctx, key, value, item.Type == settings.TypeSecret, actorID); err != nil {
+		} else if err := s.deps.Settings.Set(ctx, key, value, meta.IsSecret); err != nil {
 			respondError(c, http.StatusInternalServerError, codeInternal, "写入设置失败")
 			return
 		}
 		changed = append(changed, key)
 	}
+	sort.Strings(changed)
 
 	s.writeAudit(c, audit.Event{
-		Action: audit.ActionSettingsUpdate,
-		Detail: map[string]any{"keys": changed},
-		IP:     s.clientIP(c),
+		Username: s.auditUsername(c),
+		Action:   audit.ActionSettingsUpdate,
+		Detail:   map[string]any{"keys": changed},
+		IP:       s.clientIP(c),
 	})
 
 	c.JSON(http.StatusOK, gin.H{"updated": changed})
 }
 
-// handleTestSettings 测试某个目标的连通性（仅 admin）。
+// handleTestSettings 测试某个目标的连通性。
 func (s *server) handleTestSettings(c *gin.Context) {
 	var req settingsTestRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -181,9 +224,10 @@ func (s *server) handleTestSettings(c *gin.Context) {
 	}
 
 	s.writeAudit(c, audit.Event{
-		Action: audit.ActionSettingsTest,
-		Detail: map[string]any{"target": target, "ok": resp.OK},
-		IP:     s.clientIP(c),
+		Username: s.auditUsername(c),
+		Action:   audit.ActionSettingsTest,
+		Detail:   map[string]any{"target": target, "ok": resp.OK},
+		IP:       s.clientIP(c),
 	})
 
 	c.JSON(http.StatusOK, resp)
@@ -209,6 +253,8 @@ func (s *server) testEmbedding(ctx context.Context) (settingsTestResponse, error
 	if err != nil {
 		return resp, err
 	}
+	// 超时在目录里是「秒」，这里按秒解析（历史数据可能是 "30s" 这样的时长字符串，
+	// 设置服务两种都认）。
 	timeout, err := s.effectiveDuration(ctx, settings.KeyEmbeddingTimeout)
 	if err != nil {
 		return resp, err
@@ -337,96 +383,87 @@ func rerankEndpoint(baseURL string) string {
 	return base + "/v1/rerank"
 }
 
-// settingsItemView 构造单个设置项的视图。
-func (s *server) settingsItemView(ctx context.Context, item settings.Item) (settingsItemView, error) {
+// newSettingsItemView 由设置项构造视图。
+//
+// 敏感项的值一律清空：只保留 configured 与 hint。
+func newSettingsItemView(item settings.Item) settingsItemView {
 	view := settingsItemView{
-		Key:         item.Key,
-		Label:       item.Label,
-		Group:       item.Group,
-		Type:        item.Type,
-		Description: item.Description,
-		ReadOnly:    item.ReadOnly,
+		Key:          item.Key,
+		Name:         item.Name,
+		Description:  item.Description,
+		Group:        item.Group,
+		ValueType:    item.ValueType,
+		DefaultValue: item.DefaultValue,
+		IsSecret:     item.IsSecret,
+		IsReadonly:   item.IsReadonly,
+		SortOrder:    item.SortOrder,
+		Configured:   item.Configured,
+		Hint:         item.Hint,
 	}
-
-	envDefault := s.envDefaultFor(item.Key)
-
-	if item.Type == settings.TypeSecret {
-		configured := strings.TrimSpace(envDefault) != ""
-		hint := ""
-		if s.deps.Settings != nil {
-			value, ok, err := s.deps.Settings.Get(ctx, item.Key)
-			if err != nil {
-				return view, err
-			}
-			if ok && value != nil {
-				configured = true
-				hint = secretTail(value)
-			}
-		}
-		view.Configured = configured
-		view.Hint = hint
-		return view, nil
+	if item.IsSecret {
+		view.Value = ""
+		return view
 	}
-
-	if s.deps.Settings != nil {
-		value, ok, err := s.deps.Settings.Get(ctx, item.Key)
-		if err != nil {
-			return view, err
-		}
-		if ok && value != nil {
-			view.Value = settingToString(value)
-			view.Source = "database"
-			return view, nil
-		}
+	if !item.Configured {
+		view.Value = nil
+		return view
 	}
-	view.Value = envDefault
-	view.Source = "env"
-	return view, nil
+	view.Value = item.Value
+	return view
 }
 
-// normalizeSettingValue 校验并归一化一个设置值。
+// sortSettingsItems 按分组、排序号、键名排序，保证前端渲染顺序稳定。
+func sortSettingsItems(items []settingsItemView) {
+	sort.Slice(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		if a.Group != b.Group {
+			return a.Group < b.Group
+		}
+		if a.SortOrder != b.SortOrder {
+			return a.SortOrder < b.SortOrder
+		}
+		return a.Key < b.Key
+	})
+}
+
+// normalizeSettingValue 按目录里的值类型校验并归一化一个设置值。
 //
 // 第二个返回值表示「清除该项」：请求里给了 null 即清除。
-func normalizeSettingValue(item settings.Item, raw any) (any, bool, error) {
+func normalizeSettingValue(meta settings.Meta, raw any) (any, bool, error) {
 	if raw == nil {
 		return nil, true, nil
 	}
 
-	switch item.Type {
+	switch meta.ValueType {
 	case settings.TypeString:
 		text, ok := raw.(string)
 		if !ok {
-			return nil, false, fmt.Errorf("设置项 %q 需要字符串", item.Key)
+			return nil, false, fmt.Errorf("设置项 %q 需要字符串", meta.Name)
 		}
 		return text, false, nil
-	case settings.TypeSecret:
-		text, ok := raw.(string)
-		if !ok {
-			return nil, false, fmt.Errorf("设置项 %q 需要字符串", item.Key)
-		}
-		return strings.TrimSpace(text), false, nil
-	case settings.TypeInt:
+	case settings.TypeNumber:
 		switch v := raw.(type) {
 		case float64:
-			return int64(v), false, nil
-		case string:
-			n, err := strconv.Atoi(strings.TrimSpace(v))
+			return v, false, nil
+		case int:
+			return v, false, nil
+		case int64:
+			return v, false, nil
+		case json.Number:
+			n, err := v.Int64()
 			if err != nil {
-				return nil, false, fmt.Errorf("设置项 %q 需要整数", item.Key)
+				return nil, false, fmt.Errorf("设置项 %q 需要数字", meta.Name)
+			}
+			return n, false, nil
+		case string:
+			n, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+			if err != nil {
+				return nil, false, fmt.Errorf("设置项 %q 需要数字", meta.Name)
 			}
 			return n, false, nil
 		default:
-			return nil, false, fmt.Errorf("设置项 %q 需要整数", item.Key)
+			return nil, false, fmt.Errorf("设置项 %q 需要数字", meta.Name)
 		}
-	case settings.TypeDuration:
-		text, ok := raw.(string)
-		if !ok {
-			return nil, false, fmt.Errorf("设置项 %q 需要时长字符串（例如 24h）", item.Key)
-		}
-		if _, err := time.ParseDuration(strings.TrimSpace(text)); err != nil {
-			return nil, false, fmt.Errorf("设置项 %q 的时长不合法：%q", item.Key, text)
-		}
-		return strings.TrimSpace(text), false, nil
 	case settings.TypeBool:
 		switch v := raw.(type) {
 		case bool:
@@ -434,46 +471,23 @@ func normalizeSettingValue(item settings.Item, raw any) (any, bool, error) {
 		case string:
 			b, err := strconv.ParseBool(strings.TrimSpace(v))
 			if err != nil {
-				return nil, false, fmt.Errorf("设置项 %q 需要布尔值", item.Key)
+				return nil, false, fmt.Errorf("设置项 %q 需要布尔值", meta.Name)
 			}
 			return b, false, nil
 		default:
-			return nil, false, fmt.Errorf("设置项 %q 需要布尔值", item.Key)
+			return nil, false, fmt.Errorf("设置项 %q 需要布尔值", meta.Name)
 		}
+	case settings.TypeJSON:
+		// JSON 类型不额外约束：数组、对象与标量都合法。
+		return raw, false, nil
 	default:
-		return nil, false, fmt.Errorf("设置项 %q 的类型未知", item.Key)
+		return nil, false, fmt.Errorf("设置项 %q 的类型未知", meta.Name)
 	}
-}
-
-// settingToString 把设置值转成字符串展示。
-func settingToString(value any) string {
-	switch v := value.(type) {
-	case string:
-		return v
-	case bool:
-		return strconv.FormatBool(v)
-	case float64:
-		return strconv.FormatInt(int64(v), 10)
-	case int64:
-		return strconv.FormatInt(v, 10)
-	case int:
-		return strconv.Itoa(v)
-	default:
-		return fmt.Sprintf("%v", v)
-	}
-}
-
-// secretTail 取敏感值的末尾 4 位作为提示。
-func secretTail(value any) string {
-	text := settingToString(value)
-	runes := []rune(text)
-	if len(runes) <= 4 {
-		return text
-	}
-	return string(runes[len(runes)-4:])
 }
 
 // envDefaultFor 返回某设置项的环境变量默认值。
+//
+// 超时与周期在目录里是「秒」，这里也返回秒数，避免两套口径。
 func (s *server) envDefaultFor(key string) string {
 	cfg := s.deps.Cfg
 	if cfg == nil {
@@ -489,7 +503,7 @@ func (s *server) envDefaultFor(key string) string {
 	case settings.KeyEmbeddingDim:
 		return strconv.Itoa(cfg.EmbeddingDim)
 	case settings.KeyEmbeddingTimeout:
-		return cfg.EmbeddingTimeout.String()
+		return strconv.Itoa(int(cfg.EmbeddingTimeout.Seconds()))
 	case settings.KeyRerankBaseURL:
 		return cfg.RerankBaseURL
 	case settings.KeyRerankAPIKey:
@@ -497,11 +511,11 @@ func (s *server) envDefaultFor(key string) string {
 	case settings.KeyRerankModel:
 		return cfg.RerankModel
 	case settings.KeyRerankTimeout:
-		return cfg.RerankTimeout.String()
+		return strconv.Itoa(int(cfg.RerankTimeout.Seconds()))
 	case settings.KeyAIProxy:
 		return cfg.AIProxy
 	case settings.KeyETLSyncInterval:
-		return cfg.ETLSyncInterval.String()
+		return strconv.Itoa(int(cfg.ETLSyncInterval.Seconds()))
 	case settings.KeyETLUserAgent:
 		return cfg.ETLUserAgent
 	case settings.KeyETLProxy:
@@ -509,13 +523,13 @@ func (s *server) envDefaultFor(key string) string {
 	case settings.KeyETLAVDEnabled:
 		return strconv.FormatBool(cfg.ETLAVDEnabled)
 	case settings.KeyETLAVDCrawlInterval:
-		return cfg.ETLAVDCrawlInterval.String()
+		return strconv.Itoa(int(cfg.ETLAVDCrawlInterval.Seconds()))
 	default:
 		return ""
 	}
 }
 
-// effectiveSetting 读取一项生效设置（库中优先，其次环境变量）。
+// effectiveSetting 读取一项生效设置（库中优先，其次目录默认值，最后环境变量）。
 func (s *server) effectiveSetting(ctx context.Context, key string) (string, error) {
 	if s.deps.Settings == nil {
 		return s.envDefaultFor(key), nil
@@ -528,16 +542,26 @@ func (s *server) effectiveSetting(ctx context.Context, key string) (string, erro
 }
 
 // effectiveDuration 读取一项时长设置。
+//
+// 目录里超时与周期是「秒」，设置服务同时兼容 "30s" 这样的历史写法。
 func (s *server) effectiveDuration(ctx context.Context, key string) (time.Duration, error) {
-	raw, err := s.effectiveSetting(ctx, key)
-	if err != nil {
-		return 0, err
+	envDefault := time.Duration(0)
+	if cfg := s.deps.Cfg; cfg != nil {
+		switch key {
+		case settings.KeyEmbeddingTimeout:
+			envDefault = cfg.EmbeddingTimeout
+		case settings.KeyRerankTimeout:
+			envDefault = cfg.RerankTimeout
+		case settings.KeyETLSyncInterval:
+			envDefault = cfg.ETLSyncInterval
+		case settings.KeyETLAVDCrawlInterval:
+			envDefault = cfg.ETLAVDCrawlInterval
+		}
 	}
-	d, err := time.ParseDuration(strings.TrimSpace(raw))
-	if err != nil {
-		return 0, fmt.Errorf("设置项 %q 的时长不合法：%q", key, raw)
+	if s.deps.Settings == nil {
+		return envDefault, nil
 	}
-	return d, nil
+	return s.deps.Settings.EffectiveDuration(ctx, key, envDefault)
 }
 
 // effectiveInt 读取一项整数设置。

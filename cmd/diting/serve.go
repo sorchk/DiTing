@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/api"
@@ -79,10 +78,17 @@ func runServe(allowRemote bool) error {
 	}
 	settingsSvc := settings.New(pool, encKey)
 
-	// 首次启动（库里还没有用户）且未用环境变量配置令牌时，生成一个存进
+	// 系统设置键位元数据初始化：把 catalog 里的键位写进 system_settings 的
+	// 元数据列（名称/说明/类型/分组/只读/排序），不覆盖已有值。
+	// 失败即终止启动——设置页依赖这些元数据，缺了就渲染不出来。
+	if err := settingsSvc.EnsureCatalog(ctx); err != nil {
+		return fmt.Errorf("初始化 system_settings 键位元数据失败：%w", err)
+	}
+
+	// 首次启动（还没设置系统密码）且未用环境变量配置令牌时，生成一个存进
 	// system_settings 并打印到日志：README 承诺的行为，也让 `diting setup-token`
 	// 与 /api/v1/setup 用的是同一个令牌来源。
-	if err := bootstrapSetupToken(ctx, pool, cfg); err != nil {
+	if err := bootstrapSetupToken(ctx, pool, cfg, settingsSvc); err != nil {
 		return err
 	}
 
@@ -155,8 +161,8 @@ func runServe(allowRemote bool) error {
 		// 合规导出的字段映射模板存储（M3-03）。
 		ExportStore: export.NewStore(pool),
 		// 手动触发同步：立即返回，同步在后台跑（M3-04）。
-		SyncTrigger: func(source string, actorID *uuid.UUID) error {
-			go runManualSync(ctx, sched, recorder, source, actorID)
+		SyncTrigger: func(source string, username string) error {
+			go runManualSync(ctx, sched, recorder, source, username)
 			return nil
 		},
 	})
@@ -208,16 +214,20 @@ func runServe(allowRemote bool) error {
 // bootstrapSetupToken 在首次启动时准备好初始化令牌。
 //
 // 三种情况：
-//   - 已经有用户：什么都不做（初始化是一次性的）；
+//   - 已经设置过系统密码：什么都不做（初始化是一次性的）；
 //   - SETUP_TOKEN 已配置：以环境变量为准，库里不再生成（避免两个令牌都能用）；
 //   - 都没有：生成一个存进 system_settings（AES-GCM 加密）并打印到日志。
-func bootstrapSetupToken(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config) error {
-	var users int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM users`).Scan(&users); err != nil {
-		return fmt.Errorf("检查初始化状态失败：%w", err)
-	}
-	if users > 0 {
-		return nil
+//
+// 单用户模式下「是否已初始化」的判据是 system_settings 里的 auth.password_hash。
+func bootstrapSetupToken(ctx context.Context, pool *pgxpool.Pool, cfg *config.Config, svc *settings.Service) error {
+	if svc != nil {
+		hashValue, ok, err := svc.Get(ctx, settings.KeyAuthPasswordHash)
+		if err != nil {
+			return fmt.Errorf("检查初始化状态失败：%w", err)
+		}
+		if ok && strings.TrimSpace(fmt.Sprint(hashValue)) != "" {
+			return nil
+		}
 	}
 	if strings.TrimSpace(cfg.SetupToken) != "" {
 		logf("初始化令牌：来自环境变量 SETUP_TOKEN")
@@ -303,10 +313,8 @@ func avdSettings(ctx context.Context, cfg *config.Config, svc *settings.Service)
 		enabled = strings.EqualFold(strings.TrimSpace(v), "true")
 	}
 	interval := cfg.ETLAVDCrawlInterval
-	if v, err := svc.Effective(ctx, settings.KeyETLAVDCrawlInterval, cfg.ETLAVDCrawlInterval.String()); err == nil {
-		if d, err := time.ParseDuration(strings.TrimSpace(v)); err == nil && d > 0 {
-			interval = d
-		}
+	if d, err := svc.EffectiveDuration(ctx, settings.KeyETLAVDCrawlInterval, cfg.ETLAVDCrawlInterval); err == nil && d > 0 {
+		interval = d
 	}
 	return enabled, interval
 }
@@ -329,11 +337,7 @@ func avdDue(ctx context.Context, pool *pgxpool.Pool, interval time.Duration) boo
 
 // etlInterval 读取运行时同步间隔，设置缺失或非法时用配置值。
 func etlInterval(ctx context.Context, svc *settings.Service, fallback time.Duration) time.Duration {
-	raw, err := svc.Effective(ctx, settings.KeyETLSyncInterval, fallback.String())
-	if err != nil {
-		return fallback
-	}
-	d, err := time.ParseDuration(strings.TrimSpace(raw))
+	d, err := svc.EffectiveDuration(ctx, settings.KeyETLSyncInterval, fallback)
 	if err != nil || d <= 0 {
 		return fallback
 	}
@@ -344,11 +348,11 @@ func etlInterval(ctx context.Context, svc *settings.Service, fallback time.Durat
 //
 // 与定时同步走同一个调度器，因此互斥（advisory lock）与失败语义完全一致。
 // 这里额外写审计：手动同步是人为操作，出问题时需要能查「谁在什么时候触发了哪个源」。
-func runManualSync(ctx context.Context, sched *etl.Scheduler, recorder *audit.Recorder, source string, actorID *uuid.UUID) {
+func runManualSync(ctx context.Context, sched *etl.Scheduler, recorder *audit.Recorder, source string, username string) {
 	recorder.Write(ctx, audit.Event{
-		UserID: actorID,
-		Action: audit.ActionETLSyncStart,
-		Detail: map[string]any{"source": source, "trigger": "manual"},
+		Username: username,
+		Action:   audit.ActionETLSyncStart,
+		Detail:   map[string]any{"source": source, "trigger": "manual"},
 	})
 
 	// 手动触发是明确的人为意图：不受 AVD 这类可选源的抓取周期限制。
@@ -357,15 +361,15 @@ func runManualSync(ctx context.Context, sched *etl.Scheduler, recorder *audit.Re
 	case outcome.Skipped:
 		logf("手动同步：来源 %s 正在被其它进程同步，跳过", outcome.Source)
 		recorder.Write(ctx, audit.Event{
-			UserID: actorID,
-			Action: audit.ActionETLSyncEnd,
-			Detail: map[string]any{"source": outcome.Source, "skipped": true, "trigger": "manual"},
+			Username: username,
+			Action:   audit.ActionETLSyncEnd,
+			Detail:   map[string]any{"source": outcome.Source, "skipped": true, "trigger": "manual"},
 		})
 	case outcome.Err != nil:
 		logf("手动同步：来源 %s 失败：%v", outcome.Source, outcome.Err)
 		recorder.Write(ctx, audit.Event{
-			UserID: actorID,
-			Action: audit.ActionETLSyncFailed,
+			Username: username,
+			Action:   audit.ActionETLSyncFailed,
 			Detail: map[string]any{
 				"source":  outcome.Source,
 				"error":   outcome.Err.Error(),
@@ -376,8 +380,8 @@ func runManualSync(ctx context.Context, sched *etl.Scheduler, recorder *audit.Re
 		logf("手动同步：来源 %s 完成（抓取 %d / 入库 %d / 失败 %d）",
 			outcome.Source, outcome.Result.Fetched, outcome.Result.Upserted, outcome.Result.Failed)
 		recorder.Write(ctx, audit.Event{
-			UserID: actorID,
-			Action: audit.ActionETLSyncEnd,
+			Username: username,
+			Action:   audit.ActionETLSyncEnd,
 			Detail: map[string]any{
 				"source":   outcome.Source,
 				"fetched":  outcome.Result.Fetched,

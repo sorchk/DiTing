@@ -4,7 +4,6 @@ import (
 	"os"
 	"testing"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/auth"
@@ -36,31 +35,36 @@ func TestRunAdminResetPassword(t *testing.T) {
 	if err != nil {
 		t.Fatalf("密码哈希失败：%v", err)
 	}
-	var userID uuid.UUID
-	if err := pool.QueryRow(t.Context(),
-		`INSERT INTO users (id, username, password_hash, role) VALUES (gen_random_uuid(), 'alice', $1, 'admin') RETURNING id`,
-		hash).Scan(&userID); err != nil {
-		t.Fatalf("创建用户失败：%v", err)
+	// 单用户模式：账号状态存放在 system_settings 的 auth.* 键里，没有 users 表。
+	if _, err := pool.Exec(t.Context(),
+		`INSERT INTO system_settings (key, value, is_secret, updated_at)
+		 VALUES ('auth.password_hash', to_jsonb($1::text), FALSE, NOW()),
+		        ('auth.username', to_jsonb('DiTing'::text), FALSE, NOW())
+		 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+		hash); err != nil {
+		t.Fatalf("写入账号状态失败：%v", err)
 	}
 
 	// 建一个会话，重置后应被撤销。
 	if _, err := pool.Exec(t.Context(),
-		`INSERT INTO sessions (id, user_id, token_hash, auth_level, expires_at)
-		 VALUES (gen_random_uuid(), $1, 'hash-1', 'password', NOW() + INTERVAL '1 hour')`, userID); err != nil {
+		`INSERT INTO sessions (id, token_hash, auth_level, expires_at)
+		 VALUES (gen_random_uuid(), 'hash-1', 'password', NOW() + INTERVAL '1 hour')`); err != nil {
 		t.Fatalf("创建会话失败：%v", err)
 	}
 
 	t.Setenv("DITING_NEW_PASSWORD", "brand-new-password")
-	if err := runAdminResetPassword([]string{"alice", "--allow-remote"}); err != nil {
+	if err := runAdminResetPassword([]string{"--allow-remote"}); err != nil {
 		t.Fatalf("重置密码失败：%v", err)
 	}
 
 	var storedHash string
 	var mustChange bool
 	if err := pool.QueryRow(t.Context(),
-		`SELECT password_hash, must_change_password FROM users WHERE id = $1`, userID).
+		`SELECT s.value #>> '{}',
+		        COALESCE((SELECT (m.value #>> '{}')::boolean FROM system_settings m WHERE m.key = 'auth.must_change_password'), FALSE)
+		   FROM system_settings s WHERE s.key = 'auth.password_hash'`).
 		Scan(&storedHash, &mustChange); err != nil {
-		t.Fatalf("查询用户失败：%v", err)
+		t.Fatalf("查询账号状态失败：%v", err)
 	}
 	if !auth.VerifyPassword(storedHash, "brand-new-password") {
 		t.Error("新密码未生效")
@@ -91,22 +95,34 @@ func TestRunAdminResetPassword(t *testing.T) {
 	}
 }
 
-// TestRunAdminResetPassword_UserNotFound 用户不存在时报错。
-func TestRunAdminResetPassword_UserNotFound(t *testing.T) {
+// TestRunAdminResetPassword_NotInitialized 系统还没初始化（没有 auth.password_hash）时报错。
+func TestRunAdminResetPassword_NotInitialized(t *testing.T) {
 	setupCLIEnv(t)
 
 	t.Setenv("DITING_NEW_PASSWORD", "brand-new-password")
-	if err := runAdminResetPassword([]string{"nobody", "--allow-remote"}); err == nil {
-		t.Fatal("用户不存在时应返回错误")
+	if err := runAdminResetPassword([]string{"--allow-remote"}); err == nil {
+		t.Fatal("系统尚未初始化时应返回错误")
 	}
 }
 
 // TestRunAdminResetPassword_WeakPassword 密码过短时报错。
 func TestRunAdminResetPassword_WeakPassword(t *testing.T) {
-	setupCLIEnv(t)
+	pool := setupCLIEnv(t)
+
+	hash, err := auth.HashPassword("old-password")
+	if err != nil {
+		t.Fatalf("密码哈希失败：%v", err)
+	}
+	if _, err := pool.Exec(t.Context(),
+		`INSERT INTO system_settings (key, value, is_secret, updated_at)
+		 VALUES ('auth.password_hash', to_jsonb($1::text), FALSE, NOW())
+		 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+		hash); err != nil {
+		t.Fatalf("写入账号状态失败：%v", err)
+	}
 
 	t.Setenv("DITING_NEW_PASSWORD", "short")
-	if err := runAdminResetPassword([]string{"alice", "--allow-remote"}); err == nil {
+	if err := runAdminResetPassword([]string{"--allow-remote"}); err == nil {
 		t.Fatal("密码过短时应返回错误")
 	}
 }

@@ -2,14 +2,16 @@
 
 // 登录页：密码登录 + 可选的二次因子（动态口令 / 恢复码）登录。
 //
-// 后端契约：
-//   POST /auth/login          → {user, requires_second_factor, challenge_id?, available_factors?}
-//   POST /auth/login/otp      → {user, auth_level}
-//   POST /auth/login/recovery → {user, auth_level}
+// 后端契约（单用户模式）：
+//   POST /auth/login          → {ok:true} 或 {need_second_factor:true, challenge_id, available_factors}
+//   POST /auth/login/otp      → {ok:true}
+//   POST /auth/login/recovery → {ok:true}
 //
-// requires_second_factor 为 true 时还没有建立会话，必须再走一步验证。
+// need_second_factor 为 true 时还没有建立会话，必须再走一步验证；
+// 登录成功后统一调用 GET /auth/me 拉取当前用户信息。
 
 import { useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { KeyRound, Loader2, LogIn, ShieldCheck } from "lucide-react";
 import { toast } from "sonner";
@@ -20,10 +22,10 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp";
 import { Label } from "@/components/ui/label";
-import { errorMessage, apiPost } from "@/lib/api";
-import type { LoginResponse, SecondFactorLoginResponse } from "@/lib/types";
+import { ApiError, apiGet, apiPost, errorMessage } from "@/lib/api";
+import type { LoginResponse, SecondFactorLoginResponse, SessionUser } from "@/lib/types";
 
-/** 二次因子方式。 */
+/** 二次因子方式（前端支持动态口令与恢复码）。 */
 type Factor = "otp" | "recovery";
 
 /** 待完成的二次因子登录。 */
@@ -37,40 +39,54 @@ function LoginPage() {
   const router = useRouter();
   const { setUser } = useAuth();
 
-  const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [pending, setPending] = useState<PendingSecondFactor | null>(null);
   const [otpCode, setOtpCode] = useState("");
   const [recoveryCode, setRecoveryCode] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  /** 系统尚未初始化时置位，页面顶部展示提示条。 */
+  const [notConfigured, setNotConfigured] = useState(false);
+
+  /** 登录成功后拉取当前用户并跳转。 */
+  async function finishLogin() {
+    const me = await apiGet<SessionUser>("/auth/me");
+    setUser(me);
+    toast.success("登录成功");
+    router.replace(me.must_change_password ? "/profile" : "/search");
+  }
 
   async function handlePasswordLogin(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitting) return;
-    if (!username.trim() || !password) {
-      toast.error("请输入用户名和密码");
+    if (!password) {
+      toast.error("请输入密码");
       return;
     }
 
     setSubmitting(true);
     try {
-      const resp = await apiPost<LoginResponse>("/auth/login", {
-        username: username.trim(),
-        password,
-      });
-      if (resp.requires_second_factor) {
-        const factors = (resp.available_factors ?? []) as Factor[];
+      const resp = await apiPost<LoginResponse>("/auth/login", { password });
+      if (resp.need_second_factor) {
+        const factors = (resp.available_factors ?? []).filter(
+          (factor): factor is Factor => factor === "otp" || factor === "recovery",
+        );
         setPending({
           challengeId: resp.challenge_id ?? "",
-          factors: factors.length > 0 ? factors : ["otp"],
+          factors,
         });
         toast.info("该账号已开启二次验证，请完成验证");
         return;
       }
-      setUser(resp.user);
-      toast.success("登录成功");
-      router.replace(resp.user.must_change_password ? "/profile" : "/search");
+      await finishLogin();
     } catch (error) {
+      if (error instanceof ApiError && error.code === "setup_not_configured") {
+        setNotConfigured(true);
+        return;
+      }
+      if (error instanceof ApiError && error.code === "account_locked") {
+        toast.error("账号已被锁定，请稍后再试");
+        return;
+      }
       toast.error(errorMessage(error));
     } finally {
       setSubmitting(false);
@@ -87,13 +103,11 @@ function LoginPage() {
 
     setSubmitting(true);
     try {
-      const resp = await apiPost<SecondFactorLoginResponse>("/auth/login/otp", {
+      await apiPost<SecondFactorLoginResponse>("/auth/login/otp", {
         challenge_id: pending.challengeId,
         code: otpCode,
       });
-      setUser(resp.user);
-      toast.success("登录成功");
-      router.replace(resp.user.must_change_password ? "/profile" : "/search");
+      await finishLogin();
     } catch (error) {
       toast.error(errorMessage(error));
     } finally {
@@ -111,13 +125,11 @@ function LoginPage() {
 
     setSubmitting(true);
     try {
-      const resp = await apiPost<SecondFactorLoginResponse>("/auth/login/recovery", {
+      await apiPost<SecondFactorLoginResponse>("/auth/login/recovery", {
         challenge_id: pending.challengeId,
         code: recoveryCode.trim(),
       });
-      setUser(resp.user);
-      toast.success("登录成功");
-      router.replace(resp.user.must_change_password ? "/profile" : "/search");
+      await finishLogin();
     } catch (error) {
       toast.error(errorMessage(error));
     } finally {
@@ -158,12 +170,25 @@ function LoginPage() {
             </div>
           </div>
 
+          {notConfigured ? (
+            <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
+              <p className="font-medium">系统尚未初始化</p>
+              <p className="mt-1 text-xs text-muted-foreground">
+                还没有设置系统账号，
+                <Link href="/setup" className="mx-1 underline underline-offset-4">
+                  前往初始化
+                </Link>
+                后再登录。
+              </p>
+            </div>
+          ) : null}
+
           {pending ? (
             <Card>
               <CardHeader>
                 <CardTitle className="text-xl">二次验证</CardTitle>
                 <CardDescription>
-                  账号 {username} 已开启二次验证，请完成以下任一验证方式。
+                  账号 DiTing 已开启二次验证，请完成以下任一验证方式。
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-6">
@@ -225,6 +250,12 @@ function LoginPage() {
                   </form>
                 ) : null}
 
+                {pending.factors.length === 0 ? (
+                  <p className="text-sm text-muted-foreground">
+                    当前账号的二次验证方式暂不支持本页面，请联系管理员处理。
+                  </p>
+                ) : null}
+
                 <Button type="button" variant="ghost" className="w-full" onClick={backToPassword}>
                   返回重新输入密码
                 </Button>
@@ -233,23 +264,13 @@ function LoginPage() {
           ) : (
             <Card>
               <CardHeader>
-                <CardTitle className="text-xl">登录</CardTitle>
-                <CardDescription>使用系统账号登录谛听。</CardDescription>
+                <div className="space-y-1">
+                  <CardTitle className="text-xl">DiTing</CardTitle>
+                  <CardDescription>单用户模式，使用系统密码登录。</CardDescription>
+                </div>
               </CardHeader>
               <CardContent>
                 <form className="space-y-4" onSubmit={handlePasswordLogin}>
-                  <div className="space-y-2">
-                    <Label htmlFor="username">用户名</Label>
-                    <Input
-                      id="username"
-                      name="username"
-                      autoComplete="username"
-                      autoFocus
-                      value={username}
-                      onChange={(event) => setUsername(event.target.value)}
-                      placeholder="请输入用户名"
-                    />
-                  </div>
                   <div className="space-y-2">
                     <Label htmlFor="password">密码</Label>
                     <Input
@@ -257,12 +278,13 @@ function LoginPage() {
                       name="password"
                       type="password"
                       autoComplete="current-password"
+                      autoFocus
                       value={password}
                       onChange={(event) => setPassword(event.target.value)}
                       placeholder="请输入密码"
                     />
                   </div>
-                  <Button type="submit" className="w-full" disabled={submitting}>
+                  <Button type="submit" className="w-full" disabled={submitting || !password}>
                     {submitting ? (
                       <Loader2 className="size-4 animate-spin" aria-hidden />
                     ) : (

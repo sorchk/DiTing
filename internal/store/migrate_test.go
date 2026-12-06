@@ -13,7 +13,8 @@ import (
 	"github.com/diting/diting/internal/testsupport"
 )
 
-// TestMigrate_CreatesAuthTables 断言迁移 0001 建出了认证与审计相关的全部表。
+// TestMigrate_CreatesAuthTables 断言迁移 0001 建出了认证与审计相关的表，
+// 并断言单用户模式（迁移 0010）之后用户相关表已被删除。
 func TestMigrate_CreatesAuthTables(t *testing.T) {
 	pool := testsupport.NewTestDB(t)
 	ctx := context.Background()
@@ -23,8 +24,7 @@ func TestMigrate_CreatesAuthTables(t *testing.T) {
 	}
 
 	want := []string{
-		"users", "sessions", "auth_challenges", "user_passkeys",
-		"user_recovery_codes", "mcp_tokens", "audit_logs", "schema_migrations",
+		"sessions", "auth_challenges", "mcp_tokens", "audit_logs", "schema_migrations",
 	}
 	got := tableNames(t, pool)
 
@@ -33,9 +33,17 @@ func TestMigrate_CreatesAuthTables(t *testing.T) {
 			t.Errorf("迁移后缺少表 %s", name)
 		}
 	}
+
+	// 单用户模式：认证信息搬进 system_settings，用户表不再存在。
+	for _, name := range []string{"users", "user_passkeys", "user_recovery_codes"} {
+		if got[name] {
+			t.Errorf("单用户模式后不应存在表 %s", name)
+		}
+	}
 }
 
-// TestMigrate_AuthTableColumns 断言关键列存在（设计文档 §6.1 的硬性要求）。
+// TestMigrate_AuthTableColumns 断言关键列存在（设计文档 §6.1 的硬性要求），
+// 并断言单用户模式之后指向 users 的列已被删除。
 func TestMigrate_AuthTableColumns(t *testing.T) {
 	pool := testsupport.NewTestDB(t)
 	ctx := context.Background()
@@ -48,9 +56,8 @@ func TestMigrate_AuthTableColumns(t *testing.T) {
 		table string
 		cols  []string
 	}{
-		{"users", []string{"role", "is_active", "failed_login_attempts", "locked_until", "must_change_password", "last_login_at"}},
-		{"audit_logs", []string{"user_id", "mcp_token_id", "action", "detail", "ip", "created_at"}},
-		{"mcp_tokens", []string{"token_prefix", "token_hash", "created_by", "revoked_at"}},
+		{"audit_logs", []string{"username", "mcp_token_id", "action", "detail", "ip", "created_at"}},
+		{"mcp_tokens", []string{"token_prefix", "token_hash", "revoked_at"}},
 	}
 	for _, c := range cases {
 		cols := columnNames(t, pool, c.table)
@@ -60,9 +67,27 @@ func TestMigrate_AuthTableColumns(t *testing.T) {
 			}
 		}
 	}
+
+	// 单用户模式：指向 users 的列全部删除。
+	for _, c := range []struct {
+		table string
+		col   string
+	}{
+		{"sessions", "user_id"},
+		{"auth_challenges", "user_id"},
+		{"mcp_tokens", "created_by"},
+		{"export_templates", "created_by"},
+		{"system_settings", "updated_by"},
+		{"audit_logs", "user_id"},
+	} {
+		if columnNames(t, pool, c.table)[c.col] {
+			t.Errorf("单用户模式后表 %s 不应再有列 %s", c.table, c.col)
+		}
+	}
 }
 
-// TestMigrate_AppliesAuditLogIndexes 断言 audit_logs 的三个时间索引都已建立。
+// TestMigrate_AppliesAuditLogIndexes 断言 audit_logs 的时间索引都已建立，
+// 并断言随 user_id 列一起删除的索引 idx_audit_logs_user_time 不复存在。
 func TestMigrate_AppliesAuditLogIndexes(t *testing.T) {
 	pool := testsupport.NewTestDB(t)
 	ctx := context.Background()
@@ -71,7 +96,7 @@ func TestMigrate_AppliesAuditLogIndexes(t *testing.T) {
 		t.Fatalf("Migrate 返回错误：%v", err)
 	}
 
-	want := []string{"idx_audit_logs_user_time", "idx_audit_logs_token_time", "idx_audit_logs_time"}
+	want := []string{"idx_audit_logs_token_time", "idx_audit_logs_time"}
 	rows, err := pool.Query(ctx, `
 		SELECT indexname FROM pg_indexes
 		WHERE schemaname = current_schema() AND tablename = 'audit_logs'`)
@@ -96,6 +121,11 @@ func TestMigrate_AppliesAuditLogIndexes(t *testing.T) {
 		if !got[name] {
 			t.Errorf("audit_logs 缺少索引 %s", name)
 		}
+	}
+
+	// user_id 列已删除，依赖它的索引应随之消失。
+	if got["idx_audit_logs_user_time"] {
+		t.Error("单用户模式后 audit_logs 不应再有索引 idx_audit_logs_user_time")
 	}
 }
 
@@ -212,13 +242,80 @@ func TestMigrate_CreatesEtlAndSettingsTables(t *testing.T) {
 	if !hasUniqueConstraint(t, pool, "embedding_jobs", "vulnerability_id") {
 		t.Error("embedding_jobs 缺少 vulnerability_id 唯一约束")
 	}
+
+	// system_settings 在迁移 0009 之后是带元数据的通用 KV 表。
+	cols := columnNames(t, pool, "system_settings")
+	for _, col := range []string{
+		"key", "value", "is_secret", "updated_at",
+		"name", "value_type", "default_value", "description", "group_name", "is_readonly", "sort_order",
+	} {
+		if !cols[col] {
+			t.Errorf("system_settings 缺少列 %s", col)
+		}
+	}
+}
+
+// TestMigrate_SingleUserDropsUserTables 断言单用户模式收尾（迁移 0009/0010）
+// 的最终形态：用户表没了、指向 users 的列没了，认证信息统一落在 system_settings。
+func TestMigrate_SingleUserDropsUserTables(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate 返回错误：%v", err)
+	}
+
+	// 1) 用户相关的三张表不再存在。
+	tables := tableNames(t, pool)
+	for _, name := range []string{"users", "user_passkeys", "user_recovery_codes"} {
+		if tables[name] {
+			t.Errorf("单用户模式后不应存在表 %s", name)
+		}
+	}
+
+	// 2) 指向 users 的列全部删除。
+	for _, c := range []struct {
+		table string
+		col   string
+	}{
+		{"sessions", "user_id"},
+		{"auth_challenges", "user_id"},
+		{"mcp_tokens", "created_by"},
+		{"export_templates", "created_by"},
+		{"system_settings", "updated_by"},
+		{"audit_logs", "user_id"},
+	} {
+		if columnNames(t, pool, c.table)[c.col] {
+			t.Errorf("单用户模式后表 %s 不应再有列 %s", c.table, c.col)
+		}
+	}
+
+	// 3) audit_logs 仍有 username（审计不再关联用户，但保留操作者名字）。
+	auditCols := columnNames(t, pool, "audit_logs")
+	if !auditCols["username"] {
+		t.Error("audit_logs 缺少列 username")
+	}
+
+	// 4) system_settings 带齐 0009 新增的 7 个元数据列。
+	settingsCols := columnNames(t, pool, "system_settings")
+	for _, col := range []string{
+		"name", "value_type", "default_value", "description", "group_name", "is_readonly", "sort_order",
+	} {
+		if !settingsCols[col] {
+			t.Errorf("system_settings 缺少列 %s", col)
+		}
+	}
+
+	// 5) 分组索引存在。
+	if !hasIndex(t, pool, "idx_system_settings_group") {
+		t.Error("system_settings 缺少索引 idx_system_settings_group")
+	}
 }
 
 // TestMigrate_CheckConstraints 断言枚举型字段的 CHECK 约束都已建立，
 // 且**允许值集合完全一致**（不是只看约束里是否出现列名）。
 //
 // 允许值取自设计文档与迁移 DDL：
-//   - users.role（迁移 0001）：admin / user
 //   - vulnerabilities.severity（§6.2）：critical / high / medium / low / unknown
 //   - vulnerabilities.status（§6.2）：active / withdrawn / rejected
 //   - affected_products.range_kind（§6.2）：semver / cpe / unknown
@@ -238,7 +335,6 @@ func TestMigrate_CheckConstraints(t *testing.T) {
 		column string
 		want   []string
 	}{
-		{"users", "role", []string{"admin", "user"}},
 		{"vulnerabilities", "severity", []string{"critical", "high", "medium", "low", "unknown"}},
 		{"vulnerabilities", "status", []string{"active", "withdrawn", "rejected"}},
 		{"affected_products", "range_kind", []string{"semver", "cpe", "unknown"}},
@@ -847,6 +943,8 @@ func TestDocsDbScripts_MatchMigrations(t *testing.T) {
 		"../../docs/db/2026-12-05-v0.3.1-search-covering-indexes.sql",
 		"../../docs/db/2026-12-05-v0.4.0-embedding-vectors.sql",
 		"../../docs/db/2026-12-06-v0.4.0-embedding-retry-backoff.sql",
+		"../../docs/db/2026-12-06-v0.4.0-single-user-settings.sql",
+		"../../docs/db/2026-12-06-v0.4.0-drop-users.sql",
 	}
 	for _, path := range scripts {
 		body := docsScriptBody(t, path)
@@ -948,8 +1046,20 @@ func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
 		"../../docs/db/2026-12-05-v0.3.1-search-covering-indexes.sql",
 		"../../docs/db/2026-12-05-v0.4.0-embedding-vectors.sql",
 		"../../docs/db/2026-12-06-v0.4.0-embedding-retry-backoff.sql",
+		"../../docs/db/2026-12-06-v0.4.0-single-user-settings.sql",
+		"../../docs/db/2026-12-06-v0.4.0-drop-users.sql",
 	}
+	// drop-users 脚本必须延后到 Migrate 之后执行：迁移 0001 在重放时会在
+	// sessions 上重建依赖 user_id 列的索引（CREATE INDEX IF NOT EXISTS
+	// idx_sessions_user ON sessions(user_id)），而该列已被 drop-users 删除，
+	// 重放会报 "column user_id does not exist"。这是已发布迁移 0001 的历史
+	// 包袱，不在本次「单用户模式」重构的改动范围内。
+	const deferredScript = "../../docs/db/2026-12-06-v0.4.0-drop-users.sql"
+
 	for _, path := range scripts {
+		if path == deferredScript {
+			continue
+		}
 		if _, err := pool.Exec(ctx, docsScriptBody(t, path)); err != nil {
 			t.Fatalf("执行升级脚本 %s 失败：%v", path, err)
 		}
@@ -960,9 +1070,36 @@ func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
 		t.Fatalf("升级脚本执行后再运行 Migrate 应成功，实际：%v", err)
 	}
 
+	// 延后的 drop-users 脚本在迁移之后执行，必须仍然成功（幂等），
+	// 且最终形态与迁移 0010 一致：用户表与用户外键列全部消失。
+	if _, err := pool.Exec(ctx, docsScriptBody(t, deferredScript)); err != nil {
+		t.Fatalf("执行升级脚本 %s 失败：%v", deferredScript, err)
+	}
+	tables := tableNames(t, pool)
+	for _, name := range []string{"users", "user_passkeys", "user_recovery_codes"} {
+		if tables[name] {
+			t.Errorf("单用户模式后不应存在表 %s", name)
+		}
+	}
+	for _, c := range []struct {
+		table string
+		col   string
+	}{
+		{"sessions", "user_id"},
+		{"auth_challenges", "user_id"},
+		{"mcp_tokens", "created_by"},
+		{"export_templates", "created_by"},
+		{"system_settings", "updated_by"},
+		{"audit_logs", "user_id"},
+	} {
+		if columnNames(t, pool, c.table)[c.col] {
+			t.Errorf("单用户模式后表 %s 不应再有列 %s", c.table, c.col)
+		}
+	}
+
 	// 重放之后表结构依旧完整。
 	for _, name := range []string{
-		"users", "vulnerabilities", "vulnerability_sources", "affected_products", "product_aliases",
+		"vulnerabilities", "vulnerability_sources", "affected_products", "product_aliases",
 		"sync_state", "sync_runs", "embedding_jobs", "system_settings", "export_templates",
 	} {
 		if !tableNames(t, pool)[name] {

@@ -11,7 +11,7 @@
 //     → 同样命中，且 _meta 含 com.diting/degraded。
 //
 // 数据隔离：全部测试在 diting_test_* 隔离 schema 内进行，不触碰远程库 public schema。
-package api_test
+package api
 
 import (
 	"bytes"
@@ -19,6 +19,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -27,13 +28,14 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/diting/diting/internal/api"
 	"github.com/diting/diting/internal/audit"
 	"github.com/diting/diting/internal/auth"
+	"github.com/diting/diting/internal/config"
 	"github.com/diting/diting/internal/domain"
 	"github.com/diting/diting/internal/etl"
 	"github.com/diting/diting/internal/mcp"
 	"github.com/diting/diting/internal/search"
+	"github.com/diting/diting/internal/settings"
 	"github.com/diting/diting/internal/version"
 )
 
@@ -114,13 +116,14 @@ func smokeRecord() domain.SourceRecord {
 //
 // REST 与 MCP 挂在同一个 gin 引擎上，与生产装配（cmd/diting/main.go）一致：
 // MCP 走独立端点 POST /mcp，用 Bearer Token 认证，不受 CSRF 守卫约束。
-func newSmokeEnv(t *testing.T) *env {
+func newSmokeEnv(t *testing.T) *smokeEnv {
 	t.Helper()
 
-	pool := testsupportPool(t)
-	cfg := testCfg()
+	pool := newTestPool(t)
+	cfg := newTestCfg()
 
 	gin.SetMode(gin.TestMode)
+	settingsSvc := newTestSettings(t, pool)
 	recorder := audit.New(pool)
 	mcpHandler := mcp.NewHandler(mcp.Deps{
 		Search:         search.New(pool),
@@ -131,14 +134,16 @@ func newSmokeEnv(t *testing.T) *env {
 		AllowedOrigins: nil,
 	})
 
-	return &env{
-		pool: pool,
-		cfg:  cfg,
-		router: api.NewRouter(api.Deps{
+	return &smokeEnv{
+		pool:     pool,
+		cfg:      cfg,
+		settings: settingsSvc,
+		router: NewRouter(Deps{
 			Pool:       pool,
 			Cfg:        cfg,
 			Sessions:   auth.NewSessionManager(pool, cfg.SessionTTL),
 			Audit:      recorder,
+			Settings:   settingsSvc,
 			MCPHandler: mcpHandler,
 		}),
 	}
@@ -162,28 +167,17 @@ func ingestSmokeRecord(t *testing.T, pool *pgxpool.Pool) {
 // createSmokeMCPToken 直接向 mcp_tokens 表写入一个 MCP 令牌。
 //
 // 库里只存令牌的 SHA-256 摘要（与生产口径一致），明文只在调用方手里。
-func createSmokeMCPToken(t *testing.T, pool *pgxpool.Pool, createdBy string) {
+func createSmokeMCPToken(t *testing.T, pool *pgxpool.Pool) {
 	t.Helper()
 
 	sum := sha256.Sum256([]byte(smokeToken))
 	hash := hex.EncodeToString(sum[:])
 	const q = `
-		INSERT INTO mcp_tokens (name, token_prefix, token_hash, created_by)
-		VALUES ($1, $2, $3, $4)`
-	if _, err := pool.Exec(t.Context(), q, "冒烟令牌", smokeToken[:6], hash, createdBy); err != nil {
+		INSERT INTO mcp_tokens (name, token_prefix, token_hash)
+		VALUES ($1, $2, $3)`
+	if _, err := pool.Exec(t.Context(), q, "冒烟令牌", smokeToken[:6], hash); err != nil {
 		t.Fatalf("创建 MCP 令牌失败：%v", err)
 	}
-}
-
-// userIDByName 查用户 ID。
-func userIDByName(t *testing.T, pool *pgxpool.Pool, username string) string {
-	t.Helper()
-
-	var id string
-	if err := pool.QueryRow(t.Context(), `SELECT id::text FROM users WHERE username = $1`, username).Scan(&id); err != nil {
-		t.Fatalf("查询用户 %s 失败：%v", username, err)
-	}
-	return id
 }
 
 // TestEndToEnd_SearchThroughRESTAndMCP 是 M1 后端的端到端冒烟测试。
@@ -202,7 +196,7 @@ func TestEndToEnd_SearchThroughRESTAndMCP(t *testing.T) {
 	rr := e.do(t, http.MethodPost, "/api/v1/vulnerabilities/search", map[string]any{
 		"software_name": smokeProduct,
 		"version":       smokeVersion,
-	}, withCookie(cookie))
+	}, cookie)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("REST 检索失败：HTTP %d，响应体 %s", rr.Code, rr.Body.String())
 	}
@@ -228,7 +222,7 @@ func TestEndToEnd_SearchThroughRESTAndMCP(t *testing.T) {
 	}
 
 	// 6) 创建 MCP 令牌，用 Bearer 调 tools/call → 同样命中，且 _meta 含降级信号。
-	createSmokeMCPToken(t, e.pool, userIDByName(t, e.pool, "admin"))
+	createSmokeMCPToken(t, e.pool)
 
 	body := map[string]any{
 		"jsonrpc": "2.0",
@@ -358,7 +352,7 @@ func TestEndToEnd_MCPLegacyHandshake(t *testing.T) {
 	e := newSmokeEnv(t)
 	ingestSmokeRecord(t, e.pool)
 	_ = e.setupAdmin(t)
-	createSmokeMCPToken(t, e.pool, userIDByName(t, e.pool, "admin"))
+	createSmokeMCPToken(t, e.pool)
 
 	// 1) initialize：不带 Mcp-Method / MCP-Protocol-Version 头。
 	initBody := map[string]any{
@@ -482,7 +476,7 @@ func TestEndToEnd_MCPLegacyHandshake(t *testing.T) {
 //
 // 与 TestEndToEnd_SearchThroughRESTAndMCP 里手写请求的区别：这里默认只带
 // Authorization，不补任何 Mcp-* 头 —— 正是旧版客户端（≤2025-11-25）的行为。
-func (e *env) doRawMCP(t *testing.T, body map[string]any, headers map[string]string) *httptest.ResponseRecorder {
+func (e *smokeEnv) doRawMCP(t *testing.T, body map[string]any, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
 
 	raw, err := json.Marshal(body)
@@ -495,6 +489,71 @@ func (e *env) doRawMCP(t *testing.T, body map[string]any, headers map[string]str
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	rr := httptest.NewRecorder()
+	e.router.ServeHTTP(rr, req)
+	return rr
+}
+
+// smokeEnv 是冒烟测试的环境。
+//
+// 单用户模式：账号状态存放在 system_settings 的 auth.* 键上，
+// setup + login 之后即可访问受保护的接口。
+type smokeEnv struct {
+	pool   *pgxpool.Pool
+	cfg    *config.Config
+	router *gin.Engine
+	// settings 是设置服务（单用户模式下账号状态存放在这里）。
+	settings *settings.Service
+}
+
+// setupAdmin 执行初始化并登录，返回会话 Cookie 值。
+func (e *smokeEnv) setupAdmin(t *testing.T) string {
+	t.Helper()
+
+	rr := e.do(t, http.MethodPost, "/api/v1/setup", map[string]any{
+		"password":        testPassword,
+		"display_name":    "DiTing",
+		"bootstrap_token": testSetupToken,
+	}, "")
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("初始化失败：HTTP %d，响应体 %s", rr.Code, rr.Body.String())
+	}
+
+	// 初始化后账号处于「必须改密」状态，这里先解除限制再登录。
+	if err := e.settings.Set(t.Context(), settings.KeyAuthMustChangePassword, false, false); err != nil {
+		t.Fatalf("解除必须改密失败：%v", err)
+	}
+
+	rr = e.do(t, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"password": testPassword,
+	}, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("登录失败：HTTP %d，响应体 %s", rr.Code, rr.Body.String())
+	}
+	return cookieFrom(rr)
+}
+
+// do 发起一次 REST 请求；cookie 为空字符串表示不带会话。
+func (e *smokeEnv) do(t *testing.T, method, path string, body any, cookie string) *httptest.ResponseRecorder {
+	t.Helper()
+
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("序列化请求体失败：%v", err)
+		}
+		reader = bytes.NewReader(raw)
+	}
+
+	req := httptest.NewRequest(method, path, reader)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-DiTing-Request", "1")
+	req.Header.Set("Origin", testOrigin)
+	if cookie != "" {
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: cookie})
+	}
+
 	rr := httptest.NewRecorder()
 	e.router.ServeHTTP(rr, req)
 	return rr

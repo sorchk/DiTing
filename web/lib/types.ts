@@ -3,46 +3,19 @@
 // 字段名与后端 internal/api 的 JSON 序列化结果一一对应（snake_case），
 // 设计文档 §9 约定前端与后端使用同一套 snake_case 字段名。
 
-/** 当前登录用户（GET /auth/me、POST /auth/login 的返回体）。 */
+/**
+ * 当前登录用户（GET /auth/me 的返回体）。
+ *
+ * 单用户模式下系统只有一个系统用户，没有角色与启用状态的概念。
+ */
 export interface SessionUser {
-  id: string;
   username: string;
   display_name: string;
-  email: string;
-  role: "admin" | "user";
-  is_active: boolean;
   must_change_password: boolean;
   otp_enabled: boolean;
+  passkey_count: number;
   last_login_at: string | null;
   created_at: string;
-}
-
-/** 用户列表（GET /users）。 */
-export interface UserListResponse {
-  items: SessionUser[];
-}
-
-/** 创建用户请求体（POST /users）。 */
-export interface CreateUserPayload {
-  username: string;
-  password: string;
-  display_name?: string;
-  email?: string;
-  role?: "admin" | "user";
-}
-
-/** 修改用户请求体（PATCH /users/{id}）。 */
-export interface UpdateUserPayload {
-  display_name?: string;
-  email?: string;
-  role?: "admin" | "user";
-  is_active?: boolean;
-}
-
-/** 重置密码响应（POST /users/{id}/reset-password）。 */
-export interface ResetPasswordResponse {
-  temporary_password: string;
-  must_change_password: boolean;
 }
 
 /** 检索请求体（POST /vulnerabilities/search）。 */
@@ -81,13 +54,10 @@ export interface SearchResponse {
   degraded_reason: string;
 }
 
-/** 初始化请求体（POST /setup）。 */
-export interface SetupPayload {
-  username: string;
-  password: string;
-  display_name?: string;
-  email?: string;
-  bootstrap_token?: string;
+/** 初始化响应（POST /setup）。 */
+export interface SetupResponse {
+  ok: boolean;
+  must_change_password: boolean;
 }
 
 /** 数据源同步运行记录（GET /etl/sources 的 recent_run）。 */
@@ -141,12 +111,11 @@ export interface BackfillProgressResponse {
 /** 审计记录（GET /audit-logs 的一项）。 */
 export interface AuditLogEntry {
   id: number;
-  user_id: string | null;
+  /** 操作者：系统用户名（单用户模式下固定为 DiTing）或 system。 */
   username: string;
-  mcp_token_id: string | null;
-  token_name: string;
   action: string;
-  detail: Record<string, unknown>;
+  /** 详情：后端可能返回对象或字符串。 */
+  detail: Record<string, unknown> | string;
   ip: string;
   created_at: string;
 }
@@ -164,7 +133,6 @@ export interface MCPToken {
   id: string;
   name: string;
   prefix: string;
-  creator: string;
   last_used_at?: string;
   revoked_at?: string;
   created_at: string;
@@ -183,23 +151,42 @@ export interface MCPTokenCreatedResponse {
   token: string;
 }
 
-/** 系统设置项（GET /settings 的一项）。 */
-export interface SettingItem {
+/** 系统设置项的值类型。 */
+export type SettingsValueType = "string" | "number" | "bool" | "json";
+
+/**
+ * 系统设置项（GET /settings 的一项）。
+ *
+ * 设置项目录由后端给出，前端只按元数据渲染，不硬编码具体项。
+ */
+export interface SettingsItem {
   key: string;
-  label: string;
-  group: string;
-  type: string;
+  /** 展示名称。 */
+  name: string;
+  /** 说明文案。 */
   description: string;
-  read_only: boolean;
-  value?: string;
+  /** 所属分组。 */
+  group: string;
+  value_type: SettingsValueType;
+  /** 当前生效值；敏感项不会返回明文。 */
+  value: unknown;
+  /** 默认值（未配置时的回落口径）。 */
+  default_value: unknown;
+  /** 是否敏感项：前端不回填原值，留空表示不修改。 */
+  is_secret: boolean;
+  /** 是否只读：只读项不允许在前端修改。 */
+  is_readonly: boolean;
+  /** 分组内排序。 */
+  sort_order: number;
+  /** 敏感项是否已配置。 */
   configured?: boolean;
+  /** 敏感值的末尾提示（不足以还原原值）。 */
   hint?: string;
-  source?: string;
 }
 
-/** 系统设置列表响应（GET /settings）。 */
-export interface SettingsResponse {
-  items: SettingItem[];
+/** 系统设置列表响应（GET /settings、PATCH /settings）。 */
+export interface SettingsListResponse {
+  items: SettingsItem[];
 }
 
 /** 连通性测试响应（POST /settings/test）。 */
@@ -260,16 +247,19 @@ export const EXPORT_FIELD_CATALOG: { value: string; label: string }[] = [
 
 /** 登录响应（POST /auth/login）。 */
 export interface LoginResponse {
-  user: SessionUser;
-  requires_second_factor: boolean;
+  /** 登录成功时为 true。 */
+  ok?: boolean;
+  /** 需要二次因子验证时为 true；此时尚未下发会话 Cookie。 */
+  need_second_factor?: boolean;
+  /** 二次因子挑战 ID，配合 challenge_id 提交动态口令或恢复码。 */
   challenge_id?: string;
+  /** 可用的二次因子方式：otp / passkey / recovery。 */
   available_factors?: string[];
 }
 
 /** 二次因子登录完成响应（POST /auth/login/otp、/auth/login/recovery）。 */
 export interface SecondFactorLoginResponse {
-  user: SessionUser;
-  auth_level: string;
+  ok: boolean;
 }
 
 /** 二次因子状态（GET /profile/factors）。 */
@@ -284,6 +274,8 @@ export interface ProfileFactors {
 export interface OTPSetupResponse {
   secret: string;
   provisioning_uri: string;
+  /** 可选：otpauth:// 直链，便于手工导入验证器。 */
+  otpauth_url?: string;
 }
 
 /** 恢复码响应（POST /profile/otp/confirm、/profile/recovery/regenerate）。 */

@@ -46,7 +46,7 @@ func (s *recorderSink) Write(ctx context.Context, ev AuditEvent) error {
 		}
 	}
 	return s.recorder.Write(ctx, audit.Event{
-		UserID:     ev.UserID,
+		Username:   ev.Username,
 		MCPTokenID: ev.MCPTokenID,
 		Action:     ev.Action,
 		Detail:     detail,

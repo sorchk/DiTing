@@ -165,7 +165,6 @@ function McpTokensAdmin() {
                 <TableRow>
                   <TableHead>名称</TableHead>
                   <TableHead>前缀</TableHead>
-                  <TableHead>创建者</TableHead>
                   <TableHead>最近使用</TableHead>
                   <TableHead>创建时间</TableHead>
                   <TableHead>状态</TableHead>
@@ -175,7 +174,7 @@ function McpTokensAdmin() {
               <TableBody>
                 {tokens.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={7} className="text-muted-foreground">
+                    <TableCell colSpan={6} className="text-muted-foreground">
                       还没有 MCP 令牌。
                     </TableCell>
                   </TableRow>
@@ -184,7 +183,6 @@ function McpTokensAdmin() {
                     <TableRow key={token.id}>
                       <TableCell className="font-medium">{token.name}</TableCell>
                       <TableCell className="font-mono text-xs">{token.prefix}…</TableCell>
-                      <TableCell>{token.creator || "-"}</TableCell>
                       <TableCell>
                         {token.last_used_at ? formatDateTime(token.last_used_at) : "从未使用"}
                       </TableCell>
@@ -283,7 +281,7 @@ function McpTokensAdmin() {
 /** MCP 令牌管理页。 */
 export default function McpTokensPage() {
   return (
-    <Protected adminOnly>
+    <Protected>
       <McpTokensAdmin />
     </Protected>
   );

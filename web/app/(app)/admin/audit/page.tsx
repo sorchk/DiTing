@@ -235,7 +235,6 @@ function AuditAdmin() {
                     <TableHead className="w-40">时间</TableHead>
                     <TableHead className="w-44">操作者</TableHead>
                     <TableHead className="w-36">动作</TableHead>
-                    <TableHead className="w-36">令牌</TableHead>
                     <TableHead className="w-32">来源 IP</TableHead>
                     <TableHead>详情</TableHead>
                   </TableRow>
@@ -253,14 +252,13 @@ function AuditAdmin() {
                           {labelOf(ACTION_LABELS, entry.action)}
                         </Badge>
                       </TableCell>
-                      <TableCell className="text-sm text-muted-foreground">
-                        {entry.token_name || "-"}
-                      </TableCell>
                       <TableCell className="font-mono text-xs text-muted-foreground">
                         {entry.ip || "-"}
                       </TableCell>
                       <TableCell className="max-w-md truncate font-mono text-xs text-muted-foreground">
-                        {JSON.stringify(entry.detail ?? {})}
+                        {typeof entry.detail === "string"
+                          ? entry.detail
+                          : JSON.stringify(entry.detail ?? {})}
                       </TableCell>
                     </TableRow>
                   ))}
@@ -311,7 +309,7 @@ function AuditAdmin() {
 /** 审计日志页。 */
 export default function AuditAdminPage() {
   return (
-    <Protected adminOnly>
+    <Protected>
       <AuditAdmin />
     </Protected>
   );

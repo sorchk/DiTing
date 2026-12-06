@@ -318,7 +318,7 @@ function EtlAdmin() {
 /** 同步运维页。 */
 export default function EtlAdminPage() {
   return (
-    <Protected adminOnly>
+    <Protected>
       <EtlAdmin />
     </Protected>
   );

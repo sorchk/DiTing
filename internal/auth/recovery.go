@@ -28,12 +28,35 @@ const recoveryAlphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 // ErrInvalidRecoveryCode 表示恢复码格式不合法。
 var ErrInvalidRecoveryCode = errors.New("恢复码格式不正确")
 
+// RecoveryCode 是一条已保存的恢复码记录。
+//
+// 单用户模式下不再有 user_recovery_codes 表：恢复码存在
+// system_settings 的 auth.recovery_codes（JSON 数组）里，只存哈希。
+type RecoveryCode struct {
+	// CodeHash 是恢复码的 SHA-256 十六进制值。
+	CodeHash string `json:"code_hash"`
+	// CreatedAt 是生成时间（RFC3339）。
+	CreatedAt string `json:"created_at"`
+	// UsedAt 是使用时间（RFC3339）；未使用为 nil。
+	UsedAt *string `json:"used_at"`
+}
+
 // GenerateRecoveryCodes 生成一组一次性恢复码。
 //
 // 返回明文，调用方负责只展示一次并把哈希入库。
 func GenerateRecoveryCodes() ([]string, error) {
-	codes := make([]string, 0, RecoveryCodeCount)
-	for i := 0; i < RecoveryCodeCount; i++ {
+	return GenerateRecoveryCodesCount(RecoveryCodeCount)
+}
+
+// GenerateRecoveryCodesCount 生成指定数量的一次性恢复码。
+//
+// 数量必须大于 0；形态与 GenerateRecoveryCodes 一致（XXXX-XXXX）。
+func GenerateRecoveryCodesCount(n int) ([]string, error) {
+	if n <= 0 {
+		return nil, errors.New("恢复码数量必须大于 0")
+	}
+	codes := make([]string, 0, n)
+	for i := 0; i < n; i++ {
 		code, err := generateRecoveryCode()
 		if err != nil {
 			return nil, err
@@ -41,6 +64,28 @@ func GenerateRecoveryCodes() ([]string, error) {
 		codes = append(codes, code)
 	}
 	return codes, nil
+}
+
+// GenerateRecoveryCodesN 生成指定数量的一次性恢复码（GenerateRecoveryCodesCount 的别名）。
+func GenerateRecoveryCodesN(n int) ([]string, error) {
+	return GenerateRecoveryCodesCount(n)
+}
+
+// VerifyRecoveryCode 校验恢复码是否命中列表。
+//
+// 返回命中的下标与是否命中；已使用（UsedAt 非空）的码不算命中。
+func VerifyRecoveryCode(list []RecoveryCode, code string) (int, bool) {
+	want := HashRecoveryCode(code)
+	for i, item := range list {
+		if item.UsedAt != nil {
+			// 已用过的码不再可用。
+			continue
+		}
+		if item.CodeHash != "" && item.CodeHash == want {
+			return i, true
+		}
+	}
+	return -1, false
 }
 
 // generateRecoveryCode 生成单个恢复码，形如 XXXX-XXXX。

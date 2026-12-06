@@ -24,7 +24,7 @@ func TestTemplateCreateAndGet(t *testing.T) {
 	store := newTemplateStore(t)
 
 	tpl, err := store.Create(t.Context(), "标准清单", FormatCSV,
-		json.RawMessage(`{"漏洞编号":"public_id","等级":"severity"}`), nil)
+		json.RawMessage(`{"漏洞编号":"public_id","等级":"severity"}`))
 	if err != nil {
 		t.Fatalf("新建模板失败：%v", err)
 	}
@@ -50,10 +50,10 @@ func TestTemplateCreateRejectsDuplicateName(t *testing.T) {
 	store := newTemplateStore(t)
 
 	mapping := json.RawMessage(`{"漏洞编号":"public_id"}`)
-	if _, err := store.Create(t.Context(), "同名", FormatCSV, mapping, nil); err != nil {
+	if _, err := store.Create(t.Context(), "同名", FormatCSV, mapping); err != nil {
 		t.Fatalf("第一次新建失败：%v", err)
 	}
-	_, err := store.Create(t.Context(), "同名", FormatCSV, mapping, nil)
+	_, err := store.Create(t.Context(), "同名", FormatCSV, mapping)
 	if !errors.Is(err, ErrTemplateNameTaken) {
 		t.Fatalf("期望 ErrTemplateNameTaken，实际 %v", err)
 	}
@@ -76,7 +76,7 @@ func TestTemplateCreateRejectsInvalid(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if _, err := store.Create(t.Context(), c.tplName, c.format, c.mapping, nil); err == nil {
+			if _, err := store.Create(t.Context(), c.tplName, c.format, c.mapping); err == nil {
 				t.Fatalf("期望报错，实际 nil")
 			}
 		})
@@ -88,11 +88,11 @@ func TestTemplateListAndDelete(t *testing.T) {
 	store := newTemplateStore(t)
 
 	mapping := json.RawMessage(`{"漏洞编号":"public_id"}`)
-	first, err := store.Create(t.Context(), "A", FormatCSV, mapping, nil)
+	first, err := store.Create(t.Context(), "A", FormatCSV, mapping)
 	if err != nil {
 		t.Fatalf("新建模板失败：%v", err)
 	}
-	if _, err := store.Create(t.Context(), "B", FormatXLSX, mapping, nil); err != nil {
+	if _, err := store.Create(t.Context(), "B", FormatXLSX, mapping); err != nil {
 		t.Fatalf("新建模板失败：%v", err)
 	}
 

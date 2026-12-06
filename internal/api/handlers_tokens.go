@@ -26,7 +26,6 @@ type tokenView struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
 	Prefix    string `json:"prefix"`
-	Creator   string `json:"creator"`
 	LastUsed  string `json:"last_used_at,omitempty"`
 	RevokedAt string `json:"revoked_at,omitempty"`
 	CreatedAt string `json:"created_at"`
@@ -47,7 +46,7 @@ type tokenCreatedResponse struct {
 	Token string `json:"token"`
 }
 
-// handleListTokens 列出全部 MCP 令牌（仅 admin）。
+// handleListTokens 列出全部 MCP 令牌。
 func (s *server) handleListTokens(c *gin.Context) {
 	tokens, err := mcp.ListTokens(c.Request.Context(), s.deps.Pool)
 	if err != nil {
@@ -62,7 +61,7 @@ func (s *server) handleListTokens(c *gin.Context) {
 	c.JSON(http.StatusOK, tokenListResponse{Items: items})
 }
 
-// handleCreateToken 创建 MCP 令牌（仅 admin）。
+// handleCreateToken 创建 MCP 令牌。
 func (s *server) handleCreateToken(c *gin.Context) {
 	var req createTokenRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -75,22 +74,17 @@ func (s *server) handleCreateToken(c *gin.Context) {
 		return
 	}
 
-	user := currentUserOf(c)
-	if user == nil {
-		respondError(c, http.StatusUnauthorized, codeUnauthorized, "缺少会话")
-		return
-	}
-
-	plaintext, id, err := mcp.CreateToken(c.Request.Context(), s.deps.Pool, name, user.ID)
+	plaintext, id, err := mcp.CreateToken(c.Request.Context(), s.deps.Pool, name)
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, codeInternal, "创建令牌失败")
 		return
 	}
 
 	s.writeAudit(c, audit.Event{
-		Action: audit.ActionMCPTokenCreate,
-		Detail: map[string]any{"name": name, "token_id": id.String()},
-		IP:     s.clientIP(c),
+		Username: s.auditUsername(c),
+		Action:   audit.ActionMCPTokenCreate,
+		Detail:   map[string]any{"name": name, "token_id": id.String()},
+		IP:       s.clientIP(c),
 	})
 
 	c.JSON(http.StatusCreated, tokenCreatedResponse{
@@ -100,7 +94,7 @@ func (s *server) handleCreateToken(c *gin.Context) {
 	})
 }
 
-// handleRevokeToken 吊销 MCP 令牌（仅 admin）。
+// handleRevokeToken 吊销 MCP 令牌。
 func (s *server) handleRevokeToken(c *gin.Context) {
 	id, err := uuid.Parse(strings.TrimSpace(c.Param("id")))
 	if err != nil {
@@ -115,9 +109,10 @@ func (s *server) handleRevokeToken(c *gin.Context) {
 	}
 
 	s.writeAudit(c, audit.Event{
-		Action: audit.ActionMCPTokenRevoke,
-		Detail: map[string]any{"name": name, "token_id": id.String()},
-		IP:     s.clientIP(c),
+		Username: s.auditUsername(c),
+		Action:   audit.ActionMCPTokenRevoke,
+		Detail:   map[string]any{"name": name, "token_id": id.String()},
+		IP:       s.clientIP(c),
 	})
 
 	c.JSON(http.StatusOK, gin.H{"revoked": true})
@@ -143,7 +138,6 @@ func newTokenView(t mcp.TokenSummary) tokenView {
 		ID:        t.ID.String(),
 		Name:      t.Name,
 		Prefix:    t.Prefix,
-		Creator:   t.CreatorName,
 		CreatedAt: t.CreatedAt,
 	}
 	if t.LastUsedAt != nil {

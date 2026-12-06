@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 
 	"github.com/diting/diting/internal/etl"
 	"github.com/diting/diting/internal/settings"
@@ -122,7 +121,7 @@ func (s *server) handleTriggerETLSync(c *gin.Context) {
 		return
 	}
 
-	if err := s.deps.SyncTrigger(name, actorIDOf(c)); err != nil {
+	if err := s.deps.SyncTrigger(name, actorNameOf(c)); err != nil {
 		respondError(c, http.StatusInternalServerError, codeInternal, "触发同步失败："+err.Error())
 		return
 	}
@@ -130,13 +129,14 @@ func (s *server) handleTriggerETLSync(c *gin.Context) {
 	c.JSON(http.StatusAccepted, syncAcceptedResponse{Source: name, Status: "accepted"})
 }
 
-// actorIDOf 取当前管理员的用户 ID（未登录时为 nil）。
-func actorIDOf(c *gin.Context) *uuid.UUID {
-	actor := currentUserOf(c)
-	if actor == nil {
-		return nil
+// actorNameOf 取当前操作者的账号名。
+//
+// 单用户模式：系统只有一个身份，账号名来自 system_settings 的 auth.username。
+func actorNameOf(c *gin.Context) string {
+	if u := currentUserOf(c); u != nil && u.Username != "" {
+		return u.Username
 	}
-	return &actor.ID
+	return "DiTing"
 }
 
 // sourceRunning 判断来源当前是否有一轮同步在跑。

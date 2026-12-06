@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/audit"
@@ -24,43 +23,39 @@ func newTestPool(t *testing.T) *pgxpool.Pool {
 }
 
 // TestRecorder_WriteStoresRow 断言审计事件落库，且 detail 是 JSONB。
+//
+// 单用户模式下审计记录不再带用户外键，测试也不依赖 users 表
+// （users 表最终会被删除）。
 func TestRecorder_WriteStoresRow(t *testing.T) {
 	pool := newTestPool(t)
 	ctx := context.Background()
 
-	userID := uuid.New()
-	if _, err := pool.Exec(ctx,
-		`INSERT INTO users (id, username, password_hash, role, is_active) VALUES ($1, 'auditor', 'x', 'user', TRUE)`,
-		userID); err != nil {
-		t.Fatalf("插入测试用户失败：%v", err)
-	}
-
 	rec := audit.New(pool)
 	if err := rec.Write(ctx, audit.Event{
-		UserID: &userID,
-		Action: audit.ActionLogin,
-		Detail: map[string]any{"failed": true, "username": "auditor"},
-		IP:     "192.0.2.30",
+		Username: "DiTing",
+		Action:   audit.ActionLogin,
+		Detail:   map[string]any{"failed": true, "username": "DiTing"},
+		IP:       "192.0.2.30",
 	}); err != nil {
 		t.Fatalf("Write 返回错误：%v", err)
 	}
 
 	var (
-		gotUserID  uuid.UUID
-		gotAction  string
-		gotDetail  []byte
-		gotIP      string
-		detailType string
+		gotUsername string
+		gotAction   string
+		gotDetail   []byte
+		gotIP       string
+		detailType  string
 	)
 	err := pool.QueryRow(ctx,
-		`SELECT user_id, action, detail, host(ip), jsonb_typeof(detail) FROM audit_logs WHERE action = $1`,
+		`SELECT username, action, detail, host(ip), jsonb_typeof(detail) FROM audit_logs WHERE action = $1`,
 		audit.ActionLogin,
-	).Scan(&gotUserID, &gotAction, &gotDetail, &gotIP, &detailType)
+	).Scan(&gotUsername, &gotAction, &gotDetail, &gotIP, &detailType)
 	if err != nil {
 		t.Fatalf("查询审计记录失败：%v", err)
 	}
-	if gotUserID != userID {
-		t.Errorf("user_id = %s，期望 %s", gotUserID, userID)
+	if gotUsername != "DiTing" {
+		t.Errorf("username = %q，期望 %q", gotUsername, "DiTing")
 	}
 	if gotAction != audit.ActionLogin {
 		t.Errorf("action = %q，期望 %q", gotAction, audit.ActionLogin)
@@ -79,8 +74,68 @@ func TestRecorder_WriteStoresRow(t *testing.T) {
 	if detail["failed"] != true {
 		t.Errorf("detail[failed] = %v，期望 true", detail["failed"])
 	}
-	if detail["username"] != "auditor" {
-		t.Errorf("detail[username] = %v，期望 auditor", detail["username"])
+	if detail["username"] != "DiTing" {
+		t.Errorf("detail[username] = %v，期望 DiTing", detail["username"])
+	}
+}
+
+// TestRecorder_LogWritesUsername 断言 username 列的取值口径：
+// 用户操作写当前用户名（DiTing），系统触发（不填 Username）写 'system'，
+// 两者都不写空串。
+func TestRecorder_LogWritesUsername(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := context.Background()
+
+	rec := audit.New(pool)
+	if err := rec.Log(ctx, audit.Event{
+		Username: "DiTing",
+		Action:   "auth.login_success",
+	}); err != nil {
+		t.Fatalf("写入用户操作审计失败：%v", err)
+	}
+	if err := rec.Log(ctx, audit.Event{
+		Action: "etl.sync",
+	}); err != nil {
+		t.Fatalf("写入系统触发审计失败：%v", err)
+	}
+
+	var gotUser string
+	if err := pool.QueryRow(ctx,
+		`SELECT username FROM audit_logs WHERE action = $1`, "auth.login_success").Scan(&gotUser); err != nil {
+		t.Fatalf("查询用户操作审计记录失败：%v", err)
+	}
+	if gotUser != "DiTing" {
+		t.Errorf("用户操作的 username = %q，期望 %q", gotUser, "DiTing")
+	}
+
+	var gotSystem string
+	if err := pool.QueryRow(ctx,
+		`SELECT username FROM audit_logs WHERE action = $1`, "etl.sync").Scan(&gotSystem); err != nil {
+		t.Fatalf("查询系统触发审计记录失败：%v", err)
+	}
+	if gotSystem != "system" {
+		t.Errorf("系统触发的 username = %q，期望 %q", gotSystem, "system")
+	}
+}
+
+// TestRecorder_WriteWithoutUserIDColumn 断言审计写入不再引用 audit_logs.user_id 列。
+//
+// 该列在收尾迁移里会被物理删除，因此这里先在测试 schema 里把它删掉，
+// 写入仍必须成功（说明 INSERT 语句里已无 user_id）。
+func TestRecorder_WriteWithoutUserIDColumn(t *testing.T) {
+	pool := newTestPool(t)
+	ctx := context.Background()
+
+	if _, err := pool.Exec(ctx, `ALTER TABLE audit_logs DROP COLUMN IF EXISTS user_id`); err != nil {
+		t.Fatalf("删除 user_id 列失败：%v", err)
+	}
+
+	rec := audit.New(pool)
+	if err := rec.Write(ctx, audit.Event{
+		Username: "DiTing",
+		Action:   audit.ActionLogout,
+	}); err != nil {
+		t.Fatalf("删除 user_id 列后写入应仍成功：%v", err)
 	}
 }
 

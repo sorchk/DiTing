@@ -26,8 +26,8 @@ func newBackfillEnv(t *testing.T) *searchEnv {
 	env := newSearchEnv(t)
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	// 与生产路由一致：需要登录 + 仅 admin。
-	r.GET(backfillTestPath, env.server.requireAuth(), env.server.requireAdmin(), env.server.handleBackfillProgress)
+	// 与生产路由一致：需要登录。
+	r.GET(backfillTestPath, env.server.requireAuth(), env.server.handleBackfillProgress)
 	env.router = r
 	return env
 }

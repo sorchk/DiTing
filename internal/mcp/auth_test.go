@@ -24,15 +24,12 @@ func newTokenPool(t *testing.T) *pgxpool.Pool {
 }
 
 // insertToken 写入一个令牌。
+//
+// 单用户模式下令牌不再归属某个用户，因此这里不建 users 行、
+// 也不写 created_by 列（users 表与该列最终都会被删除）。
 func insertToken(t *testing.T, pool *pgxpool.Pool, plain string, revoked bool, expired bool) uuid.UUID {
 	t.Helper()
 	ctx := context.Background()
-	var userID uuid.UUID
-	if err := pool.QueryRow(ctx,
-		`INSERT INTO users (username, password_hash) VALUES ($1,'x') RETURNING id`,
-		"admin-"+plain).Scan(&userID); err != nil {
-		t.Fatalf("写入用户失败：%v", err)
-	}
 	var expires *time.Time
 	if expired {
 		past := time.Now().Add(-time.Hour)
@@ -45,9 +42,9 @@ func insertToken(t *testing.T, pool *pgxpool.Pool, plain string, revoked bool, e
 	}
 	var id uuid.UUID
 	if err := pool.QueryRow(ctx,
-		`INSERT INTO mcp_tokens (name, token_prefix, token_hash, created_by, expires_at, revoked_at)
-		 VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
-		"测试令牌", plain[:min(8, len(plain))], HashToken(plain), userID, expires, revokedAt).Scan(&id); err != nil {
+		`INSERT INTO mcp_tokens (name, token_prefix, token_hash, expires_at, revoked_at)
+		 VALUES ($1,$2,$3,$4,$5) RETURNING id`,
+		"测试令牌", plain[:min(8, len(plain))], HashToken(plain), expires, revokedAt).Scan(&id); err != nil {
 		t.Fatalf("写入令牌失败：%v", err)
 	}
 	return id

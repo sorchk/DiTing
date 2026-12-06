@@ -9,7 +9,7 @@
 
     产品名称: 谛听 (DiTing) - 本地漏洞情报站
 
-    产品定位: 纯本地化部署、多用户受控访问、以工程确定性为核心的开源漏洞情报聚合与检索系统。
+    产品定位: 纯本地化部署、单账号受控访问、以工程确定性为核心的开源漏洞情报聚合与检索系统。
 
     核心价值: 解决多源漏洞库数据孤岛问题，提供“关键字+语义”双模检索能力。系统默认以纯工程解法保障基础可用性，向量化与重排序作为可选增强模块按需启用。内置完整的多因子认证体系，确保内网环境下的访问可控与操作可审计。ETL 层采用可插拔源适配器设计，结构化 API 源与网页抓取源隔离，单一源故障不阻塞主流程。
 
@@ -36,7 +36,7 @@ AVD 可选补充源	P2	通过网页抓取聚合阿里云 AVD（https://avd.aliyu
 TOTP 二次认证	P1	可选启用。RFC 6238 标准，6 位数字、30s 窗口、SHA1、±1 步长容差。otp_enabled 仅在用户成功输入一次有效 TOTP 后置位；未确认时 otp_confirmed_at 为 NULL。生成 8 组恢复码（哈希存储，一次性使用）。
 Passkey 认证	P1	基于 WebAuthn。支持两种模式：①作为第二因子（密码 + Passkey）；②作为独立登录入口（discoverable credentials，无需先输密码）。一个用户可注册多设备。sign_count 每次验证后更新，新值不大于旧值时标记异常。
 个人中心	P1	修改显示名称/邮箱（需当前密码）；修改密码（需当前密码 + OTP/Passkey）；启用/禁用 OTP（禁用需密码 + 有效 OTP）；注册/删除 Passkey（删除需密码 + 该 Passkey 验证）；查看/重新生成恢复码（需密码 + OTP/Passkey，明文仅展示一次）。
-会话管理	P0	Web 端使用 HttpOnly + Secure + SameSite=Lax Cookie 维持会话。MCP 端使用**静态 Bearer Token**（管理员在管理端创建，库中只存 SHA-256 摘要，明文仅创建时展示一次），不复用 Web session cookie。**偏差说明**：原定「短期 JWT（1h）」未采用——内网部署里令牌需要长期有效且可随时吊销，静态令牌 + 管理端吊销更贴合运维实际；详见附录 B。
+会话管理	P0	Web 端使用 HttpOnly + Secure + SameSite=Lax Cookie 维持会话。MCP 端使用**静态 Bearer Token**（在管理端创建，库中只存 SHA-256 摘要，明文仅创建时展示一次），不复用 Web session cookie。**偏差说明**：原定「短期 JWT（1h）」未采用——内网部署里令牌需要长期有效且可随时吊销，静态令牌 + 管理端吊销更贴合运维实际；详见附录 B。
 2.4 MCP 服务层
 功能点	优先级	描述与验收标准
 Streamable HTTP 传输	P0	自研实现，对齐 MCP 2026-07-28 规范：单端点 POST /mcp，无 Mcp-Session-Id，无独立 GET 流，无 initialize 握手。协议版本与客户端能力通过请求体 _meta 携带。
@@ -377,5 +377,7 @@ go get github.com/google/uuid       # UUID
 | B5 | Passkey 用 go-passkeys（已进技术栈表） | 尚未实现，依赖也未引入 | M1.5-02～04 排在 MFA 主线之后；实现前需先裁定是否允许新增 Go 依赖 | §3、§9（4 项未勾选） |
 | B6 | JWT 技术栈列入 go.mod 依赖清单 | 未引入 | 随 B1 一并取消 | §3、附录 A |
 | B7 | 关键字过滤按整段文本相似度（`similarity(...) > 0.15`）匹配 | 按「标题或描述包含关键字」匹配（ILIKE 子串包含；多个词需全部出现、大小写不敏感） | 整段文本相似度阈值实际不成立：真库实测 product='nginx' 的 491 条漏洞加上关键字后只剩 4 条，属于误杀；且 `similarity()` 走不了 trigram 索引，真库实测全表扫描 25 秒。改用 ILIKE 后能命中 `idx_vuln_text_trgm`（Bitmap Index Scan），真库实测 keyword='nginx' 约 22ms | §2.5、§9 验收项 |
+| B8 | 多用户模式：`users` 表 + 用户名登录 + 管理员角色分级 + 用户管理界面 | 单用户模式：账号名固定 DiTing，登录只需密码；`users` / `user_passkeys` / `user_recovery_codes` 三表删除，用户管理接口与界面删除；账号状态（密码哈希、强制改密、失败计数、锁定、OTP 开关与密钥、恢复码、Passkey）搬进 `system_settings` 的 `auth.*` 键 | 内网单实例部署只需要一个服务账号；多用户带来的角色分发、用户管理界面与密码策略在单账号下是纯负担。**二次因子没有因此退回占位**：TOTP 与一次性恢复码继续可用，只是存储从表换成 KV 键 | §2.3、§2.4、§3、§9 验收项 |
+| B9 | 配置项分散在各模块自建表（`etl_settings` 等） | `system_settings` 原地扩成通用 KV 表，承载认证、向量、重排、AI 代理、ETL 全部配置项（29 键），键位元数据集中在 `internal/settings/catalog.go` 一处，启动时同步进库 | 通用 KV 表让「新增一个设置项」不再需要建表 + 写迁移；键位元数据单一来源，前后端不再各写一份口径 | §3、§9 |
 
-尚未落地但已在 PRD 内的项：Passkey 全套（M1.5-02～04）、单用户模式 + system_settings 通用 KV 重构。
+尚未落地但已在 PRD 内的项：Passkey 全套（M1.5-02～04）。

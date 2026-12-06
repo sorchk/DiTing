@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 
 	"github.com/diting/diting/internal/audit"
 	"github.com/diting/diting/internal/config"
@@ -31,9 +30,9 @@ const (
 	healthzTestPath    = "/healthz"
 )
 
-// newOpsEnv 建立运维接口的测试环境：已迁移的库 + admin 会话 + 真实路由。
+// newOpsEnv 建立运维接口的测试环境：已迁移的库 + 已登录会话 + 真实路由。
 //
-// 与生产路由保持一致：需要登录、仅 admin 可访问。
+// 与生产路由保持一致：需要登录（单用户模式没有角色区分）。
 func newOpsEnv(t *testing.T) *searchEnv {
 	t.Helper()
 
@@ -42,9 +41,9 @@ func newOpsEnv(t *testing.T) *searchEnv {
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
-	r.GET(etlSourcesTestPath, env.server.requireAuth(), env.server.requireAdmin(), env.server.handleListETLSources)
-	r.POST(etlSyncTestPath, env.server.requireAuth(), env.server.requireAdmin(), env.server.handleTriggerETLSync)
-	r.GET(auditLogsTestPath, env.server.requireAuth(), env.server.requireAdmin(), env.server.handleListAuditLogs)
+	r.GET(etlSourcesTestPath, env.server.requireAuth(), env.server.handleListETLSources)
+	r.POST(etlSyncTestPath, env.server.requireAuth(), env.server.handleTriggerETLSync)
+	r.GET(auditLogsTestPath, env.server.requireAuth(), env.server.handleListAuditLogs)
 	r.GET(healthzTestPath, env.server.handleHealthz)
 	env.router = r
 	return env
@@ -95,10 +94,10 @@ func TestTriggerETLSyncAccepted(t *testing.T) {
 	env := newOpsEnv(t)
 
 	var gotSource string
-	var gotActor *uuid.UUID
-	env.server.deps.SyncTrigger = func(source string, actorID *uuid.UUID) error {
+	var gotActor string
+	env.server.deps.SyncTrigger = func(source string, username string) error {
 		gotSource = source
-		gotActor = actorID
+		gotActor = username
 		return nil
 	}
 
@@ -120,8 +119,9 @@ func TestTriggerETLSyncAccepted(t *testing.T) {
 	if gotSource != "nvd" {
 		t.Errorf("触发器收到的来源 = %q，期望 nvd", gotSource)
 	}
-	if gotActor == nil {
-		t.Error("触发器应收到触发者（管理员）ID")
+	// 单用户模式没有角色区分，触发者就是当前登录用户名。
+	if gotActor == "" {
+		t.Error("触发器应收到触发者用户名")
 	}
 }
 
@@ -129,7 +129,7 @@ func TestTriggerETLSyncAccepted(t *testing.T) {
 func TestTriggerETLSyncRejectsUnknownSource(t *testing.T) {
 	env := newOpsEnv(t)
 
-	env.server.deps.SyncTrigger = func(source string, actorID *uuid.UUID) error {
+	env.server.deps.SyncTrigger = func(source string, username string) error {
 		t.Error("未启用的来源不应触发同步")
 		return nil
 	}
@@ -154,7 +154,7 @@ func TestTriggerETLSyncConflictWhenRunning(t *testing.T) {
 		t.Fatalf("写入 sync_runs 失败：%v", err)
 	}
 
-	env.server.deps.SyncTrigger = func(source string, actorID *uuid.UUID) error {
+	env.server.deps.SyncTrigger = func(source string, username string) error {
 		t.Error("正在同步的来源不应重复触发")
 		return nil
 	}
@@ -263,7 +263,6 @@ func TestListAuditLogsInvalidParams(t *testing.T) {
 	env := newOpsEnv(t)
 
 	cases := []string{
-		auditLogsTestPath + "?user_id=not-a-uuid",
 		auditLogsTestPath + "?mcp_token_id=not-a-uuid",
 		auditLogsTestPath + "?from=yesterday",
 		auditLogsTestPath + "?page=abc",
@@ -350,9 +349,9 @@ var (
 // AVD 默认关闭（M3-02），但开关在系统设置里，打开后运维界面要能看到并触发它。
 func TestListETLSourcesIncludesEnabledAVD(t *testing.T) {
 	env := newOpsEnv(t)
-	env.server.deps.Settings = settings.New(env.pool, []byte("0123456789abcdef0123456789abcdef"))
+	env.server.deps.Settings = settings.New(env.pool, testEncKey)
 
-	if err := env.server.deps.Settings.Set(context.Background(), settings.KeyETLAVDEnabled, "true", false, nil); err != nil {
+	if err := env.server.deps.Settings.Set(context.Background(), settings.KeyETLAVDEnabled, true, false); err != nil {
 		t.Fatalf("写入 AVD 开关失败：%v", err)
 	}
 

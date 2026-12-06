@@ -8,7 +8,7 @@
 //   POST /profile/otp/confirm            → {recovery_codes[]}（同一事务内置启用并生成恢复码）
 //   POST /profile/otp/disable            → 停用（需当前密码 + 动态口令）
 //   POST /profile/recovery/regenerate    → {recovery_codes[]}（需当前密码，已启用 OTP 时还需口令）
-//   PATCH /profile                       → 修改显示名与邮箱（需当前密码）
+//   PATCH /profile                       → 修改显示名（需当前密码）
 //   POST /profile/password               → 改密码（已启用 OTP 时还需口令）
 
 import { useCallback, useEffect, useState } from "react";
@@ -18,7 +18,6 @@ import { toast } from "sonner";
 
 import { useAuth } from "@/components/auth-provider";
 import { Protected } from "@/components/protected";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -34,6 +33,9 @@ import type {
   RecoveryCodesResponse,
 } from "@/lib/types";
 
+/** 系统账号的固定显示名。 */
+const SYSTEM_DISPLAY_NAME = "DiTing";
+
 /** 个人中心主体。 */
 function ProfileContent() {
   const { user, refresh } = useAuth();
@@ -44,8 +46,7 @@ function ProfileContent() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  const [displayName, setDisplayName] = useState("");
-  const [email, setEmail] = useState("");
+  const [displayName, setDisplayName] = useState(SYSTEM_DISPLAY_NAME);
   const [profilePassword, setProfilePassword] = useState("");
   const [profileSubmitting, setProfileSubmitting] = useState(false);
 
@@ -76,8 +77,7 @@ function ProfileContent() {
         const data = await fetchFactors();
         if (!active) return;
         setFactors(data);
-        setDisplayName(user?.display_name ?? "");
-        setEmail(user?.email ?? "");
+        setDisplayName(user?.display_name || SYSTEM_DISPLAY_NAME);
       } catch (error) {
         if (active) toast.error(errorMessage(error));
       }
@@ -85,7 +85,7 @@ function ProfileContent() {
     return () => {
       active = false;
     };
-  }, [fetchFactors, user?.display_name, user?.email]);
+  }, [fetchFactors, user?.display_name]);
 
   async function handleChangePassword(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -118,6 +118,7 @@ function ProfileContent() {
           return;
         }
         body.code = confirmCode;
+        body.factor = "otp";
       }
       await apiPost("/profile/password", body);
       toast.success("密码已更新");
@@ -144,8 +145,7 @@ function ProfileContent() {
     setProfileSubmitting(true);
     try {
       await apiPatch("/profile", {
-        display_name: displayName.trim(),
-        email: email.trim(),
+        display_name: displayName.trim() || SYSTEM_DISPLAY_NAME,
         current_password: profilePassword,
       });
       toast.success("资料已更新");
@@ -290,27 +290,19 @@ function ProfileContent() {
       <Card>
         <CardHeader>
           <CardTitle className="text-base">账号信息</CardTitle>
-          <CardDescription>用户名与角色由管理员维护；显示名称与邮箱可自行修改。</CardDescription>
+          <CardDescription>
+            单用户模式：系统只有一个账号，无需区分角色与邮箱。
+          </CardDescription>
         </CardHeader>
         <CardContent>
           <dl className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
             <div>
-              <dt className="text-xs text-muted-foreground">用户名</dt>
+              <dt className="text-xs text-muted-foreground">系统账号</dt>
+              <dd className="mt-1 text-sm">{SYSTEM_DISPLAY_NAME}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted-foreground">登录标识</dt>
               <dd className="mt-1 font-mono text-sm">{user.username}</dd>
-            </div>
-            <div>
-              <dt className="text-xs text-muted-foreground">显示名称</dt>
-              <dd className="mt-1 text-sm">{user.display_name || "-"}</dd>
-            </div>
-            <div>
-              <dt className="text-xs text-muted-foreground">邮箱</dt>
-              <dd className="mt-1 text-sm">{user.email || "-"}</dd>
-            </div>
-            <div>
-              <dt className="text-xs text-muted-foreground">角色</dt>
-              <dd className="mt-1">
-                <Badge variant="outline">{user.role === "admin" ? "管理员" : "普通用户"}</Badge>
-              </dd>
             </div>
             <div>
               <dt className="text-xs text-muted-foreground">OTP 已启用</dt>
@@ -321,8 +313,16 @@ function ProfileContent() {
               <dd className="mt-1 text-sm">{factors?.recovery_codes_remaining ?? "-"}</dd>
             </div>
             <div>
+              <dt className="text-xs text-muted-foreground">通行密钥数量</dt>
+              <dd className="mt-1 text-sm">{user.passkey_count ?? 0}</dd>
+            </div>
+            <div>
               <dt className="text-xs text-muted-foreground">最近登录</dt>
               <dd className="mt-1 text-sm">{formatDateTime(user.last_login_at)}</dd>
+            </div>
+            <div>
+              <dt className="text-xs text-muted-foreground">创建时间</dt>
+              <dd className="mt-1 text-sm">{formatDateTime(user.created_at)}</dd>
             </div>
           </dl>
         </CardContent>
@@ -331,7 +331,9 @@ function ProfileContent() {
       <Card>
         <CardHeader>
           <CardTitle className="text-base">个人资料</CardTitle>
-          <CardDescription>修改显示名称与邮箱，需要当前密码确认。</CardDescription>
+          <CardDescription>
+            显示名称默认固定为 DiTing，需要修改时需当前密码确认。
+          </CardDescription>
         </CardHeader>
         <CardContent>
           <form className="max-w-md space-y-4" onSubmit={handleProfileUpdate}>
@@ -341,17 +343,7 @@ function ProfileContent() {
                 id="display-name"
                 value={displayName}
                 onChange={(event) => setDisplayName(event.target.value)}
-                placeholder="例如：安全运营组"
-              />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="email">邮箱</Label>
-              <Input
-                id="email"
-                type="email"
-                value={email}
-                onChange={(event) => setEmail(event.target.value)}
-                placeholder="name@example.com"
+                placeholder={SYSTEM_DISPLAY_NAME}
               />
             </div>
             <div className="space-y-2">

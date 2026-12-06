@@ -7,8 +7,6 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/config"
@@ -31,11 +29,10 @@ const seedUsageText = `用法：
 
 // mcpTokenUsageText 是 mcp-token 子命令的用法说明。
 const mcpTokenUsageText = `用法：
-  diting mcp-token create --name <名称> [--user <用户名>] [--allow-remote]
+  diting mcp-token create --name <名称> [--allow-remote]
   diting mcp-token list [--allow-remote]
 
 create：创建一条 MCP 访问令牌，明文只显示这一次（库里只存 SHA-256 摘要）。
-        --user 省略时用数据库中最早创建的启用管理员。
 list：  列出全部令牌（只显示前缀、创建时间与最后使用时间）。
 
 参数：
@@ -142,7 +139,6 @@ func runMCPTokenCreate(args []string) error {
 	fs := flag.NewFlagSet("mcp-token create", flag.ContinueOnError)
 	fs.Usage = func() { fmt.Fprint(fs.Output(), mcpTokenUsageText) }
 	name := fs.String("name", "", "令牌名称（用于识别用途，例如 claude-desktop）")
-	username := fs.String("user", "", "令牌归属的用户名（省略则用最早创建的启用管理员）")
 	allowRemote := fs.Bool("allow-remote", false, "允许写入非本机数据库（必须显式确认目标库）")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -158,17 +154,12 @@ func runMCPTokenCreate(args []string) error {
 	defer pool.Close()
 	_ = target
 
-	owner, err := resolveTokenOwner(ctx, pool, *username)
+	plaintext, id, err := mcp.CreateToken(ctx, pool, *name)
 	if err != nil {
 		return err
 	}
 
-	plaintext, id, err := mcp.CreateToken(ctx, pool, *name, owner.ID)
-	if err != nil {
-		return err
-	}
-
-	fmt.Printf("令牌已创建（id=%s，归属用户 %s）：\n\n", id, owner.Username)
+	fmt.Printf("令牌已创建（id=%s）：\n\n", id)
 	fmt.Printf("    %s\n\n", plaintext)
 	fmt.Println("注意：明文只显示这一次，请立即保存到客户端配置；库里只存 SHA-256 摘要。")
 	return nil
@@ -213,41 +204,6 @@ func runMCPTokenList(args []string) error {
 			t.ID, t.Name, t.Prefix, t.CreatedAt, lastUsed, status)
 	}
 	return nil
-}
-
-// tokenOwner 是令牌归属用户。
-type tokenOwner struct {
-	ID       uuid.UUID
-	Username string
-}
-
-// resolveTokenOwner 找到令牌归属用户：指定用户名则按名字查，否则取最早创建的启用管理员。
-func resolveTokenOwner(ctx context.Context, pool *pgxpool.Pool, username string) (tokenOwner, error) {
-	var owner tokenOwner
-	if username != "" {
-		err := pool.QueryRow(ctx,
-			`SELECT id, username FROM users WHERE username = $1`,
-			username).Scan(&owner.ID, &owner.Username)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return tokenOwner{}, fmt.Errorf("用户 %q 不存在", username)
-		}
-		if err != nil {
-			return tokenOwner{}, fmt.Errorf("查询用户失败：%w", err)
-		}
-		return owner, nil
-	}
-
-	err := pool.QueryRow(ctx,
-		`SELECT id, username FROM users
-		  WHERE role = 'admin' AND is_active
-		  ORDER BY created_at LIMIT 1`).Scan(&owner.ID, &owner.Username)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return tokenOwner{}, errors.New("数据库里还没有启用的管理员，请先运行 diting setup-token 并完成初始化")
-	}
-	if err != nil {
-		return tokenOwner{}, fmt.Errorf("查询管理员失败：%w", err)
-	}
-	return owner, nil
 }
 
 // openCLIPool 按 --allow-remote 的守卫打开数据库连接池。

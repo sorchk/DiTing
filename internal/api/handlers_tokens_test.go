@@ -14,11 +14,11 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/auth"
 	"github.com/diting/diting/internal/config"
+	"github.com/diting/diting/internal/settings"
 	"github.com/diting/diting/internal/store"
 	"github.com/diting/diting/internal/testsupport"
 )
@@ -31,6 +31,8 @@ type tokensEnv struct {
 	pool   *pgxpool.Pool
 	server *server
 	router *gin.Engine
+	// settings 是设置服务（单用户模式下账号状态存放在这里）。
+	settings *settings.Service
 	// cookie 是已登录会话的 Cookie 值。
 	cookie string
 }
@@ -51,13 +53,19 @@ func newTokensEnv(t *testing.T) *tokensEnv {
 		SessionTTL:          time.Hour,
 	}
 
+	settingsSvc := settings.New(pool, testEncKey)
+	if err := settingsSvc.EnsureCatalog(t.Context()); err != nil {
+		t.Fatalf("初始化设置目录失败：%v", err)
+	}
+
 	s := &server{
 		deps: Deps{
 			Pool:     pool,
 			Cfg:      cfg,
 			Sessions: auth.NewSessionManager(pool, cfg.SessionTTL),
+			Settings: settingsSvc,
 		},
-		limiter: auth.NewLimiter(pool),
+		limiter: auth.NewLimiter(pool, settingsSvc),
 	}
 
 	gin.SetMode(gin.TestMode)
@@ -66,25 +74,21 @@ func newTokensEnv(t *testing.T) *tokensEnv {
 	r.POST(tokensTestPath, s.requireAuth(), s.mustChangePasswordGuard(), s.handleCreateToken)
 	r.POST("/api/v1/mcp-tokens/:id/revoke", s.requireAuth(), s.mustChangePasswordGuard(), s.handleRevokeToken)
 
-	env := &tokensEnv{pool: pool, server: s, router: r}
-	env.cookie = env.login(t, "admin")
+	env := &tokensEnv{pool: pool, server: s, router: r, settings: settingsSvc}
+	env.cookie = env.login(t)
 	return env
 }
 
-// login 创建一个管理员并建立会话，返回会话 Cookie 值。
-func (e *tokensEnv) login(t *testing.T, username string) string {
+// login 建立一个已登录会话，返回会话 Cookie 值。
+//
+// 单用户模式：账号状态写在 system_settings 的 auth.* 键上，
+// 这里先造好账号，再直接建立会话。
+func (e *tokensEnv) login(t *testing.T) string {
 	t.Helper()
 
-	var userID uuid.UUID
-	if err := e.pool.QueryRow(t.Context(),
-		`INSERT INTO users (username, password_hash, role, is_active)
-		 VALUES ($1, $2, 'admin', TRUE) RETURNING id`,
-		username, "test-only-hash").Scan(&userID); err != nil {
-		t.Fatalf("创建用户失败：%v", err)
-	}
-
+	seedTestAccount(t, e.settings, testAccount{Password: testPassword})
 	token, err := auth.NewSessionManager(e.pool, time.Hour).
-		Create(t.Context(), userID, "password", "127.0.0.1", "test-agent")
+		Create(t.Context(), "password", "127.0.0.1", "test-agent")
 	if err != nil {
 		t.Fatalf("创建会话失败：%v", err)
 	}

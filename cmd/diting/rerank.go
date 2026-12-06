@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"strings"
-	"time"
 
 	"github.com/diting/diting/internal/config"
 	"github.com/diting/diting/internal/rerank"
@@ -19,14 +18,13 @@ func newReranker(ctx context.Context, cfg *config.Config, svc *settings.Service)
 	baseURL := effectiveSetting(ctx, svc, settings.KeyRerankBaseURL, cfg.RerankBaseURL)
 	model := effectiveSetting(ctx, svc, settings.KeyRerankModel, cfg.RerankModel)
 	apiKey := effectiveSetting(ctx, svc, settings.KeyRerankAPIKey, cfg.RerankAPIKey)
-	timeoutStr := effectiveSetting(ctx, svc, settings.KeyRerankTimeout, cfg.RerankTimeout.String())
 	proxyURL := effectiveSetting(ctx, svc, settings.KeyAIProxy, cfg.AIProxy)
 
 	if strings.TrimSpace(baseURL) == "" || strings.TrimSpace(model) == "" {
 		return nil
 	}
 
-	timeout, err := time.ParseDuration(strings.TrimSpace(timeoutStr))
+	timeout, err := svc.EffectiveDuration(ctx, settings.KeyRerankTimeout, cfg.RerankTimeout)
 	if err != nil || timeout <= 0 {
 		timeout = cfg.RerankTimeout
 	}

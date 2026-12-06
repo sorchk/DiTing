@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/audit"
@@ -41,6 +40,8 @@ const (
 	codeInvalidRequest     = "invalid_request"
 	codeInvalidSetupToken  = "invalid_setup_token"
 	codeSetupNotConfigured = "setup_token_not_configured"
+	// codeSetupNotReady 表示系统尚未完成初始化（还没有密码哈希）。
+	codeSetupNotReady      = "setup_not_configured"
 	codeSetupDone          = "setup_already_completed"
 	codeInvalidCredentials = "invalid_credentials"
 	codeAccountLocked      = "account_locked"
@@ -97,8 +98,8 @@ type Deps struct {
 	// 函数返回即表示已受理，同步在后台继续（同步可能跑很久，
 	// HTTP 请求不该等它跑完）。互斥由 ETL 侧的 advisory lock 保证。
 	//
-	// actorID 是触发者（管理员），用于写入审计日志；可为 nil。
-	SyncTrigger func(source string, actorID *uuid.UUID) error
+	// username 是触发者（单用户模式下就是系统账号本身），用于写入审计日志。
+	SyncTrigger func(source string, username string) error
 	// ExportStore 是合规导出的字段映射模板存储（可为 nil）。
 	//
 	// 为 nil 时导出仍可用（走默认列），只是不能管理模板。
@@ -113,7 +114,7 @@ type server struct {
 
 // NewRouter 构造 gin 路由。
 func NewRouter(deps Deps) *gin.Engine {
-	s := &server{deps: deps, limiter: auth.NewLimiter(deps.Pool)}
+	s := &server{deps: deps, limiter: auth.NewLimiter(deps.Pool, deps.Settings)}
 
 	r := gin.New()
 	r.Use(gin.Recovery())
@@ -126,12 +127,6 @@ func NewRouter(deps Deps) *gin.Engine {
 	v1.POST("/auth/login", s.handleLogin)
 	v1.POST("/auth/logout", s.handleLogout)
 	v1.GET("/auth/me", s.requireAuth(), s.handleMe)
-
-	users := v1.Group("/users", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin())
-	users.GET("", s.handleListUsers)
-	users.POST("", s.handleCreateUser)
-	users.PATCH("/:id", s.handleUpdateUser)
-	users.POST("/:id/reset-password", s.handleResetUserPassword)
 
 	// 个人中心：自助改密。must_change_password 的会话只能调用这一个接口。
 	// 设计文档 §12 列的是 POST /profile/password，§7 的白名单也写 POST；
@@ -162,7 +157,7 @@ func NewRouter(deps Deps) *gin.Engine {
 	v1.POST("/vulnerabilities/search", s.requireAuth(), s.mustChangePasswordGuard(), s.handleSearch)
 
 	// 运维接口（M2-02 / §9）：向量回填进度。只读，仅 admin。
-	ops := v1.Group("/etl", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin())
+	ops := v1.Group("/etl", s.requireAuth(), s.mustChangePasswordGuard())
 	ops.GET("/backfill", s.handleBackfillProgress)
 
 	// 运维接口（M3-04 / §9）：数据源同步状态与手动触发。仅 admin。
@@ -170,21 +165,21 @@ func NewRouter(deps Deps) *gin.Engine {
 	ops.POST("/sources/:name/sync", s.handleTriggerETLSync)
 
 	// 审计日志只读查询（D15）。仅 admin。
-	v1.GET("/audit-logs", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin(), s.handleListAuditLogs)
+	v1.GET("/audit-logs", s.requireAuth(), s.mustChangePasswordGuard(), s.handleListAuditLogs)
 
 	// MCP 令牌管理（M1.5-08）。仅 admin：令牌等价于外部客户端的钥匙。
-	tokens := v1.Group("/mcp-tokens", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin())
+	tokens := v1.Group("/mcp-tokens", s.requireAuth(), s.mustChangePasswordGuard())
 	tokens.GET("", s.handleListTokens)
 	tokens.POST("", s.handleCreateToken)
 	tokens.POST("/:id/revoke", s.handleRevokeToken)
 
 	// 系统设置（M1.5-10）。仅 admin。
-	v1.GET("/settings", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin(), s.handleListSettings)
-	v1.PATCH("/settings", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin(), s.handleUpdateSettings)
-	v1.POST("/settings/test", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin(), s.handleTestSettings)
+	v1.GET("/settings", s.requireAuth(), s.mustChangePasswordGuard(), s.handleListSettings)
+	v1.PATCH("/settings", s.requireAuth(), s.mustChangePasswordGuard(), s.handleUpdateSettings)
+	v1.POST("/settings/test", s.requireAuth(), s.mustChangePasswordGuard(), s.handleTestSettings)
 
 	// 合规导出（M3-03 / §9）。仅 admin：导出内容等同数据资产外流。
-	exports := v1.Group("/export", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin())
+	exports := v1.Group("/export", s.requireAuth(), s.mustChangePasswordGuard())
 	exports.POST("", s.handleExport)
 	exports.GET("/templates", s.handleListExportTemplates)
 	exports.POST("/templates", s.handleCreateExportTemplate)
@@ -203,11 +198,15 @@ const contextKeyCurrentUser = "diting.current_user"
 const contextKeyCurrentSession = "diting.current_session"
 
 // currentUser 是当前请求对应的用户信息。
+//
+// 单用户模式下系统只有一个身份，因此不再有用户 ID 与角色：
+// 用户名来自 auth.username，是否必须改密来自 auth.must_change_password，
+// 动态口令开关来自 auth.otp_enabled，Passkey 数量来自 auth.passkeys。
 type currentUser struct {
-	ID                 uuid.UUID
 	Username           string
-	Role               string
 	MustChangePassword bool
+	OTPEnabled         bool
+	PasskeyCount       int
 }
 
 // respondError 输出统一错误体：{"error":{"code":"...","message":"..."}}。
@@ -279,6 +278,9 @@ func originOf(raw string) string {
 }
 
 // requireAuth 解析会话 Cookie 并加载当前用户。
+//
+// 单用户模式下没有「用户表」，当前用户就是系统本身：
+// 用户名、是否必须改密、是否启用动态口令、Passkey 数量都来自 system_settings。
 func (s *server) requireAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		cookie, err := c.Cookie(sessionCookieName)
@@ -293,21 +295,17 @@ func (s *server) requireAuth() gin.HandlerFunc {
 			return
 		}
 
-		user, err := s.loadUserCtx(c.Request.Context(), sess.UserID)
+		state, err := s.loadAccountState(c.Request.Context())
 		if err != nil {
 			respondError(c, http.StatusUnauthorized, codeUnauthorized, "会话无效或已过期")
 			return
 		}
-		if !user.IsActive {
-			respondError(c, http.StatusUnauthorized, codeUnauthorized, "账号已被禁用")
-			return
-		}
 
 		c.Set(contextKeyCurrentUser, &currentUser{
-			ID:                 user.ID,
-			Username:           user.Username,
-			Role:               user.Role,
-			MustChangePassword: user.MustChangePassword,
+			Username:           state.Username,
+			MustChangePassword: state.MustChangePassword,
+			OTPEnabled:         state.OTPEnabled,
+			PasskeyCount:       len(state.Passkeys),
 		})
 		c.Set(contextKeyCurrentSession, sess.ID)
 		c.Next()
@@ -335,22 +333,6 @@ func (s *server) mustChangePasswordGuard() gin.HandlerFunc {
 			return
 		}
 		respondError(c, http.StatusForbidden, codePasswordChange, "需要先修改初始密码")
-	}
-}
-
-// requireAdmin 只允许 admin 角色访问。
-func (s *server) requireAdmin() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		user := currentUserOf(c)
-		if user == nil {
-			respondError(c, http.StatusUnauthorized, codeUnauthorized, "缺少会话")
-			return
-		}
-		if user.Role != "admin" {
-			respondError(c, http.StatusForbidden, codeForbidden, "需要管理员权限")
-			return
-		}
-		c.Next()
 	}
 }
 

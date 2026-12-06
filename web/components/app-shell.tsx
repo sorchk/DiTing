@@ -3,14 +3,13 @@
 // 应用外壳：顶部导航 + 用户菜单。
 //
 // 静态导出没有服务端渲染，所有导航都在客户端完成；
-// 管理菜单只有 admin 角色可见。
+// 单用户模式下没有角色区分，所有导航项对登录用户可见。
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { LogOut, Search, ShieldCheck, UserRound } from "lucide-react";
 
 import { useAuth } from "@/components/auth-provider";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -25,20 +24,23 @@ import {
 interface NavItem {
   href: string;
   label: string;
-  adminOnly?: boolean;
 }
 
 /** 顶部导航项。 */
 const NAV_ITEMS: NavItem[] = [
   { href: "/search", label: "漏洞检索" },
   { href: "/profile", label: "个人中心" },
-  { href: "/admin/users", label: "用户管理", adminOnly: true },
-  { href: "/admin/tokens", label: "MCP 令牌", adminOnly: true },
-  { href: "/admin/etl", label: "同步运维", adminOnly: true },
-  { href: "/admin/settings", label: "系统设置", adminOnly: true },
-  { href: "/admin/audit", label: "审计日志", adminOnly: true },
-  { href: "/admin/export", label: "合规导出", adminOnly: true },
+  { href: "/admin/tokens", label: "MCP 令牌" },
+  { href: "/admin/etl", label: "同步运维" },
+  { href: "/admin/settings", label: "系统设置" },
+  { href: "/admin/audit", label: "审计日志" },
+  { href: "/admin/export", label: "合规导出" },
 ];
+
+/** 用户名展示：显示名优先，其次用户名，最后回退到产品名。 */
+function displayNameOf(user: { display_name?: string; username?: string } | null): string {
+  return user?.display_name || user?.username || "DiTing";
+}
 
 /** 应用外壳。 */
 export function AppShell({ children }: { children: React.ReactNode }) {
@@ -46,7 +48,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
   const router = useRouter();
 
-  const items = NAV_ITEMS.filter((item) => !item.adminOnly || user?.role === "admin");
+  const items = NAV_ITEMS;
 
   async function handleLogout() {
     await logout();
@@ -88,20 +90,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   render={
                     <Button variant="ghost" size="sm" className="gap-2">
                       <UserRound className="size-4" aria-hidden />
-                      <span className="hidden sm:inline">{user.username}</span>
+                      <span className="hidden sm:inline">{displayNameOf(user)}</span>
                     </Button>
                   }
                 />
                 <DropdownMenuContent align="end" className="w-56">
                   <DropdownMenuLabel>
                     <div className="flex flex-col gap-1">
-                      <span>{user.display_name || user.username}</span>
-                      <span className="text-xs font-normal text-muted-foreground">
-                        {user.username}
-                      </span>
-                      <Badge variant="outline" className="w-fit">
-                        {user.role === "admin" ? "管理员" : "普通用户"}
-                      </Badge>
+                      <span>{displayNameOf(user)}</span>
+                      {user.username && user.username !== displayNameOf(user) ? (
+                        <span className="text-xs font-normal text-muted-foreground">
+                          {user.username}
+                        </span>
+                      ) : null}
                     </div>
                   </DropdownMenuLabel>
                   <DropdownMenuSeparator />

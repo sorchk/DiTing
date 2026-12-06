@@ -22,14 +22,12 @@ import (
 type auditLogView struct {
 	// ID 是审计记录主键。
 	ID int64 `json:"id"`
-	// UserID 是操作用户 ID（用户被删除后为 null）。
-	UserID *string `json:"user_id"`
 	// Username 是操作用户名。
+	//
+	// 单用户模式：用户操作写当前用户名（默认 "DiTing"），系统触发写 "system"。
 	Username string `json:"username"`
 	// MCPTokenID 是使用的 MCP 令牌 ID。
 	MCPTokenID *string `json:"mcp_token_id"`
-	// TokenName 是 MCP 令牌名称。
-	TokenName string `json:"token_name"`
 	// Action 是动作名。
 	Action string `json:"action"`
 	// Detail 是附加信息。
@@ -54,7 +52,7 @@ type auditLogsResponse struct {
 
 // 审计查询参数名（与前端 lib/types.ts 约定一致）。
 const (
-	auditParamUserID     = "user_id"
+	auditParamUsername   = "username"
 	auditParamMCPTokenID = "mcp_token_id"
 	auditParamAction     = "action"
 	auditParamFrom       = "from"
@@ -63,18 +61,11 @@ const (
 	auditParamPageSize   = "page_size"
 )
 
-// handleListAuditLogs 分页查询审计日志（仅 admin，只读）。
+// handleListAuditLogs 分页查询审计日志（只读）。
 func (s *server) handleListAuditLogs(c *gin.Context) {
 	q := audit.Query{}
 
-	if raw := strings.TrimSpace(c.Query(auditParamUserID)); raw != "" {
-		id, err := uuid.Parse(raw)
-		if err != nil {
-			respondError(c, http.StatusBadRequest, codeInvalidRequest, "用户 ID 格式不正确")
-			return
-		}
-		q.UserID = &id
-	}
+	q.Username = strings.TrimSpace(c.Query(auditParamUsername))
 
 	if raw := strings.TrimSpace(c.Query(auditParamMCPTokenID)); raw != "" {
 		id, err := uuid.Parse(raw)
@@ -140,7 +131,6 @@ func (s *server) handleListAuditLogs(c *gin.Context) {
 func newAuditLogView(entry audit.Entry) auditLogView {
 	view := auditLogView{
 		Username:  entry.Username,
-		TokenName: entry.TokenName,
 		Action:    entry.Action,
 		Detail:    entry.Detail,
 		IP:        entry.IP,
@@ -148,10 +138,6 @@ func newAuditLogView(entry audit.Entry) auditLogView {
 	}
 	if entry.Detail == nil {
 		view.Detail = map[string]any{}
-	}
-	if entry.UserID != nil {
-		v := entry.UserID.String()
-		view.UserID = &v
 	}
 	if entry.MCPTokenID != nil {
 		v := entry.MCPTokenID.String()

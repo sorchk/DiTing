@@ -1,4 +1,4 @@
-package api_test
+package api
 
 import (
 	"net/http"
@@ -7,7 +7,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/diting/diting/internal/api"
 	"github.com/diting/diting/internal/audit"
 	"github.com/diting/diting/internal/auth"
 )
@@ -25,16 +24,17 @@ func (h *stubMCPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // TestMCPEndpointMounted MCP 端点挂在 /mcp，且不受 REST 的 CSRF 守卫约束。
 func TestMCPEndpointMounted(t *testing.T) {
-	pool := testsupportPool(t)
-	cfg := testCfg()
+	pool := newTestPool(t)
+	cfg := newTestCfg()
 
 	gin.SetMode(gin.TestMode)
 	stub := &stubMCPHandler{}
-	router := api.NewRouter(api.Deps{
+	router := NewRouter(Deps{
 		Pool:       pool,
 		Cfg:        cfg,
 		Sessions:   auth.NewSessionManager(pool, cfg.SessionTTL),
 		Audit:      audit.New(pool),
+		Settings:   newTestSettings(t, pool),
 		MCPHandler: stub,
 	})
 
@@ -55,15 +55,16 @@ func TestMCPEndpointMounted(t *testing.T) {
 
 // TestMCPEndpointNotMounted 未装配 MCP 处理器时，/mcp 返回 404。
 func TestMCPEndpointNotMounted(t *testing.T) {
-	pool := testsupportPool(t)
-	cfg := testCfg()
+	pool := newTestPool(t)
+	cfg := newTestCfg()
 
 	gin.SetMode(gin.TestMode)
-	router := api.NewRouter(api.Deps{
+	router := NewRouter(Deps{
 		Pool:     pool,
 		Cfg:      cfg,
 		Sessions: auth.NewSessionManager(pool, cfg.SessionTTL),
 		Audit:    audit.New(pool),
+		Settings: newTestSettings(t, pool),
 	})
 
 	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)

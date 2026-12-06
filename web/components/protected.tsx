@@ -1,7 +1,9 @@
 "use client";
 
-// 受保护页面外壳：未登录跳登录页，非管理员跳检索页，
+// 受保护页面外壳：未登录跳登录页，
 // 「必须先改密」的用户只允许停留在个人中心。
+//
+// 单用户模式下没有角色区分，所有登录用户都能访问全部页面。
 
 import { useEffect } from "react";
 import { usePathname, useRouter } from "next/navigation";
@@ -12,12 +14,10 @@ import { Skeleton } from "@/components/ui/skeleton";
 /** 受保护区域属性。 */
 interface ProtectedProps {
   children: React.ReactNode;
-  /** 是否只允许 admin 角色访问。 */
-  adminOnly?: boolean;
 }
 
 /** 受保护区域。 */
-export function Protected({ children, adminOnly = false }: ProtectedProps) {
+export function Protected({ children }: ProtectedProps) {
   const { user, loading } = useAuth();
   const router = useRouter();
   const pathname = usePathname();
@@ -30,12 +30,8 @@ export function Protected({ children, adminOnly = false }: ProtectedProps) {
     }
     if (user.must_change_password && !pathname.startsWith("/profile")) {
       router.replace("/profile");
-      return;
     }
-    if (adminOnly && user.role !== "admin") {
-      router.replace("/search");
-    }
-  }, [loading, user, adminOnly, pathname, router]);
+  }, [loading, user, pathname, router]);
 
   if (loading) {
     return (

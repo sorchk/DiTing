@@ -1,597 +1,490 @@
-// 本文件是多因子认证接口（M1.5-01 / M1.5-05 / M1.5-06）的测试。
+// 本文件是二次因子（MFA）的测试。
+//
+// 单用户模式下的存储形态：
+//   - auth.otp_secret      动态口令密钥，密文信封入库；
+//   - auth.otp_enabled     开关；
+//   - auth.otp_confirmed_at 确认时间；
+//   - auth.recovery_codes  恢复码数组，**只存 SHA-256 哈希**；
+//   - auth_challenges      登录用的 challenge 表，不再有 user_id 列。
 package api
 
 import (
-	"encoding/json"
-	"io"
 	"net/http"
-	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgxpool"
-
 	"github.com/diting/diting/internal/auth"
-	"github.com/diting/diting/internal/config"
 	"github.com/diting/diting/internal/settings"
-	"github.com/diting/diting/internal/store"
-	"github.com/diting/diting/internal/testsupport"
 )
 
-// 多因子接口在测试里的路径。
-const (
-	mfaLoginPath         = "/api/v1/auth/login"
-	mfaLoginOTPPath      = "/api/v1/auth/login/otp"
-	mfaLoginRecoveryPath = "/api/v1/auth/login/recovery"
-	mfaFactorsPath       = "/api/v1/profile/factors"
-	mfaOTPSetupPath      = "/api/v1/profile/otp/setup"
-	mfaOTPConfirmPath    = "/api/v1/profile/otp/confirm"
-	mfaOTPDisablePath    = "/api/v1/profile/otp/disable"
-	mfaRecoveryRegenPath = "/api/v1/profile/recovery/regenerate"
-	mfaProfilePath       = "/api/v1/profile"
-	mfaPasswordPath      = "/api/v1/profile/password"
-)
-
-// mfaEnv 是多因子接口的测试环境。
-type mfaEnv struct {
-	pool     *pgxpool.Pool
-	server   *server
-	router   *gin.Engine
-	settings *settings.Service
+// enableOTPInSettings 直接把账号置为「已启用 TOTP」状态。
+func enableOTPInSettings(t *testing.T, env *singleUserEnv, secret string) {
+	t.Helper()
+	if err := env.settings.Set(t.Context(), settings.KeyAuthOTPEnabled, true, false); err != nil {
+		t.Fatalf("写入 auth.otp_enabled 失败：%v", err)
+	}
+	if err := env.settings.Set(t.Context(), settings.KeyAuthOTPSecret, secret, true); err != nil {
+		t.Fatalf("写入 auth.otp_secret 失败：%v", err)
+	}
+	if err := env.settings.Set(t.Context(), settings.KeyAuthOTPConfirmedAt, nowRFC3339(), false); err != nil {
+		t.Fatalf("写入 auth.otp_confirmed_at 失败：%v", err)
+	}
 }
 
-// newMFAEnv 构造测试环境。
-func newMFAEnv(t *testing.T) *mfaEnv {
-	t.Helper()
+// TestOTPSetupAndConfirm 走一遍「生成密钥 → 确认启用」，确认时返回 8 组恢复码。
+func TestOTPSetupAndConfirm(t *testing.T) {
+	env := newSingleUserEnv(t)
+	seedTestAccount(t, env.settings, testAccount{Password: testPassword})
+	cookie := env.login(t, testPassword)
 
-	pool := testsupport.NewTestDB(t)
-	if err := store.Migrate(t.Context(), pool); err != nil {
-		t.Fatalf("执行迁移失败：%v", err)
+	// 生成密钥：此时还没生效。
+	rr := env.doWith(t, http.MethodPost, "/api/v1/profile/otp/setup",
+		map[string]any{"current_password": testPassword}, cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("生成密钥期望 200，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
+	}
+	var setupBody struct {
+		Secret          string `json:"secret"`
+		ProvisioningURI string `json:"provisioning_uri"`
+	}
+	decodeJSONBody(t, rr, &setupBody)
+	if setupBody.Secret == "" || setupBody.ProvisioningURI == "" {
+		t.Fatalf("密钥响应不完整：%s", rr.Body.String())
 	}
 
-	cfg := &config.Config{
-		BindAddr:            "127.0.0.1:0",
-		PublicOrigin:        "http://localhost:9191",
-		SessionCookieSecure: false,
-		SessionTTL:          time.Hour,
-	}
-	svc := settings.New(pool, []byte("0123456789abcdef0123456789abcdef"))
-
-	s := &server{
-		deps: Deps{
-			Pool:     pool,
-			Cfg:      cfg,
-			Sessions: auth.NewSessionManager(pool, cfg.SessionTTL),
-			Settings: svc,
-		},
-		limiter: auth.NewLimiter(pool),
-	}
-
-	gin.SetMode(gin.TestMode)
-	r := gin.New()
-	r.POST(mfaLoginPath, s.handleLogin)
-	r.POST(mfaLoginOTPPath, s.handleLoginOTP)
-	r.POST(mfaLoginRecoveryPath, s.handleLoginRecovery)
-	r.GET(mfaFactorsPath, s.requireAuth(), s.mustChangePasswordGuard(), s.handleProfileFactors)
-	r.PATCH(mfaProfilePath, s.requireAuth(), s.mustChangePasswordGuard(), s.handleProfileUpdate)
-	r.POST(mfaOTPSetupPath, s.requireAuth(), s.mustChangePasswordGuard(), s.handleOTPSetup)
-	r.POST(mfaOTPConfirmPath, s.requireAuth(), s.mustChangePasswordGuard(), s.handleOTPConfirm)
-	r.POST(mfaOTPDisablePath, s.requireAuth(), s.mustChangePasswordGuard(), s.handleOTPDisable)
-	r.POST(mfaRecoveryRegenPath, s.requireAuth(), s.mustChangePasswordGuard(), s.handleRecoveryRegenerate)
-	r.POST(mfaPasswordPath, s.requireAuth(), s.mustChangePasswordGuard(), s.handleChangePassword)
-
-	return &mfaEnv{pool: pool, server: s, router: r, settings: svc}
-}
-
-// createUser 创建一个带真实密码哈希的用户，返回用户 ID。
-func (e *mfaEnv) createUser(t *testing.T, username, password string) uuid.UUID {
-	t.Helper()
-
-	hash, err := auth.HashPassword(password)
+	enabled, _, err := env.settings.GetBool(t.Context(), settings.KeyAuthOTPEnabled)
 	if err != nil {
-		t.Fatalf("密码哈希失败：%v", err)
+		t.Fatalf("读取 auth.otp_enabled 失败：%v", err)
 	}
-	var id uuid.UUID
-	err = e.pool.QueryRow(t.Context(),
-		`INSERT INTO users (username, password_hash, role, is_active)
-		 VALUES ($1, $2, 'admin', TRUE) RETURNING id`, username, hash).Scan(&id)
+	if enabled {
+		t.Fatal("确认之前 auth.otp_enabled 不应为 true")
+	}
+
+	// 确认启用：需要一次有效动态口令。
+	code, err := auth.TOTPCode(setupBody.Secret, time.Now())
 	if err != nil {
-		t.Fatalf("创建用户失败：%v", err)
+		t.Fatalf("生成动态口令失败：%v", err)
 	}
-	return id
-}
+	rr = env.doWith(t, http.MethodPost, "/api/v1/profile/otp/confirm",
+		map[string]any{"code": code}, cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("确认启用期望 200，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
+	}
+	var confirmBody struct {
+		RecoveryCodes []string `json:"recovery_codes"`
+	}
+	decodeJSONBody(t, rr, &confirmBody)
+	if len(confirmBody.RecoveryCodes) != 8 {
+		t.Fatalf("恢复码数量 = %d，期望 8", len(confirmBody.RecoveryCodes))
+	}
 
-// sessionFor 为用户建立一个会话，返回 Cookie 值。
-func (e *mfaEnv) sessionFor(t *testing.T, userID uuid.UUID) string {
-	t.Helper()
+	// 库里只存哈希，不存明文。
+	var stored []auth.RecoveryCode
+	if _, err := env.settings.GetJSON(t.Context(), settings.KeyAuthRecoveryCodes, &stored); err != nil {
+		t.Fatalf("读取 auth.recovery_codes 失败：%v", err)
+	}
+	if len(stored) != 8 {
+		t.Fatalf("入库的恢复码数量 = %d，期望 8", len(stored))
+	}
+	for _, item := range stored {
+		if item.CodeHash == "" {
+			t.Fatal("恢复码哈希为空")
+		}
+		if item.UsedAt != nil {
+			t.Fatal("新生成的恢复码不应带使用时间")
+		}
+		for _, plain := range confirmBody.RecoveryCodes {
+			if item.CodeHash == plain {
+				t.Fatal("恢复码明文不应入库")
+			}
+		}
+	}
 
-	token, err := auth.NewSessionManager(e.pool, time.Hour).
-		Create(t.Context(), userID, "password", "127.0.0.1", "test-agent")
+	// 开关与确认时间已落库。
+	enabled, _, err = env.settings.GetBool(t.Context(), settings.KeyAuthOTPEnabled)
 	if err != nil {
-		t.Fatalf("创建会话失败：%v", err)
+		t.Fatalf("读取 auth.otp_enabled 失败：%v", err)
 	}
-	return token
+	if !enabled {
+		t.Fatal("确认之后 auth.otp_enabled 应为 true")
+	}
+	confirmedAt, _, err := env.settings.GetString(t.Context(), settings.KeyAuthOTPConfirmedAt)
+	if err != nil {
+		t.Fatalf("读取 auth.otp_confirmed_at 失败：%v", err)
+	}
+	if confirmedAt == "" {
+		t.Fatal("确认之后应当写 auth.otp_confirmed_at")
+	}
 }
 
-// do 发起一次请求。
-func (e *mfaEnv) do(t *testing.T, method, path, body, cookie string) *httptest.ResponseRecorder {
-	t.Helper()
+// TestOTPSetupRequiresCurrentPassword 生成密钥必须提供正确的当前密码。
+func TestOTPSetupRequiresCurrentPassword(t *testing.T) {
+	env := newSingleUserEnv(t)
+	seedTestAccount(t, env.settings, testAccount{Password: testPassword})
+	cookie := env.login(t, testPassword)
 
-	var reader io.Reader
-	if body != "" {
-		reader = strings.NewReader(body)
+	rr := env.doWith(t, http.MethodPost, "/api/v1/profile/otp/setup",
+		map[string]any{"current_password": "wrong-password"}, cookie)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("期望 401，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
 	}
-	req := httptest.NewRequest(method, path, reader)
-	if body != "" {
-		req.Header.Set("Content-Type", "application/json")
+	if code := errorCodeOf(t, rr); code != "invalid_credentials" {
+		t.Fatalf("错误码 = %q，期望 invalid_credentials", code)
 	}
-	if cookie != "" {
-		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: cookie})
-	}
-	rr := httptest.NewRecorder()
-	e.router.ServeHTTP(rr, req)
-	return rr
 }
 
-// enableOTP 为用户生成并启用 TOTP，返回密钥。
-func (e *mfaEnv) enableOTP(t *testing.T, userID uuid.UUID) string {
-	t.Helper()
-
+// TestLoginWithOTPRequiresSecondFactor 启用动态口令后登录不再直接下发会话。
+func TestLoginWithOTPRequiresSecondFactor(t *testing.T) {
+	env := newSingleUserEnv(t)
 	secret, err := auth.GenerateTOTPSecret()
 	if err != nil {
 		t.Fatalf("生成密钥失败：%v", err)
 	}
-	enc, err := e.settings.EncryptSecret(secret)
-	if err != nil {
-		t.Fatalf("加密密钥失败：%v", err)
-	}
-	_, err = e.pool.Exec(t.Context(),
-		`UPDATE users SET otp_secret_encrypted = $2, otp_enabled = TRUE, otp_confirmed_at = NOW() WHERE id = $1`,
-		userID, enc)
-	if err != nil {
-		t.Fatalf("启用 TOTP 失败：%v", err)
-	}
-	return secret
-}
+	seedTestAccount(t, env.settings, testAccount{Password: testPassword})
+	enableOTPInSettings(t, env, secret)
 
-// addRecoveryCodes 给用户写入恢复码，返回明文列表。
-func (e *mfaEnv) addRecoveryCodes(t *testing.T, userID uuid.UUID, n int) []string {
-	t.Helper()
-
-	var codes []string
-	for i := 0; i < n; i++ {
-		code, err := auth.GenerateRecoveryCodes()
-		if err != nil {
-			t.Fatalf("生成恢复码失败：%v", err)
-		}
-		codes = append(codes, code...)
-	}
-	for _, code := range codes {
-		_, err := e.pool.Exec(t.Context(),
-			`INSERT INTO user_recovery_codes (user_id, code_hash) VALUES ($1, $2)`,
-			userID, auth.HashRecoveryCode(code))
-		if err != nil {
-			t.Fatalf("写入恢复码失败：%v", err)
-		}
-	}
-	return codes
-}
-
-// TestLoginWithoutSecondFactor 建立会话。
-func TestLoginWithoutSecondFactor(t *testing.T) {
-	env := newMFAEnv(t)
-	env.createUser(t, "admin", "password123")
-
-	rr := env.do(t, http.MethodPost, mfaLoginPath,
-		`{"username":"admin","password":"password123"}`, "")
-
+	rr := env.doWith(t, http.MethodPost, "/api/v1/auth/login",
+		map[string]any{"password": testPassword}, "")
 	if rr.Code != http.StatusOK {
-		t.Fatalf("状态码应为 200，实际 %d（%s）", rr.Code, rr.Body.String())
+		t.Fatalf("登录期望 200，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
 	}
-	var resp struct {
-		RequiresSecondFactor bool   `json:"requires_second_factor"`
-		ChallengeID          string `json:"challenge_id"`
+	var body struct {
+		NeedSecondFactor bool     `json:"need_second_factor"`
+		ChallengeID      string   `json:"challenge_id"`
+		AvailableFactors []string `json:"available_factors"`
 	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("解析响应失败：%v", err)
+	decodeJSONBody(t, rr, &body)
+	if !body.NeedSecondFactor {
+		t.Fatalf("期望 need_second_factor=true，响应体 %s", rr.Body.String())
 	}
-	if resp.RequiresSecondFactor {
-		t.Error("未启用第二因子时不应要求二次验证")
+	if body.ChallengeID == "" {
+		t.Fatal("响应里缺少 challenge_id")
 	}
-	if resp.ChallengeID != "" {
-		t.Error("未启用第二因子时不应签发 challenge")
+	if len(body.AvailableFactors) == 0 {
+		t.Fatal("响应里缺少 available_factors")
 	}
-	if cookie := rr.Result().Cookies(); len(cookie) == 0 {
-		t.Error("登录成功应下发会话 Cookie")
-	}
-}
-
-// TestLoginWithOTPRequiresSecondFactor 启用 TOTP 后登录不再直接建会话。
-func TestLoginWithOTPRequiresSecondFactor(t *testing.T) {
-	env := newMFAEnv(t)
-	userID := env.createUser(t, "admin", "password123")
-	env.enableOTP(t, userID)
-
-	rr := env.do(t, http.MethodPost, mfaLoginPath,
-		`{"username":"admin","password":"password123"}`, "")
-
-	if rr.Code != http.StatusOK {
-		t.Fatalf("状态码应为 200，实际 %d（%s）", rr.Code, rr.Body.String())
-	}
-	var resp struct {
-		RequiresSecondFactor bool     `json:"requires_second_factor"`
-		ChallengeID          string   `json:"challenge_id"`
-		AvailableFactors     []string `json:"available_factors"`
-	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("解析响应失败：%v", err)
-	}
-	if !resp.RequiresSecondFactor {
-		t.Fatal("启用 TOTP 后应要求二次验证")
-	}
-	if resp.ChallengeID == "" {
-		t.Fatal("应签发 challenge")
-	}
-	if !containsFactor(resp.AvailableFactors, factorOTP) {
-		t.Errorf("可用因子应含 otp：%v", resp.AvailableFactors)
-	}
-	if len(rr.Result().Cookies()) != 0 {
-		t.Error("二次因子验证通过前不应建立会话")
+	if cookieFrom(rr) != "" {
+		t.Fatal("二次因子未完成前不应下发会话 Cookie")
 	}
 }
 
-// TestLoginOTPCompletesLogin 用验证码完成登录，且 challenge 只能消费一次。
+// TestLoginOTPCompletesLogin 用动态口令完成登录，challenge 一次性。
 func TestLoginOTPCompletesLogin(t *testing.T) {
-	env := newMFAEnv(t)
-	userID := env.createUser(t, "admin", "password123")
-	secret := env.enableOTP(t, userID)
-
-	rr := env.do(t, http.MethodPost, mfaLoginPath,
-		`{"username":"admin","password":"password123"}`, "")
-	var resp struct {
-		ChallengeID string `json:"challenge_id"`
+	env := newSingleUserEnv(t)
+	secret, err := auth.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatalf("生成密钥失败：%v", err)
 	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("解析响应失败：%v", err)
-	}
+	seedTestAccount(t, env.settings, testAccount{Password: testPassword})
+	enableOTPInSettings(t, env, secret)
 
+	challengeID := loginChallengeID(t, env)
 	code, err := auth.TOTPCode(secret, time.Now())
 	if err != nil {
-		t.Fatalf("计算验证码失败：%v", err)
+		t.Fatalf("生成动态口令失败：%v", err)
 	}
-	body := `{"challenge_id":"` + resp.ChallengeID + `","code":"` + code + `"}`
-	rr = env.do(t, http.MethodPost, mfaLoginOTPPath, body, "")
+
+	rr := env.doWith(t, http.MethodPost, "/api/v1/auth/login/otp",
+		map[string]any{"challenge_id": challengeID, "code": code}, "")
 	if rr.Code != http.StatusOK {
-		t.Fatalf("状态码应为 200，实际 %d（%s）", rr.Code, rr.Body.String())
+		t.Fatalf("二次因子登录期望 200，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
 	}
-	if len(rr.Result().Cookies()) == 0 {
-		t.Error("验证通过后应下发会话 Cookie")
+	if cookieFrom(rr) == "" {
+		t.Fatal("二次因子登录成功后应当下发会话 Cookie")
 	}
 
 	// 同一个 challenge 不能重复使用。
-	rr = env.do(t, http.MethodPost, mfaLoginOTPPath, body, "")
+	rr = env.doWith(t, http.MethodPost, "/api/v1/auth/login/otp",
+		map[string]any{"challenge_id": challengeID, "code": code}, "")
 	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("重复使用 challenge 应返回 401，实际 %d", rr.Code)
+		t.Fatalf("重复使用 challenge 期望 401，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
+	}
+	if code := errorCodeOf(t, rr); code != "challenge_invalid" {
+		t.Fatalf("错误码 = %q，期望 challenge_invalid", code)
 	}
 }
 
-// TestLoginOTPRejectsWrongCode 验证码错误时不建会话。
-func TestLoginOTPRejectsWrongCode(t *testing.T) {
-	env := newMFAEnv(t)
-	userID := env.createUser(t, "admin", "password123")
-	env.enableOTP(t, userID)
-
-	rr := env.do(t, http.MethodPost, mfaLoginPath,
-		`{"username":"admin","password":"password123"}`, "")
-	var resp struct {
-		ChallengeID string `json:"challenge_id"`
-	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("解析响应失败：%v", err)
-	}
-
-	rr = env.do(t, http.MethodPost, mfaLoginOTPPath,
-		`{"challenge_id":"`+resp.ChallengeID+`","code":"000000"}`, "")
-	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("错误验证码应返回 401，实际 %d", rr.Code)
-	}
-	if len(rr.Result().Cookies()) != 0 {
-		t.Error("验证失败不应下发会话 Cookie")
-	}
-}
-
-// TestLoginRecoveryConsumesCode 恢复码可用且一次性。
+// TestLoginRecoveryConsumesCode 用恢复码完成登录，恢复码一次性。
 func TestLoginRecoveryConsumesCode(t *testing.T) {
-	env := newMFAEnv(t)
-	userID := env.createUser(t, "admin", "password123")
-	env.enableOTP(t, userID)
-	codes := env.addRecoveryCodes(t, userID, 1)
-
-	rr := env.do(t, http.MethodPost, mfaLoginPath,
-		`{"username":"admin","password":"password123"}`, "")
-	var resp struct {
-		ChallengeID string `json:"challenge_id"`
-	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("解析响应失败：%v", err)
-	}
-
-	body := `{"challenge_id":"` + resp.ChallengeID + `","code":"` + codes[0] + `"}`
-	rr = env.do(t, http.MethodPost, mfaLoginRecoveryPath, body, "")
-	if rr.Code != http.StatusOK {
-		t.Fatalf("状态码应为 200，实际 %d（%s）", rr.Code, rr.Body.String())
-	}
-	if len(rr.Result().Cookies()) == 0 {
-		t.Error("验证通过后应下发会话 Cookie")
-	}
-
-	// 恢复码一次性：同一个码不能再用。
-	rr = env.do(t, http.MethodPost, mfaLoginPath,
-		`{"username":"admin","password":"password123"}`, "")
-	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("解析响应失败：%v", err)
-	}
-	body = `{"challenge_id":"` + resp.ChallengeID + `","code":"` + codes[0] + `"}`
-	rr = env.do(t, http.MethodPost, mfaLoginRecoveryPath, body, "")
-	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("用过的恢复码应返回 401，实际 %d", rr.Code)
-	}
-}
-
-// TestOTPSetupAndConfirm 启用流程：生成密钥 → 确认 → 返回恢复码。
-func TestOTPSetupAndConfirm(t *testing.T) {
-	env := newMFAEnv(t)
-	userID := env.createUser(t, "admin", "password123")
-	cookie := env.sessionFor(t, userID)
-
-	rr := env.do(t, http.MethodPost, mfaOTPSetupPath,
-		`{"current_password":"password123"}`, cookie)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("状态码应为 200，实际 %d（%s）", rr.Code, rr.Body.String())
-	}
-	var setup struct {
-		Secret string `json:"secret"`
-		URI    string `json:"provisioning_uri"`
-	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &setup); err != nil {
-		t.Fatalf("解析响应失败：%v", err)
-	}
-	if setup.Secret == "" || !strings.HasPrefix(setup.URI, "otpauth://totp/") {
-		t.Fatalf("应返回密钥与 otpauth URI：%+v", setup)
-	}
-
-	// 还没确认，账号不算启用。
-	var enabled bool
-	if err := env.pool.QueryRow(t.Context(),
-		`SELECT otp_enabled FROM users WHERE id = $1`, userID).Scan(&enabled); err != nil {
-		t.Fatalf("查询启用状态失败：%v", err)
-	}
-	if enabled {
-		t.Fatal("确认前不应视为已启用")
-	}
-
-	code, err := auth.TOTPCode(setup.Secret, time.Now())
+	env := newSingleUserEnv(t)
+	secret, err := auth.GenerateTOTPSecret()
 	if err != nil {
-		t.Fatalf("计算验证码失败：%v", err)
+		t.Fatalf("生成密钥失败：%v", err)
 	}
-	rr = env.do(t, http.MethodPost, mfaOTPConfirmPath, `{"code":"`+code+`"}`, cookie)
+	seedTestAccount(t, env.settings, testAccount{Password: testPassword})
+	enableOTPInSettings(t, env, secret)
+
+	// 造一条已哈希的恢复码。
+	plain := "RECOVERY-CODE-1"
+	codes := []auth.RecoveryCode{{
+		CodeHash:  auth.HashRecoveryCode(plain),
+		CreatedAt: nowRFC3339(),
+	}}
+	if err := env.settings.Set(t.Context(), settings.KeyAuthRecoveryCodes, codes, false); err != nil {
+		t.Fatalf("写入 auth.recovery_codes 失败：%v", err)
+	}
+
+	challengeID := loginChallengeID(t, env)
+	rr := env.doWith(t, http.MethodPost, "/api/v1/auth/login/recovery",
+		map[string]any{"challenge_id": challengeID, "code": plain}, "")
 	if rr.Code != http.StatusOK {
-		t.Fatalf("状态码应为 200，实际 %d（%s）", rr.Code, rr.Body.String())
+		t.Fatalf("恢复码登录期望 200，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
 	}
-	var confirmed struct {
-		RecoveryCodes []string `json:"recovery_codes"`
-	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &confirmed); err != nil {
-		t.Fatalf("解析响应失败：%v", err)
-	}
-	if len(confirmed.RecoveryCodes) != auth.RecoveryCodeCount {
-		t.Fatalf("应返回 %d 组恢复码，实际 %d", auth.RecoveryCodeCount, len(confirmed.RecoveryCodes))
+	if cookieFrom(rr) == "" {
+		t.Fatal("恢复码登录成功后应当下发会话 Cookie")
 	}
 
-	if err := env.pool.QueryRow(t.Context(),
-		`SELECT otp_enabled FROM users WHERE id = $1`, userID).Scan(&enabled); err != nil {
-		t.Fatalf("查询启用状态失败：%v", err)
+	// 恢复码用掉后不能再次使用。
+	var stored []auth.RecoveryCode
+	if _, err := env.settings.GetJSON(t.Context(), settings.KeyAuthRecoveryCodes, &stored); err != nil {
+		t.Fatalf("读取 auth.recovery_codes 失败：%v", err)
 	}
-	if !enabled {
-		t.Fatal("确认后应视为已启用")
+	if len(stored) != 1 || stored[0].UsedAt == nil {
+		t.Fatalf("恢复码应当被标记为已使用：%+v", stored)
 	}
 
-	var count int
-	if err := env.pool.QueryRow(t.Context(),
-		`SELECT COUNT(*) FROM user_recovery_codes WHERE user_id = $1 AND used_at IS NULL`, userID).
-		Scan(&count); err != nil {
-		t.Fatalf("查询恢复码失败：%v", err)
+	challengeID = loginChallengeID(t, env)
+	rr = env.doWith(t, http.MethodPost, "/api/v1/auth/login/recovery",
+		map[string]any{"challenge_id": challengeID, "code": plain}, "")
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("重复使用恢复码期望 401，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
 	}
-	if count != auth.RecoveryCodeCount {
-		t.Fatalf("库里应有 %d 组恢复码，实际 %d", auth.RecoveryCodeCount, count)
+	if code := errorCodeOf(t, rr); code != "invalid_second_factor" {
+		t.Fatalf("错误码 = %q，期望 invalid_second_factor", code)
 	}
 }
 
-// TestOTPSetupRequiresCurrentPassword 启用 TOTP 要当前密码。
-func TestOTPSetupRequiresCurrentPassword(t *testing.T) {
-	env := newMFAEnv(t)
-	userID := env.createUser(t, "admin", "password123")
-	cookie := env.sessionFor(t, userID)
-
-	rr := env.do(t, http.MethodPost, mfaOTPSetupPath, `{"current_password":"wrong-password"}`, cookie)
-	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("密码错误应返回 401，实际 %d", rr.Code)
+// TestOTPDisable 停用动态口令需要当前密码 + 有效动态口令。
+func TestOTPDisable(t *testing.T) {
+	env := newSingleUserEnv(t)
+	secret, err := auth.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatalf("生成密钥失败：%v", err)
 	}
-}
+	seedTestAccount(t, env.settings, testAccount{Password: testPassword})
+	enableOTPInSettings(t, env, secret)
+	cookie := env.loginWithOTP(t, testPassword, secret)
 
-// TestOTPDisableRequiresPasswordAndCode 停用要密码 + 验证码。
-func TestOTPDisableRequiresPasswordAndCode(t *testing.T) {
-	env := newMFAEnv(t)
-	userID := env.createUser(t, "admin", "password123")
-	secret := env.enableOTP(t, userID)
-	cookie := env.sessionFor(t, userID)
-
-	// 密码错 → 拒绝。
-	rr := env.do(t, http.MethodPost, mfaOTPDisablePath,
-		`{"current_password":"wrong-password","code":"000000"}`, cookie)
+	// 密码不对：拒绝。
+	rr := env.doWith(t, http.MethodPost, "/api/v1/profile/otp/disable",
+		map[string]any{"current_password": "wrong-password"}, cookie)
 	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("密码错误应返回 401，实际 %d", rr.Code)
+		t.Fatalf("密码错误时期望 401，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
 	}
 
-	// 密码对、验证码错 → 拒绝。
-	rr = env.do(t, http.MethodPost, mfaOTPDisablePath,
-		`{"current_password":"password123","code":"000000"}`, cookie)
+	// 动态口令不对：拒绝。
+	rr = env.doWith(t, http.MethodPost, "/api/v1/profile/otp/disable",
+		map[string]any{"current_password": testPassword, "code": "000000"}, cookie)
 	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("验证码错误应返回 401，实际 %d", rr.Code)
+		t.Fatalf("动态口令错误时期望 401，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
 	}
 
+	// 两者都对：停用成功。
 	code, err := auth.TOTPCode(secret, time.Now())
 	if err != nil {
-		t.Fatalf("计算验证码失败：%v", err)
+		t.Fatalf("生成动态口令失败：%v", err)
 	}
-	rr = env.do(t, http.MethodPost, mfaOTPDisablePath,
-		`{"current_password":"password123","code":"`+code+`"}`, cookie)
+	rr = env.doWith(t, http.MethodPost, "/api/v1/profile/otp/disable",
+		map[string]any{"current_password": testPassword, "code": code}, cookie)
 	if rr.Code != http.StatusOK {
-		t.Fatalf("状态码应为 200，实际 %d（%s）", rr.Code, rr.Body.String())
+		t.Fatalf("停用动态口令期望 200，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
 	}
 
-	var enabled bool
-	var secretLen int
-	if err := env.pool.QueryRow(t.Context(),
-		`SELECT otp_enabled, COALESCE(LENGTH(otp_secret_encrypted), 0) FROM users WHERE id = $1`, userID).
-		Scan(&enabled, &secretLen); err != nil {
-		t.Fatalf("查询启用状态失败：%v", err)
+	enabled, _, err := env.settings.GetBool(t.Context(), settings.KeyAuthOTPEnabled)
+	if err != nil {
+		t.Fatalf("读取 auth.otp_enabled 失败：%v", err)
 	}
 	if enabled {
-		t.Error("停用后 otp_enabled 应为 FALSE")
+		t.Fatal("停用之后 auth.otp_enabled 应为 false")
 	}
-	if secretLen != 0 {
-		t.Error("停用后应清空密钥")
-	}
-}
-
-// TestRecoveryRegenerateRequiresSecondFactor 重新生成恢复码要过第二因子。
-func TestRecoveryRegenerateRequiresSecondFactor(t *testing.T) {
-	env := newMFAEnv(t)
-	userID := env.createUser(t, "admin", "password123")
-	secret := env.enableOTP(t, userID)
-	env.addRecoveryCodes(t, userID, 1)
-	cookie := env.sessionFor(t, userID)
-
-	// 少了第二因子 → 拒绝。
-	rr := env.do(t, http.MethodPost, mfaRecoveryRegenPath,
-		`{"current_password":"password123"}`, cookie)
-	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("缺少第二因子应返回 401，实际 %d", rr.Code)
-	}
-
-	code, err := auth.TOTPCode(secret, time.Now())
+	otpSecret, _, err := env.settings.GetString(t.Context(), settings.KeyAuthOTPSecret)
 	if err != nil {
-		t.Fatalf("计算验证码失败：%v", err)
+		t.Fatalf("读取 auth.otp_secret 失败：%v", err)
 	}
-	rr = env.do(t, http.MethodPost, mfaRecoveryRegenPath,
-		`{"current_password":"password123","code":"`+code+`"}`, cookie)
+	if otpSecret != "" {
+		t.Fatal("停用之后 auth.otp_secret 应当被清空")
+	}
+
+	// 停用后登录不再需要第二因子。
+	rr = env.doWith(t, http.MethodPost, "/api/v1/auth/login",
+		map[string]any{"password": testPassword}, "")
 	if rr.Code != http.StatusOK {
-		t.Fatalf("状态码应为 200，实际 %d（%s）", rr.Code, rr.Body.String())
+		t.Fatalf("停用后登录期望 200，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
 	}
-	var resp struct {
-		RecoveryCodes []string `json:"recovery_codes"`
-	}
-	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("解析响应失败：%v", err)
-	}
-	if len(resp.RecoveryCodes) != auth.RecoveryCodeCount {
-		t.Fatalf("应返回 %d 组恢复码，实际 %d", auth.RecoveryCodeCount, len(resp.RecoveryCodes))
+	if cookieFrom(rr) == "" {
+		t.Fatal("停用后登录应当直接下发会话 Cookie")
 	}
 }
 
-// TestChangePasswordRequiresSecondFactor 启用 TOTP 后改密要第二因子。
+// TestChangePasswordRequiresSecondFactor 启用动态口令后改密必须过第二因子。
 func TestChangePasswordRequiresSecondFactor(t *testing.T) {
-	env := newMFAEnv(t)
-	userID := env.createUser(t, "admin", "password123")
-	secret := env.enableOTP(t, userID)
-	cookie := env.sessionFor(t, userID)
+	env := newSingleUserEnv(t)
+	secret, err := auth.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatalf("生成密钥失败：%v", err)
+	}
+	seedTestAccount(t, env.settings, testAccount{Password: testPassword})
+	enableOTPInSettings(t, env, secret)
+	cookie := env.loginWithOTP(t, testPassword, secret)
 
-	rr := env.do(t, http.MethodPost, mfaPasswordPath,
-		`{"current_password":"password123","new_password":"newpassword123"}`, cookie)
+	// 缺第二因子：拒绝。
+	rr := env.doWith(t, http.MethodPost, "/api/v1/profile/password", map[string]any{
+		"current_password": testPassword,
+		"new_password":     testNewPassword,
+	}, cookie)
 	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("缺少第二因子应返回 401，实际 %d", rr.Code)
+		t.Fatalf("缺第二因子期望 401，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
+	}
+	if code := errorCodeOf(t, rr); code != "invalid_second_factor" {
+		t.Fatalf("错误码 = %q，期望 invalid_second_factor", code)
 	}
 
+	// 带动态口令：改密成功。
 	code, err := auth.TOTPCode(secret, time.Now())
 	if err != nil {
-		t.Fatalf("计算验证码失败：%v", err)
+		t.Fatalf("生成动态口令失败：%v", err)
 	}
-	rr = env.do(t, http.MethodPost, mfaPasswordPath,
-		`{"current_password":"password123","new_password":"newpassword123","code":"`+code+`"}`, cookie)
+	rr = env.doWith(t, http.MethodPost, "/api/v1/profile/password", map[string]any{
+		"current_password": testPassword,
+		"new_password":     testNewPassword,
+		"code":             code,
+	}, cookie)
 	if rr.Code != http.StatusOK {
-		t.Fatalf("状态码应为 200，实际 %d（%s）", rr.Code, rr.Body.String())
+		t.Fatalf("改密期望 200，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
+	}
+
+	// 旧密码失效，新密码可登录。
+	rr = env.doWith(t, http.MethodPost, "/api/v1/auth/login",
+		map[string]any{"password": testPassword}, "")
+	if rr.Code == http.StatusOK {
+		t.Fatal("改密后旧密码不应再能登录")
 	}
 }
 
-// TestProfileUpdateRequiresCurrentPassword 修改资料要当前密码。
-func TestProfileUpdateRequiresCurrentPassword(t *testing.T) {
-	env := newMFAEnv(t)
-	userID := env.createUser(t, "admin", "password123")
-	cookie := env.sessionFor(t, userID)
-
-	rr := env.do(t, http.MethodPatch, mfaProfilePath,
-		`{"display_name":"新名字","current_password":"wrong-password"}`, cookie)
-	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("密码错误应返回 401，实际 %d", rr.Code)
-	}
-
-	rr = env.do(t, http.MethodPatch, mfaProfilePath,
-		`{"display_name":"新名字","current_password":"password123"}`, cookie)
-	if rr.Code != http.StatusOK {
-		t.Fatalf("状态码应为 200，实际 %d（%s）", rr.Code, rr.Body.String())
-	}
-}
-
-// TestProfileFactorsReportsState 因子状态视图。
+// TestProfileFactorsReportsState 二次因子状态视图。
 func TestProfileFactorsReportsState(t *testing.T) {
-	env := newMFAEnv(t)
-	userID := env.createUser(t, "admin", "password123")
-	cookie := env.sessionFor(t, userID)
+	env := newSingleUserEnv(t)
+	secret, err := auth.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatalf("生成密钥失败：%v", err)
+	}
+	seedTestAccount(t, env.settings, testAccount{Password: testPassword})
+	enableOTPInSettings(t, env, secret)
+	cookie := env.loginWithOTP(t, testPassword, secret)
 
-	rr := env.do(t, http.MethodGet, mfaFactorsPath, "", cookie)
+	plain := "RECOVERY-CODE-1"
+	codes := []auth.RecoveryCode{{
+		CodeHash:  auth.HashRecoveryCode(plain),
+		CreatedAt: nowRFC3339(),
+	}}
+	if err := env.settings.Set(t.Context(), settings.KeyAuthRecoveryCodes, codes, false); err != nil {
+		t.Fatalf("写入 auth.recovery_codes 失败：%v", err)
+	}
+
+	rr := env.doWith(t, http.MethodGet, "/api/v1/profile/factors", nil, cookie)
 	if rr.Code != http.StatusOK {
-		t.Fatalf("状态码应为 200，实际 %d（%s）", rr.Code, rr.Body.String())
+		t.Fatalf("查询因子状态期望 200，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
 	}
-	var view factorsView
-	if err := json.Unmarshal(rr.Body.Bytes(), &view); err != nil {
-		t.Fatalf("解析响应失败：%v", err)
+	var view struct {
+		OTPEnabled        bool    `json:"otp_enabled"`
+		OTPConfirmedAt    *string `json:"otp_confirmed_at"`
+		PasskeyCount      int     `json:"passkey_count"`
+		RecoveryRemaining int     `json:"recovery_codes_remaining"`
 	}
-	if view.OTPEnabled {
-		t.Error("未启用时 otp_enabled 应为 false")
-	}
-	if view.RecoveryRemaining != 0 {
-		t.Errorf("剩余恢复码应为 0，实际 %d", view.RecoveryRemaining)
-	}
-
-	env.enableOTP(t, userID)
-	env.addRecoveryCodes(t, userID, 1)
-	rr = env.do(t, http.MethodGet, mfaFactorsPath, "", cookie)
-	if err := json.Unmarshal(rr.Body.Bytes(), &view); err != nil {
-		t.Fatalf("解析响应失败：%v", err)
-	}
+	decodeJSONBody(t, rr, &view)
 	if !view.OTPEnabled {
-		t.Error("启用后 otp_enabled 应为 true")
+		t.Fatal("otp_enabled 应为 true")
 	}
-	if view.RecoveryRemaining != auth.RecoveryCodeCount {
-		t.Errorf("剩余恢复码应为 %d，实际 %d", auth.RecoveryCodeCount, view.RecoveryRemaining)
+	if view.OTPConfirmedAt == nil {
+		t.Fatal("otp_confirmed_at 不应为空")
+	}
+	if view.PasskeyCount != 0 {
+		t.Fatalf("passkey_count = %d，期望 0", view.PasskeyCount)
+	}
+	if view.RecoveryRemaining != 1 {
+		t.Fatalf("recovery_codes_remaining = %d，期望 1", view.RecoveryRemaining)
 	}
 }
 
-// TestLoginRejectsWrongPassword 密码错误仍是 401。
-func TestLoginRejectsWrongPassword(t *testing.T) {
-	env := newMFAEnv(t)
-	env.createUser(t, "admin", "password123")
+// TestProfileUpdateRequiresCurrentPassword 修改显示名必须提供当前密码。
+func TestProfileUpdateRequiresCurrentPassword(t *testing.T) {
+	env := newSingleUserEnv(t)
+	seedTestAccount(t, env.settings, testAccount{Username: "DiTing", Password: testPassword})
+	cookie := env.login(t, testPassword)
 
-	rr := env.do(t, http.MethodPost, mfaLoginPath,
-		`{"username":"admin","password":"wrong-password"}`, "")
+	rr := env.doWith(t, http.MethodPatch, "/api/v1/profile",
+		map[string]any{"display_name": "新名字", "current_password": "wrong-password"}, cookie)
 	if rr.Code != http.StatusUnauthorized {
-		t.Fatalf("状态码应为 401，实际 %d", rr.Code)
+		t.Fatalf("密码错误期望 401，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
 	}
-	if len(rr.Result().Cookies()) != 0 {
-		t.Error("登录失败不应下发会话 Cookie")
+
+	rr = env.doWith(t, http.MethodPatch, "/api/v1/profile",
+		map[string]any{"display_name": "新名字", "current_password": testPassword}, cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("修改显示名期望 200，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
 	}
+
+	name, _, err := env.settings.GetString(t.Context(), settings.KeyAuthUsername)
+	if err != nil {
+		t.Fatalf("读取 auth.username 失败：%v", err)
+	}
+	if name != "新名字" {
+		t.Fatalf("auth.username = %q，期望 新名字", name)
+	}
+}
+
+// TestRecoveryRegenerateRequiresSecondFactor 重新生成恢复码在启用 TOTP 时要过第二因子。
+func TestRecoveryRegenerateRequiresSecondFactor(t *testing.T) {
+	env := newSingleUserEnv(t)
+	secret, err := auth.GenerateTOTPSecret()
+	if err != nil {
+		t.Fatalf("生成密钥失败：%v", err)
+	}
+	seedTestAccount(t, env.settings, testAccount{Password: testPassword})
+	enableOTPInSettings(t, env, secret)
+	cookie := env.loginWithOTP(t, testPassword, secret)
+
+	// 缺第二因子：拒绝。
+	rr := env.doWith(t, http.MethodPost, "/api/v1/profile/recovery/regenerate",
+		map[string]any{"current_password": testPassword}, cookie)
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("缺第二因子期望 401，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
+	}
+
+	// 带动态口令：生成 8 组新恢复码。
+	code, err := auth.TOTPCode(secret, time.Now())
+	if err != nil {
+		t.Fatalf("生成动态口令失败：%v", err)
+	}
+	rr = env.doWith(t, http.MethodPost, "/api/v1/profile/recovery/regenerate",
+		map[string]any{"current_password": testPassword, "code": code}, cookie)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("重新生成恢复码期望 200，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
+	}
+	var body struct {
+		RecoveryCodes []string `json:"recovery_codes"`
+	}
+	decodeJSONBody(t, rr, &body)
+	if len(body.RecoveryCodes) != 8 {
+		t.Fatalf("恢复码数量 = %d，期望 8", len(body.RecoveryCodes))
+	}
+}
+
+// loginChallengeID 走一次登录，取回待完成的 challenge ID。
+func loginChallengeID(t *testing.T, env *singleUserEnv) string {
+	t.Helper()
+	rr := env.doWith(t, http.MethodPost, "/api/v1/auth/login",
+		map[string]any{"password": testPassword}, "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("登录期望 200，实际 HTTP %d，响应体 %s", rr.Code, rr.Body.String())
+	}
+	var body struct {
+		NeedSecondFactor bool   `json:"need_second_factor"`
+		ChallengeID      string `json:"challenge_id"`
+	}
+	decodeJSONBody(t, rr, &body)
+	if !body.NeedSecondFactor || body.ChallengeID == "" {
+		t.Fatalf("期望返回 challenge_id，响应体 %s", rr.Body.String())
+	}
+	return body.ChallengeID
 }

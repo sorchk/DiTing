@@ -2,7 +2,10 @@
 //
 // 设计依据（设计文档 §5:172 CLI 清单、§7:518、§7:520）：
 //   - diting setup-token：打印 / 生成初始化令牌（bootstrap token），供首次 /setup 调用使用；
-//   - diting admin reset-password <username>：本机破窗，重置指定用户密码并撤销其会话与 challenge。
+//   - diting admin reset-password：本机破窗，重置系统账号密码并撤销其会话与 challenge。
+//
+// 单用户模式：系统只有一个账号，账号状态存在 system_settings 的 auth.* 键里，
+// 没有 users 表，也没有「重置他人密码」这回事。
 package main
 
 import (
@@ -14,8 +17,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/diting/diting/internal/audit"
@@ -27,9 +30,9 @@ import (
 
 // adminUsageText 是 admin 子命令的用法说明。
 const adminUsageText = `用法：
-  diting admin reset-password <用户名> [--allow-remote]
+  diting admin reset-password [--allow-remote]
 
-本机破窗：用新密码重置指定用户，并撤销其全部会话与未消费的 challenge。
+本机破窗：用新密码重置系统账号密码，并撤销其全部会话与未消费的 challenge。
 新密码通过环境变量 DITING_NEW_PASSWORD 提供；未提供时生成随机密码并打印一次。
 
 参数：
@@ -90,27 +93,23 @@ func splitArgs(args []string) (flagArgs, positional []string) {
 	return flagArgs, positional
 }
 
-// runAdminResetPassword 重置指定用户的密码（本机破窗，管理员把自己锁在门外时的兜底）。
+// runAdminResetPassword 重置系统账号的密码（本机破窗，把自己锁在门外时的兜底）。
 //
-// 行为（设计文档 §7:520）：
+// 单用户模式下系统只有一个账号，账号状态存在 system_settings 的 auth.* 键里。
+// 行为：
 //   - 生成新密码（未提供 DITING_NEW_PASSWORD 时随机生成并打印一次）；
-//   - 置 must_change_password = TRUE，用户首次登录后必须自行改密；
-//   - 撤销该用户全部会话与未消费的 challenge；
-//   - 写审计 user.password_reset_cli。
+//   - 置 auth.must_change_password = TRUE，下次登录后必须自行改密；
+//   - 撤销全部会话与未消费的 challenge；
+//   - 写审计 user.password_reset_cli（操作者记为 system）。
 func runAdminResetPassword(args []string) error {
 	fs := flag.NewFlagSet("admin reset-password", flag.ContinueOnError)
 	fs.Usage = func() { fmt.Fprint(fs.Output(), adminUsageText) }
 	allowRemote := fs.Bool("allow-remote", false, "允许写入非本机数据库（必须显式确认目标库）")
-	flagArgs, positional := splitArgs(args)
+	flagArgs, _ := splitArgs(args)
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
 
-	username := strings.TrimSpace(firstOrEmpty(positional))
-	if username == "" {
-		fmt.Print(adminUsageText)
-		return errors.New("缺少用户名参数")
-	}
 	dsn, err := config.DatabaseURL(os.Getenv)
 	if err != nil {
 		return fmt.Errorf("读取数据库连接串失败：%w", err)
@@ -131,10 +130,25 @@ func runAdminResetPassword(args []string) error {
 	}
 	defer pool.Close()
 
-	var userID uuid.UUID
-	err = pool.QueryRow(ctx, `SELECT id FROM users WHERE username = $1`, username).Scan(&userID)
+	encKey, err := config.OTPEncryptionKey(os.Getenv)
 	if err != nil {
-		return fmt.Errorf("查找用户 %q 失败：%w", username, err)
+		return fmt.Errorf("读取 OTP 加密密钥失败：%w", err)
+	}
+	svc := settings.New(pool, encKey)
+
+	hashValue, ok, err := svc.Get(ctx, settings.KeyAuthPasswordHash)
+	if err != nil {
+		return fmt.Errorf("读取系统账号状态失败：%w", err)
+	}
+	if !ok || strings.TrimSpace(fmt.Sprint(hashValue)) == "" {
+		return errors.New("系统尚未初始化（没有 auth.password_hash），请先调用 POST /api/v1/setup")
+	}
+	username, _, err := svc.GetString(ctx, settings.KeyAuthUsername)
+	if err != nil {
+		return fmt.Errorf("读取系统账号名失败：%w", err)
+	}
+	if strings.TrimSpace(username) == "" {
+		username = "DiTing"
 	}
 
 	newPassword := strings.TrimSpace(os.Getenv("DITING_NEW_PASSWORD"))
@@ -155,35 +169,42 @@ func runAdminResetPassword(args []string) error {
 		return fmt.Errorf("密码哈希失败：%w", err)
 	}
 
-	const q = `UPDATE users
-	              SET password_hash = $2,
-	                  must_change_password = TRUE,
-	                  failed_login_attempts = 0,
-	                  locked_until = NULL,
-	                  updated_at = NOW()
-	            WHERE id = $1`
-	if _, err := pool.Exec(ctx, q, userID, hash); err != nil {
+	// 账号状态改动要在同一次写里完成：密码哈希、强制改密标记、失败计数清零、解锁。
+	if err := svc.Set(ctx, settings.KeyAuthPasswordHash, hash, false); err != nil {
 		return fmt.Errorf("重置密码失败：%w", err)
+	}
+	if err := svc.Set(ctx, settings.KeyAuthMustChangePassword, true, false); err != nil {
+		return fmt.Errorf("置强制改密标记失败：%w", err)
+	}
+	if err := svc.Set(ctx, settings.KeyAuthFailedLoginAttempts, 0, false); err != nil {
+		return fmt.Errorf("清零失败计数失败：%w", err)
+	}
+	if err := svc.Set(ctx, settings.KeyAuthLockedUntil, "", false); err != nil {
+		return fmt.Errorf("清除锁定失败：%w", err)
+	}
+	if err := svc.Set(ctx, settings.KeyAuthPasswordUpdatedAt, time.Now().UTC().Format(time.RFC3339), false); err != nil {
+		return fmt.Errorf("记录改密时间失败：%w", err)
 	}
 
 	if _, err := pool.Exec(ctx,
-		`UPDATE sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL`, userID); err != nil {
+		`UPDATE sessions SET revoked_at = NOW() WHERE revoked_at IS NULL`); err != nil {
 		return fmt.Errorf("撤销会话失败：%w", err)
 	}
 	if _, err := pool.Exec(ctx,
-		`UPDATE auth_challenges SET consumed_at = NOW() WHERE user_id = $1 AND consumed_at IS NULL`, userID); err != nil {
+		`UPDATE auth_challenges SET consumed_at = NOW() WHERE consumed_at IS NULL`); err != nil {
 		return fmt.Errorf("撤销未消费的 challenge 失败：%w", err)
 	}
 
 	recorder := audit.New(pool)
 	if err := recorder.Write(ctx, audit.Event{
-		Action: audit.ActionUserPasswordResetCLI,
-		Detail: map[string]any{"username": username},
+		Username: "system",
+		Action:   audit.ActionUserPasswordResetCLI,
+		Detail:   map[string]any{"username": username},
 	}); err != nil {
 		return fmt.Errorf("写审计失败：%w", err)
 	}
 
-	fmt.Printf("已重置用户 %s 的密码，并撤销其全部会话与未消费的 challenge。\n", username)
+	fmt.Printf("已重置系统账号 %s 的密码，并撤销其全部会话与未消费的 challenge。\n", username)
 	if generated {
 		fmt.Printf("新密码（只显示这一次）：%s\n", newPassword)
 	}
@@ -279,14 +300,6 @@ func loadSetupToken(ctx context.Context, pool *pgxpool.Pool) (string, error) {
 	return token, nil
 }
 
-// firstOrEmpty 返回切片的第一项；切片为空时返回空串。
-func firstOrEmpty(items []string) string {
-	if len(items) == 0 {
-		return ""
-	}
-	return items[0]
-}
-
 // generateSetupToken 生成新的初始化令牌并存入系统设置表。
 //
 // 令牌以 secret 形式落库（AES-GCM 加密），明文只在返回值里出现一次。
@@ -300,7 +313,7 @@ func generateSetupToken(ctx context.Context, pool *pgxpool.Pool) (string, error)
 		return "", err
 	}
 	svc := settings.New(pool, encKey)
-	if err := svc.Set(ctx, settings.KeySetupToken, raw, true, nil); err != nil {
+	if err := svc.Set(ctx, settings.KeySetupToken, raw, true); err != nil {
 		return "", err
 	}
 	return raw, nil

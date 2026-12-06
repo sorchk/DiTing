@@ -341,9 +341,12 @@ func newEmbedder(ctx context.Context, cfg *config.Config, svc *settings.Service)
 	baseURL := effectiveSetting(ctx, svc, settings.KeyEmbeddingBaseURL, cfg.EmbeddingBaseURL)
 	model := effectiveSetting(ctx, svc, settings.KeyEmbeddingModel, cfg.EmbeddingModel)
 	apiKey := effectiveSetting(ctx, svc, settings.KeyEmbeddingAPIKey, cfg.EmbeddingAPIKey)
-	timeoutStr := effectiveSetting(ctx, svc, settings.KeyEmbeddingTimeout, cfg.EmbeddingTimeout.String())
 	dimStr := effectiveSetting(ctx, svc, settings.KeyEmbeddingDim, strconv.Itoa(cfg.EmbeddingDim))
 	proxyURL := effectiveSetting(ctx, svc, settings.KeyAIProxy, cfg.AIProxy)
+	timeout, err := svc.EffectiveDuration(ctx, settings.KeyEmbeddingTimeout, cfg.EmbeddingTimeout)
+	if err != nil || timeout <= 0 {
+		timeout = cfg.EmbeddingTimeout
+	}
 
 	if strings.TrimSpace(baseURL) == "" || strings.TrimSpace(model) == "" {
 		return nil
@@ -352,10 +355,6 @@ func newEmbedder(ctx context.Context, cfg *config.Config, svc *settings.Service)
 	dim, err := strconv.Atoi(strings.TrimSpace(dimStr))
 	if err != nil || dim <= 0 {
 		dim = cfg.EmbeddingDim
-	}
-	timeout, err := time.ParseDuration(strings.TrimSpace(timeoutStr))
-	if err != nil || timeout <= 0 {
-		timeout = cfg.EmbeddingTimeout
 	}
 
 	httpClient, err := settings.NewHTTPClient(strings.TrimSpace(proxyURL), timeout)
