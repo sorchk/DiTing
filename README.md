@@ -1,5 +1,9 @@
 # 谛听 DiTing
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Go](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go)](https://go.dev)
+[![Next.js](https://img.shields.io/badge/Next.js-15-000000?logo=next.js)](web)
+
 **本地漏洞情报站** —— 把多源漏洞数据收进你自己的 PostgreSQL，用结构化检索 + 语义检索查漏洞，并以外部 AI Agent 可用的方式开放给 MCP 客户端。
 
 谛听的原则是**纯本地闭环**：数据落在你自己的库里，检索不依赖任何外部服务，AI 增强是可选的加分项而不是前置条件。
@@ -217,4 +221,6 @@ docs/                  设计与计划文档、数据库升级脚本
 
 ## 许可
 
-内部项目，暂未指定开源许可。
+本项目采用 [MIT](LICENSE) 协议开源，Copyright © 2026 sorchk。
+
+在 MIT 协议下，你可以自由地使用、复制、修改、合并、发布、分发、再授权与销售本项目的副本，唯一的义务是在再分发时保留版权声明与许可声明。

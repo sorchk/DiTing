@@ -1,5 +1,24 @@
 # 变更日志
 
+### v0.7.1  2026-12-06
+
+谛听正式以 MIT 协议开源发布：仓库新增 LICENSE 文件，README 补充许可说明与许可证徽章，同步发布到 GitHub（sorchk/DiTing）。
+
+1. 添加了什么功能
+   - **MIT 开源许可**：新增根目录 `LICENSE` 文件（MIT License，Copyright © 2026 sorchk），明确使用、复制、修改、合并、发布、分发、再授权与销售的权利，以及保留版权声明的义务。
+   - **README 许可说明**：把原先「内部项目，暂未指定开源许可」改为 MIT 协议说明，顶部新增许可证 / Go / Next.js 徽章。
+   - **GitHub 仓库**：创建公开仓库 `sorchk/DiTing`，推送 `dev` 与 `master` 分支及版本标签。
+
+2. 修复了什么问题
+   - **CI 后端 lint 失败**：`go vet ./...` 报 `internal/web/web.go:23:12: pattern all:dist: no matching files found`——前端产物目录 `internal/web/dist/` 在仓库里是空的（`.gitignore` 把它整个排除，`.gitkeep` 也从未入库），`//go:embed all:dist` 在干净检出的仓库里匹配不到任何文件。现在把 `internal/web/dist/.gitkeep` 强制纳入版本管理，保证 embed 至少有一个匹配文件。
+   - **CI 前端任务失败**：`安装 Node` 步骤报 `Unable to locate executable file: pnpm`——`setup-node` 开了 `cache: pnpm` 时要执行 `pnpm store path` 定位缓存目录，而 pnpm 是在它之后才通过 corepack 安装的。改为用 `pnpm/action-setup` 在 `setup-node` 之前装好 pnpm。
+   - **CI 单元测试失败**：`TestRunSetupToken_RemoteRefused` 依赖「测试库部署在远程主机」这一环境事实——开发机的测试库在内网远程实例（127.0.0.1）上，而 CI 的测试库在 127.0.0.1，远程库守卫因此不触发，命令成功返回，测试反而判定失败。现在把连接串显式换成远程主机名（守卫在建立连接之前判定目标是否本机），测试不再依赖部署拓扑。
+
+3. 修改或优化了那些东西
+   - **版本号**：服务对外版本号由 `0.7.0` 升级到 `0.7.1`（`cmd/diting/serve.go` 的 `appVersion`），并打上 `v0.7.1` 标签。
+   - **CI**：GitHub Actions 的触发分支为 `main` / `master`，推送后会在 `master` 上自动跑后端（gofmt + go vet + 单元测试 + 构建）与前端（Radix 检查 + ESLint + 类型检查 + 静态导出构建）两条主线。
+   - **.gitignore**：补充根目录 `/diting`（`go build` 直接产出的二进制），避免误提交。
+
 ### v0.7.0  2026-12-06
 
 AVD（阿里云漏洞库）从「只抓首页 30 条」升级成真正的分页抓取：翻完 NVD 列表（43.8 万条）与非 NVD 列表（9.2 万条），条目上的 CVE 编号会被提取出来并按 CVE 归一合并，检索结果里可以直接从 CVE 钻到 AVD 详情、再从 AVD 钻回 CVE。

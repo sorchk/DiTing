@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -143,9 +144,16 @@ func TestRunSetupToken_EnvTokenWins(t *testing.T) {
 func TestRunSetupToken_RemoteRefused(t *testing.T) {
 	setupCLIEnv(t)
 
+	// 用远程主机名的连接串触发守卫：守卫在建立连接之前判定目标是否本机，
+	// 因此不依赖测试库实际部署在哪台机器上（开发机是内网远程库，CI 是 127.0.0.1）。
+	t.Setenv("DATABASE_URL", "postgres://diting@db.example.com:5432/diting_test")
 	t.Setenv("SETUP_TOKEN", "")
-	if err := runSetupToken([]string{"--generate"}); err == nil {
+	err := runSetupToken([]string{"--generate"})
+	if err == nil {
 		t.Fatal("远程库未加 --allow-remote 时应拒绝")
+	}
+	if !strings.Contains(err.Error(), "--allow-remote") {
+		t.Fatalf("错误信息应提示 --allow-remote，实际：%v", err)
 	}
 }
 

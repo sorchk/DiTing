@@ -103,15 +103,19 @@ jobs:
       - name: 检出代码
         uses: actions/checkout@v4
 
+      # pnpm 必须先于 setup-node 安装：setup-node 开 cache: pnpm 时要调用
+      # `pnpm store path` 定位缓存目录，此时 PATH 上还没有 pnpm 会直接失败。
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.24.0
+
       - name: 安装 Node
         uses: actions/setup-node@v4
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
-
-      - name: 安装 pnpm
-        run: corepack enable && corepack prepare pnpm@11.24.0 --activate
 
       - name: 安装依赖
         run: pnpm install --frozen-lockfile
