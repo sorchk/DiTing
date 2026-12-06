@@ -421,8 +421,8 @@ func TestEndToEnd_MCPLegacyHandshake(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &listResp); err != nil {
 		t.Fatalf("解析 tools/list 响应失败：%v", err)
 	}
-	if len(listResp.Result.Tools) != 2 {
-		t.Fatalf("工具数 = %d，期望 2", len(listResp.Result.Tools))
+	if len(listResp.Result.Tools) != 1 {
+		t.Fatalf("工具数 = %d，期望 1", len(listResp.Result.Tools))
 	}
 
 	// 4) tools/call：命中同一条漏洞。

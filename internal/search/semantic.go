@@ -139,6 +139,68 @@ func (s *Service) semanticSearch(ctx context.Context, q Query) ([]semanticCandid
 	return out, nil
 }
 
+// semanticSearchInPool 在给定的漏洞 ID 集合内做向量余弦召回。
+//
+// 高精度管线（precision.go）先圈死「产品硬范围」，再在范围内做向量召回：
+// 语义只用于**范围内**的排序，不用于扩大范围。
+//
+// 候选集小（≤500）时直接扫向量列即可，不必走 HNSW 索引。
+func (s *Service) semanticSearchInPool(ctx context.Context, ids []string, text string, k int) ([]semanticCandidate, error) {
+	if s.embedder == nil {
+		return nil, errEmbeddingNotConfigured
+	}
+	text = strings.TrimSpace(text)
+	if text == "" || len(ids) == 0 {
+		return nil, errEmbeddingNotConfigured
+	}
+	if k <= 0 {
+		k = semanticTopK
+	}
+
+	vecs, err := s.embedder.Embed(ctx, []string{text})
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || isTimeoutErr(err) {
+			return nil, errEmbeddingTimeout
+		}
+		return nil, fmt.Errorf("%w: %v", errEmbeddingUnavailable, err)
+	}
+	if len(vecs) != 1 || len(vecs[0]) == 0 {
+		return nil, errEmbeddingUnavailable
+	}
+	vec := vecs[0]
+	if len(vec) != s.embedder.Dim() {
+		return nil, fmt.Errorf("%w: 维度不符（期望 %d，实际 %d）",
+			errEmbeddingUnavailable, s.embedder.Dim(), len(vec))
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT v.id::text, v.embedding <=> $1::vector AS distance
+		  FROM vulnerabilities v
+		 WHERE v.embedding IS NOT NULL
+		   AND v.status = 'active'
+		   AND v.id = ANY($2::text[]::uuid[])
+		 ORDER BY v.embedding <=> $1::vector
+		 LIMIT $3`, FormatVectorLiteral(vec), ids, k)
+	if err != nil {
+		return nil, fmt.Errorf("%w: 语义召回查询失败: %v", errEmbeddingUnavailable, err)
+	}
+	defer rows.Close()
+
+	out := make([]semanticCandidate, 0, k)
+	for rows.Next() {
+		var c semanticCandidate
+		if err := rows.Scan(&c.vulnID, &c.distance); err != nil {
+			return nil, fmt.Errorf("%w: 读取语义召回结果失败: %v", errEmbeddingUnavailable, err)
+		}
+		c.similarity = 1 - c.distance
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%w: 读取语义召回结果失败: %v", errEmbeddingUnavailable, err)
+	}
+	return out, nil
+}
+
 // semanticQueryText 构造送去向量化的查询文本。
 //
 // 口径（§11）：software_name + version；没有软件名时退回 keyword。

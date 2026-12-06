@@ -141,7 +141,7 @@ func TestServeHTTP_NameMismatchOnToolsCall(t *testing.T) {
 	}
 
 	// Mcp-Name 与 body 不一致。
-	rec = do(t, h, http.MethodPost, MethodToolsCall, ToolGetVulnerability, body, nil)
+	rec = do(t, h, http.MethodPost, MethodToolsCall, "not_a_tool", body, nil)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("期望 400，实际 %d", rec.Code)
 	}

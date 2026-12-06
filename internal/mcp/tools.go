@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,29 +10,34 @@ import (
 )
 
 // 工具名。
-const (
-	ToolSearchVulnerabilities = "search_vulnerabilities"
-	ToolGetVulnerability      = "get_vulnerability"
-)
+//
+// MCP 侧只保留一个工具：按软件名/版本/关键词检索漏洞。
+// 详情随检索结果一并返回，不再单设「取详情」工具。
+const ToolSearchVulnerabilities = "search_vulnerabilities"
 
 // searchInputSchema 是 search_vulnerabilities 的入参 schema（JSON Schema 2020-12）。
+//
+// 三个参数对应「软件名、版本、其他」：
+//   - software_name：软件名，决定检索范围（范围外不做近似兜底）；
+//   - version：版本，决定版本命中档位；
+//   - keyword：其他（一段相关文字），既做排序信号也做语义/重排语境。
 var searchInputSchema = map[string]any{
 	"type":                 "object",
 	"additionalProperties": false,
 	"properties": map[string]any{
-		"software_name":     map[string]any{"type": "string"},
-		"version":           map[string]any{"type": "string"},
-		"keyword":           map[string]any{"type": "string"},
-		"id":                map[string]any{"type": "string"},
-		"source":            map[string]any{"type": "string"},
-		"sort":              map[string]any{"type": "string", "enum": []string{"cvss", "published_desc", "published_asc", "type"}},
-		"page":              map[string]any{"type": "integer", "minimum": 1},
-		"page_size":         map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
-		"include_withdrawn": map[string]any{"type": "boolean"},
-		"enable_semantic":   map[string]any{"type": "boolean"},
-		"enable_rerank":     map[string]any{"type": "boolean"},
+		"software_name": map[string]any{
+			"type":        "string",
+			"description": "软件名称（必填优先）。用于确定检索范围：软件未收录时返回空结果。",
+		},
+		"version": map[string]any{
+			"type":        "string",
+			"description": "软件版本号。给出后只返回与该版本相关的漏洞，版本命中档位见 version_match。",
+		},
+		"keyword": map[string]any{
+			"type":        "string",
+			"description": "其他相关文字：漏洞现象、软件描述、漏洞描述等。用于结果排序与语义匹配。",
+		},
 	},
-	// 允许一个条件都不给：不填时返回最近更新的漏洞。
 }
 
 // sourceRefsSchema 是"来源明细"字段的 schema：来源名 + 源内编号。
@@ -49,6 +55,19 @@ var sourceRefsSchema = map[string]any{
 	},
 }
 
+// pocSchema 是 PoC 信号的 schema。
+var pocSchema = map[string]any{
+	"type": "object",
+	"properties": map[string]any{
+		"available":  map[string]any{"type": "boolean"},
+		"confidence": map[string]any{"type": "string", "enum": []string{"source", "heuristic", "none"}},
+		"evidence":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+		"urls":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+		"summary":    map[string]any{"type": "string"},
+	},
+	"required": []string{"available", "confidence", "evidence", "urls", "summary"},
+}
+
 // searchOutputSchema 是 search_vulnerabilities 的出参 schema。
 var searchOutputSchema = map[string]any{
 	"type": "object",
@@ -61,76 +80,88 @@ var searchOutputSchema = map[string]any{
 					"primary_id":    map[string]any{"type": "string"},
 					"title":         map[string]any{"type": "string"},
 					"severity":      map[string]any{"type": "string"},
+					"cvss_v3_score": map[string]any{"type": "number"},
+					"published_at":  map[string]any{"type": "string"},
 					"status":        map[string]any{"type": "string"},
-					"version_match": map[string]any{"type": "string"},
+					"version_match": map[string]any{"type": "string", "enum": []string{"exact", "range", "unknown"}},
+					"scope":         map[string]any{"type": "string", "enum": []string{"in_scope", "out_of_scope_supplement"}},
+					"matched_by":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"source_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"sources":       sourceRefsSchema,
 					"ref_urls":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"description":   map[string]any{"type": "string"},
+					"poc":           pocSchema,
 				},
-				"required": []string{"primary_id", "title", "severity", "status", "version_match", "source_ids"},
+				"required": []string{"primary_id", "title", "severity", "status", "version_match", "scope", "matched_by", "source_ids", "poc"},
 			},
 		},
 		"total":              map[string]any{"type": "integer"},
-		"page":               map[string]any{"type": "integer"},
-		"page_size":          map[string]any{"type": "integer"},
+		"returned":           map[string]any{"type": "integer"},
+		"reason":             map[string]any{"type": "string"},
+		"message":            map[string]any{"type": "string"},
+		"pool_truncated":     map[string]any{"type": "boolean"},
+		"scope_supplemented": map[string]any{"type": "boolean"},
+		"product_match":      map[string]any{"type": "string"},
 		"enhancement_status": map[string]any{"type": "string"},
 		"degraded":           map[string]any{"type": "boolean"},
 		"degraded_reason":    map[string]any{"type": "string"},
 	},
-	"required": []string{"items", "total", "page", "page_size", "enhancement_status", "degraded", "degraded_reason"},
+	"required": []string{"items", "total", "returned", "reason", "message"},
 }
 
-// getInputSchema 是 get_vulnerability 的入参 schema。
-var getInputSchema = map[string]any{
-	"type":                 "object",
-	"additionalProperties": false,
-	"required":             []string{"id"},
-	"properties": map[string]any{
-		"id": map[string]any{"type": "string"},
-	},
+// ToolDefinition 是工具的对外描述。
+//
+// 协议层（tools/list）用 map 形态返回，这里给出结构化形态：
+// 管理界面要按工具逐个渲染参数表单，需要稳定的字段名而不是靠约定 key 去猜。
+type ToolDefinition struct {
+	// Name 是工具名（tools/call 用它选中工具）。
+	Name string `json:"name"`
+	// Title 是工具的中文标题。
+	Title string `json:"title"`
+	// Description 是工具说明。
+	Description string `json:"description"`
+	// InputSchema 是入参 schema（JSON Schema 2020-12）。
+	InputSchema map[string]any `json:"inputSchema"`
+	// OutputSchema 是出参 schema。
+	OutputSchema map[string]any `json:"outputSchema"`
+	// ReadOnly 表示工具只读（对应协议的 annotations.readOnlyHint）。
+	ReadOnly bool `json:"readOnly"`
 }
 
-// getOutputSchema 是 get_vulnerability 的出参 schema。
-var getOutputSchema = map[string]any{
-	"type": "object",
-	"properties": map[string]any{
-		"primary_id":    map[string]any{"type": "string"},
-		"title":         map[string]any{"type": "string"},
-		"severity":      map[string]any{"type": "string"},
-		"status":        map[string]any{"type": "string"},
-		"version_match": map[string]any{"type": "string"},
-		"source_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-		"sources":       sourceRefsSchema,
-		"ref_urls":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-		"description":   map[string]any{"type": "string"},
-	},
-	"required": []string{"primary_id", "title", "severity", "status", "version_match", "source_ids"},
-}
-
-// toolDefinitions 返回工具清单（顺序固定，便于断言）。
-func toolDefinitions() []any {
-	return []any{
-		map[string]any{
-			"name":         ToolSearchVulnerabilities,
-			"title":        "检索漏洞",
-			"description":  "按软件名、版本、关键词、漏洞 ID 或数据来源检索本地漏洞库；不填条件时返回最近更新的漏洞。",
-			"inputSchema":  searchInputSchema,
-			"outputSchema": searchOutputSchema,
-			"annotations": map[string]any{
-				"readOnlyHint": true,
-			},
-		},
-		map[string]any{
-			"name":         ToolGetVulnerability,
-			"title":        "获取漏洞详情",
-			"description":  "按主键获取单条漏洞详情。",
-			"inputSchema":  getInputSchema,
-			"outputSchema": getOutputSchema,
-			"annotations": map[string]any{
-				"readOnlyHint": true,
-			},
+// ToolDefinitions 返回工具清单（顺序固定，便于断言）。
+//
+// 这是工具定义的唯一来源：协议响应（tools/list）与管理界面的工具清单
+// 都从这里生成，避免两处各写一份、改一处漏一处。
+func ToolDefinitions() []ToolDefinition {
+	return []ToolDefinition{
+		{
+			Name:         ToolSearchVulnerabilities,
+			Title:        "检索漏洞",
+			Description:  "按软件名、版本与其他相关文字检索本地漏洞库：先按软件名确定受影响范围，再按版本判定、关键词与向量语义排序，返回最匹配的若干条（最多 20 条）。没有符合条件的漏洞时返回空结果并说明原因。",
+			InputSchema:  searchInputSchema,
+			OutputSchema: searchOutputSchema,
+			ReadOnly:     true,
 		},
 	}
+}
+
+// toolDefinitions 返回工具清单（协议格式，顺序固定，便于断言）。
+func toolDefinitions() []any {
+	defs := ToolDefinitions()
+	out := make([]any, 0, len(defs))
+	for _, d := range defs {
+		out = append(out, map[string]any{
+			"name":         d.Name,
+			"title":        d.Title,
+			"description":  d.Description,
+			"inputSchema":  d.InputSchema,
+			"outputSchema": d.OutputSchema,
+			"annotations": map[string]any{
+				"readOnlyHint": d.ReadOnly,
+			},
+		})
+	}
+	return out
 }
 
 // toolCallParams 解析 tools/call 的参数。
@@ -154,10 +185,21 @@ func toolCallParams(params json.RawMessage) (string, map[string]any, error) {
 	return p.Name, p.Arguments, nil
 }
 
-// searchQueryFromArgs 把工具入参转换成检索参数。
-func searchQueryFromArgs(args map[string]any) (search.Query, error) {
-	q := search.Query{}
+// precisionQueryFromArgs 把工具入参转换成高精度检索参数。
+//
+// 只接受三个参数：软件名、版本、其他（keyword）。
+func precisionQueryFromArgs(args map[string]any) (search.PrecisionQuery, error) {
+	q := search.PrecisionQuery{}
 	var err error
+	// 入参是封闭集合（schema 里 additionalProperties=false）：
+	// 传了不认识的参数直接报错，避免调用方以为参数生效了。
+	for name := range args {
+		switch name {
+		case "software_name", "version", "keyword":
+		default:
+			return q, fmt.Errorf("未知参数 %q，可用参数为 software_name、version、keyword", name)
+		}
+	}
 	if q.SoftwareName, err = optString(args, "software_name"); err != nil {
 		return q, err
 	}
@@ -167,31 +209,43 @@ func searchQueryFromArgs(args map[string]any) (search.Query, error) {
 	if q.Keyword, err = optString(args, "keyword"); err != nil {
 		return q, err
 	}
-	if q.ID, err = optString(args, "id"); err != nil {
-		return q, err
-	}
-	if q.Source, err = optString(args, "source"); err != nil {
-		return q, err
-	}
-	if q.Sort, err = optString(args, "sort"); err != nil {
-		return q, err
-	}
-	if q.Page, err = optInt(args, "page"); err != nil {
-		return q, err
-	}
-	if q.PageSize, err = optInt(args, "page_size"); err != nil {
-		return q, err
-	}
-	if q.IncludeWithdrawn, err = optBool(args, "include_withdrawn"); err != nil {
-		return q, err
-	}
-	if q.EnableSemantic, err = optBool(args, "enable_semantic"); err != nil {
-		return q, err
-	}
-	if q.EnableRerank, err = optBool(args, "enable_rerank"); err != nil {
-		return q, err
-	}
 	return q, nil
+}
+
+// searchPayload 是 search_vulnerabilities 返回给客户端的结构化结果。
+type searchPayload struct {
+	Items             []search.PrecisionItem `json:"items"`
+	Total             int64                  `json:"total"`
+	Returned          int                    `json:"returned"`
+	Reason            string                 `json:"reason"`
+	Message           string                 `json:"message"`
+	PoolTruncated     bool                   `json:"pool_truncated"`
+	ScopeSupplemented bool                   `json:"scope_supplemented"`
+	ProductMatch      string                 `json:"product_match"`
+	EnhancementStatus string                 `json:"enhancement_status"`
+	Degraded          bool                   `json:"degraded"`
+	DegradedReason    string                 `json:"degraded_reason"`
+}
+
+// newSearchPayload 把检索结果转成对外载荷。
+func newSearchPayload(res search.PrecisionResult) searchPayload {
+	items := res.Items
+	if items == nil {
+		items = []search.PrecisionItem{}
+	}
+	return searchPayload{
+		Items:             items,
+		Total:             res.Total,
+		Returned:          res.Returned,
+		Reason:            res.Reason,
+		Message:           res.Message,
+		PoolTruncated:     res.PoolTruncated,
+		ScopeSupplemented: res.ScopeSupplemented,
+		ProductMatch:      res.ProductMatch,
+		EnhancementStatus: res.EnhancementStatus,
+		Degraded:          res.Degraded,
+		DegradedReason:    res.DegradedReason,
+	}
 }
 
 // optString 读取可选字符串参数。
@@ -223,27 +277,57 @@ func optInt(args map[string]any, key string) (int, error) {
 	}
 }
 
-// optBool 读取可选布尔参数。
-func optBool(args map[string]any, key string) (bool, error) {
-	v, ok := args[key]
-	if !ok || v == nil {
-		return false, nil
-	}
-	b, ok := v.(bool)
-	if !ok {
-		return false, fmt.Errorf("参数 %s 必须是布尔值", key)
-	}
-	return b, nil
+// ToolCallResult 是一次工具调用的结果。
+//
+// 与协议信封（content / structuredContent）对应，但不带协议外壳：
+// 管理界面用它显示「自测」结果。
+type ToolCallResult struct {
+	// Text 是文本内容（协议里 content[].text 的内容）。
+	Text string
+	// Structured 是结构化结果（协议里 structuredContent 的内容）。
+	Structured any
+	// IsError 表示工具级失败（查不到漏洞这类），不是协议错误。
+	IsError bool
+	// Enhancement 是本次调用的增强状态（可能为 nil）。
+	Enhancement *EnhancementState
 }
 
-// stringArg 读取必填字符串参数。
-func stringArg(args map[string]any, key string) (string, error) {
-	s, err := optString(args, key)
-	if err != nil {
-		return "", err
+// CallTool 执行一次工具调用。
+//
+// 与协议路径（tools/call）共用同一套执行逻辑，但不要求 JSON-RPC 信封：
+// 管理界面的「工具自测」直接用它，避免为了试调而伪造协议版本与 _meta。
+//
+// 返回的 *RPCError 非 nil 表示协议级错误（未知工具、参数不合法、服务内部错误）；
+// 工具级失败（例如查不到漏洞）不算错误，由 ToolCallResult.IsError 表达。
+func CallTool(ctx context.Context, name string, args map[string]any, deps Deps) (ToolCallResult, *RPCError) {
+	if args == nil {
+		args = map[string]any{}
 	}
-	if s == "" {
-		return "", fmt.Errorf("缺少必填参数 %s", key)
+
+	res, rpcErr := executeTool(ctx, name, args, deps)
+	if rpcErr != nil {
+		return ToolCallResult{}, rpcErr
 	}
-	return s, nil
+
+	out := ToolCallResult{
+		IsError:     res.IsError,
+		Structured:  res.Payload,
+		Enhancement: res.Enhancement,
+	}
+	out.Text = res.Text
+	if out.Text == "" {
+		if res.Payload != nil {
+			raw, err := json.Marshal(res.Payload)
+			if err != nil {
+				return ToolCallResult{}, &RPCError{
+					Code:    CodeInternal,
+					Message: fmt.Sprintf("序列化结果失败：%v", err),
+				}
+			}
+			out.Text = string(raw)
+		} else {
+			out.Text = "（无内容）"
+		}
+	}
+	return out, nil
 }

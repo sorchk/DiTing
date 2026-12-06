@@ -669,6 +669,15 @@ func (s *Service) resolveProductScope(ctx context.Context, softwareName, queryVe
 	if err != nil {
 		return nil, err
 	}
+	return s.scopeFromCandidates(ctx, vendors, products, queryVersion)
+}
+
+// scopeFromCandidates 对候选产品做版本判定，产出漏洞集合范围。
+//
+// 它与候选产品的查法解耦，好让高精度管线（precision.go）在三级产品解析
+// 之后复用同一套版本判定口径。
+func (s *Service) scopeFromCandidates(ctx context.Context, vendors, products []string, queryVersion string) (*productScope, error) {
+	scope := &productScope{}
 	scope.filter = true
 	scope.vendors = vendors
 	scope.products = products

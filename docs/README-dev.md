@@ -102,12 +102,15 @@ cd .worktrees/taskN
    M1 阶段还没有管理界面，管理界面的令牌创建随前端一起提供。
 2. Inspector 里把 Authorization 头设为 `Bearer <令牌>`。
 3. 调用 `server/discover`，应返回 `supportedVersions: ["2026-07-28"]` 与 `io.modelcontextprotocol/serverInfo`。
-4. 调用 `tools/list`，应看到 `search_vulnerabilities` 与 `get_vulnerability`，各带 `inputSchema` / `outputSchema`。
+4. 调用 `tools/list`，应看到 `search_vulnerabilities`（唯一的工具），它带 `inputSchema`（`software_name` / `version` / `keyword` 三个参数）与 `outputSchema`。
 5. 调用 `tools/call`，结果里 `_meta` 应包含：
    - `com.diting/enhancement-status`（M1 恒为 `none`）
    - `com.diting/degraded`（恒为 `false`）
    - `com.diting/degraded-reason`
    - `com.diting/transport`（`streamable_http/2026-07-28`）
+   - `com.diting/reason`（检索结论分类：`ok` / `no_match_for_product` / `version_not_affected` / `product_unresolved` / `ambiguous_product`）
+   - `com.diting/pool-truncated`（候选池是否被截断）
+   - `com.diting/product-match`（产品命中级别：`alias` / `product` / `trigram`）
 
 ### 协议注意事项
 

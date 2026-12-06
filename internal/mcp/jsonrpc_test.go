@@ -105,8 +105,8 @@ func TestHandleJSONRPC_ToolsList(t *testing.T) {
 	}
 	result := resp.Result.(map[string]any)
 	tools, ok := result["tools"].([]any)
-	if !ok || len(tools) != 2 {
-		t.Fatalf("工具数量 = %v，期望 2", result["tools"])
+	if !ok || len(tools) != 1 {
+		t.Fatalf("工具数量 = %v，期望 1", result["tools"])
 	}
 	names := map[string]bool{}
 	for _, item := range tools {
@@ -124,7 +124,7 @@ func TestHandleJSONRPC_ToolsList(t *testing.T) {
 			t.Errorf("工具 %s 缺少 outputSchema", name)
 		}
 	}
-	for _, want := range []string{ToolSearchVulnerabilities, ToolGetVulnerability} {
+	for _, want := range []string{ToolSearchVulnerabilities} {
 		if !names[want] {
 			t.Errorf("工具清单缺少 %s", want)
 		}

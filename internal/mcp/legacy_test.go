@@ -173,8 +173,8 @@ func TestServeHTTP_LegacyToolsList(t *testing.T) {
 	if !ok {
 		t.Fatalf("tools 不是数组：%v", result["tools"])
 	}
-	if len(tools) != 2 {
-		t.Errorf("工具数 = %d，期望 2", len(tools))
+	if len(tools) != 1 {
+		t.Errorf("工具数 = %d，期望 1", len(tools))
 	}
 	if _, exists := result["resultType"]; exists {
 		t.Errorf("旧版响应不应包含 resultType")
@@ -231,30 +231,34 @@ func TestServeHTTP_LegacyToolsCall(t *testing.T) {
 	}
 }
 
-// TestServeHTTP_LegacyToolsCallNotFound 验证工具级失败用 isError 而不是协议错误。
-func TestServeHTTP_LegacyToolsCallNotFound(t *testing.T) {
+// TestServeHTTP_LegacyToolsCallNoMatch 验证旧版下"查不到漏洞"是正常结果：
+// 返回空结果并说明原因，而不是协议错误或工具错误。
+func TestServeHTTP_LegacyToolsCallNoMatch(t *testing.T) {
 	deps := newSearchDeps(t)
 	h := NewHandler(deps)
 	sid := initializeLegacy(t, h)
 
 	rec := legacyDo(t, h, legacyBody(t, MethodToolsCall, map[string]any{
-		"name":      ToolGetVulnerability,
-		"arguments": map[string]any{"id": "CVE-1999-9999"},
+		"name":      ToolSearchVulnerabilities,
+		"arguments": map[string]any{"software_name": "不存在的软件xyz"},
 	}), map[string]string{HeaderSessionID: sid})
 	if rec.Code != http.StatusOK {
-		t.Fatalf("期望 200（工具错误不是协议错误），实际 %d：%s", rec.Code, rec.Body.String())
+		t.Fatalf("期望 200，实际 %d：%s", rec.Code, rec.Body.String())
 	}
 	result := legacyResult(t, rec)
-	if result["isError"] != true {
-		t.Errorf("isError = %v，期望 true", result["isError"])
+	if result["isError"] == true {
+		t.Errorf("查不到漏洞不应是工具错误：%v", result)
 	}
-	content, _ := result["content"].([]any)
-	if len(content) == 0 {
-		t.Fatalf("content 为空")
+	structured, ok := result["structuredContent"].(map[string]any)
+	if !ok {
+		t.Fatalf("structuredContent 不是对象：%v", result["structuredContent"])
 	}
-	first, _ := content[0].(map[string]any)
-	if text, _ := first["text"].(string); !strings.Contains(text, "未找到漏洞") {
-		t.Errorf("文本内容 = %v，期望提示未找到", first["text"])
+	items, _ := structured["items"].([]any)
+	if len(items) != 0 {
+		t.Errorf("条目数 = %d，期望 0", len(items))
+	}
+	if reason, _ := structured["reason"].(string); reason == "" {
+		t.Error("无命中时应给出结论分类")
 	}
 }
 
@@ -368,8 +372,8 @@ func TestServeHTTP_LegacyVersionHeaderStaysLegacy(t *testing.T) {
 		t.Fatalf("期望 200，实际 %d：%s", rec.Code, rec.Body.String())
 	}
 	tools, ok := legacyResult(t, rec)["tools"].([]any)
-	if !ok || len(tools) != 2 {
-		t.Fatalf("工具清单 = %v，期望 2 个", legacyResult(t, rec)["tools"])
+	if !ok || len(tools) != 1 {
+		t.Fatalf("工具清单 = %v，期望 1 个", legacyResult(t, rec)["tools"])
 	}
 }
 

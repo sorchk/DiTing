@@ -148,7 +148,31 @@ make build
 
 ## 漏洞检索
 
-`POST /api/v1/vulnerabilities/search`（前端 `/search`，MCP 工具 `search_vulnerabilities`）的检索条件：
+### MCP 工具 `search_vulnerabilities`
+
+MCP 只对外提供**一个**检索工具，参数只有三个：
+
+| 参数 | 说明 |
+| --- | --- |
+| `software_name` | 软件名称（必填优先）。用于确定检索范围：软件未被收录时返回空结果并说明原因，不做全库近似兜底 |
+| `version` | 软件版本号。给出后只返回与该版本相关的漏洞，命中档位见结果里的 `version_match`（`exact` / `range` / `unknown`） |
+| `keyword` | 其他相关文字：漏洞现象、软件描述、漏洞描述等。用于结果排序与语义匹配 |
+
+- **检索规则**：先按软件名确定受影响范围（别名 → 产品名 → 库内模糊名），再按版本判定，
+  然后在范围内做多路召回（产品 / 关键词 / 向量语义）并用 RRF 融合，最后用重排模型精排，
+  按「重排分 → 融合分 → 关键词覆盖 → 版本档位 → CVSS → 发布时间」排序，**最多返回 20 条**。
+- **没有符合条件的漏洞时返回空结果**（`items` 为空数组），并在 `reason` 里说明结论分类
+  （`ok` / `no_match_for_product` / `version_not_affected` / `product_unresolved` / `ambiguous_product`），
+  这属于正常结果而不是错误。
+- **PoC 字段**：每条结果都带 `poc` 对象（`available` / `confidence` / `evidence` / `urls` / `summary`），
+  在检索层从各来源的原始记录派生（源官方标记优先，其次引用链接特征）。库内基本没有 PoC 正文，
+  `summary` 多数为空——宁可空着也不编。PoC 默认不参与排序，只有当 `keyword` 表达可利用意图
+  （PoC / exploit / 可利用 / 利用链 / 复现 等）时才作为提升信号。
+- **不再提供 `get_vulnerability` 工具**：漏洞详情随检索结果一起返回，需要按编号精确查询时走 REST 检索接口的 `id` 参数。
+
+### REST 检索接口
+
+`POST /api/v1/vulnerabilities/search`（前端 `/search`）的检索条件：
 
 | 参数 | 说明 |
 | --- | --- |
@@ -162,7 +186,7 @@ make build
 | `include_withdrawn` | 为真时同时返回 `withdrawn` / `rejected` 记录（默认只返回 `active`） |
 
 - **不填任何条件是合法请求**：返回最近更新的漏洞（默认按发布时间倒序）。多源归一后 NVD 等来源的历史记录会被合并为重复条目（状态 `rejected`），因此按这些来源检索默认看不到内容，需勾选「已撤回漏洞」。
-- **默认排序**为发布时间倒序，REST / MCP / 界面三处口径一致。
+- **默认排序**为发布时间倒序，REST 与界面两处口径一致（MCP 工具走上面那套高精度检索规则）。
 - **结果带钻取信息**：每条结果的 `sources` 给出各来源的编号明细（来源名 + 源内编号），`ref_urls` 给出各来源给出的详情页地址。检索页把编号渲染成链接——点 AVD 编号跳阿里云漏洞库详情，点 CVE 编号跳 CVE 官方记录，同一条漏洞的多个来源可以互相跳转。
 
 ## 持续集成

@@ -196,7 +196,7 @@ func discoverResponse(id json.RawMessage, deps Deps) *Response {
 			// SEP-2549：可缓存结果必须带 ttlMs 与 cacheScope。
 			"ttlMs":      ResultTTLMs,
 			"cacheScope": ResultCacheScope,
-			"_meta":      mergeMetaEnhancement(map[string]any{}, deps, nil),
+			"_meta":      mergeMetaEnhancement(map[string]any{}, deps, nil, nil),
 		},
 	}
 }
@@ -214,7 +214,7 @@ func toolsListResponse(id json.RawMessage, deps Deps) *Response {
 			// 表现为「一个工具都没注册」。
 			"ttlMs":      ResultTTLMs,
 			"cacheScope": ResultCacheScope,
-			"_meta":      mergeMetaEnhancement(map[string]any{}, deps, nil),
+			"_meta":      mergeMetaEnhancement(map[string]any{}, deps, nil, nil),
 		},
 	}
 }
@@ -235,6 +235,11 @@ type toolResult struct {
 	//
 	// 为 nil 时按「未生效增强」上报，与 M1 行为一致。
 	Enhancement *EnhancementState
+	// Meta 是本次调用特有的元数据（回填 _meta）。
+	//
+	// 与增强状态分开：增强状态描述「检索能力是否生效」，
+	// 这里描述「这一次查得怎么样」（结论分类、池是否截断、产品命中级别）。
+	Meta map[string]any
 }
 
 // EnhancementState 是一次工具调用后的增强状态（§8.3 的 _meta 三个键）。
@@ -252,43 +257,30 @@ type EnhancementState struct {
 func executeTool(ctx context.Context, name string, args map[string]any, deps Deps) (toolResult, *RPCError) {
 	switch name {
 	case ToolSearchVulnerabilities:
-		q, err := searchQueryFromArgs(args)
+		q, err := precisionQueryFromArgs(args)
 		if err != nil {
 			return toolResult{}, &RPCError{Code: CodeInvalidParams, Message: err.Error()}
 		}
 		if deps.Search == nil {
 			return toolResult{}, &RPCError{Code: CodeInternal, Message: "检索服务不可用"}
 		}
-		res, err := deps.Search.Search(ctx, q)
+		res, err := deps.Search.SearchPrecision(ctx, q)
 		if err != nil {
 			return toolResult{}, &RPCError{Code: CodeInternal, Message: fmt.Sprintf("检索失败：%v", err)}
 		}
 		return toolResult{
-			Payload: res,
+			Payload: newSearchPayload(res),
+			Meta: map[string]any{
+				MetaReason:        res.Reason,
+				MetaPoolTruncated: res.PoolTruncated,
+				MetaProductMatch:  res.ProductMatch,
+			},
 			Enhancement: &EnhancementState{
 				Status:   res.EnhancementStatus,
 				Degraded: res.Degraded,
 				Reason:   res.DegradedReason,
 			},
 		}, nil
-
-	case ToolGetVulnerability:
-		id, err := stringArg(args, "id")
-		if err != nil {
-			return toolResult{}, &RPCError{Code: CodeInvalidParams, Message: err.Error()}
-		}
-		if deps.Search == nil {
-			return toolResult{}, &RPCError{Code: CodeInternal, Message: "检索服务不可用"}
-		}
-		item, ok, err := deps.Search.Get(ctx, id)
-		if err != nil {
-			return toolResult{}, &RPCError{Code: CodeInternal, Message: fmt.Sprintf("查询失败：%v", err)}
-		}
-		if !ok {
-			// 查不到不是协议错误，用 isError 让客户端把提示展示给模型。
-			return toolResult{IsError: true, Text: fmt.Sprintf("未找到漏洞 %s", id)}, nil
-		}
-		return toolResult{Payload: item}, nil
 
 	default:
 		return toolResult{}, &RPCError{
@@ -312,7 +304,7 @@ func toolsCallResponse(ctx context.Context, req Request, deps Deps) (*Response, 
 
 	result := map[string]any{
 		"resultType": "complete",
-		"_meta":      mergeMetaEnhancement(map[string]any{}, deps, res.Enhancement),
+		"_meta":      mergeMetaEnhancement(map[string]any{}, deps, res.Enhancement, res.Meta),
 	}
 	text := res.Text
 	if res.Payload != nil {
@@ -339,7 +331,9 @@ func toolsCallResponse(ctx context.Context, req Request, deps Deps) (*Response, 
 //
 // state 为 nil 时按「未生效增强」上报（discover / tools/list 与 M1 行为一致）；
 // tools/call 传入本次检索的真实增强状态（M2-05）。
-func mergeMetaEnhancement(base map[string]any, deps Deps, state *EnhancementState) map[string]any {
+//
+// extra 是本次调用特有的元数据（如结论分类、池是否截断、产品命中级别）。
+func mergeMetaEnhancement(base map[string]any, deps Deps, state *EnhancementState, extra map[string]any) map[string]any {
 	if base == nil {
 		base = map[string]any{}
 	}
@@ -364,6 +358,9 @@ func mergeMetaEnhancement(base map[string]any, deps Deps, state *EnhancementStat
 		reason = state.Reason
 	}
 	for k, v := range EnhancementMeta(status, degraded, reason) {
+		base[k] = v
+	}
+	for k, v := range extra {
 		base[k] = v
 	}
 	return base

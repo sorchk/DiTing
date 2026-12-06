@@ -1,5 +1,28 @@
 # 变更日志
 
+### v0.10.0  2026-12-06
+
+MCP 检索工具收敛与检索规则升级：只保留 `search_vulnerabilities`，参数只剩软件名、版本号与其他文字三个，检索结果最多 20 条并带上 PoC 线索。
+
+1. 添加了什么功能
+   - **新的高精度检索管线**（`internal/search/precision.go`）：先按软件名圈定受影响范围（别名 → 产品名 → 库内模糊名），再按版本判定，然后多路召回（产品 / 关键词 / 向量语义）并用 RRF 融合，最后用重排模型精排。排序键依次为：重排分 → 融合分 → 关键词覆盖率 → 版本命中档位（`exact` > `range` > `unknown`）→ CVSS → 发布时间 → 主键。
+   - **检索结论分类**（`reason`）：`ok` / `no_match_for_product` / `version_not_affected` / `product_unresolved` / `ambiguous_product`。软件未收录时严格返回空结果并说明原因，不做全库近似兜底。
+   - **PoC 线索派生**（`internal/search/poc.go`）：每条结果都带 `poc` 对象（`available` / `confidence` / `evidence` / `urls` / `summary`），在检索层从各来源原始记录派生——源官方标记（置信度 `source`）优先，其次引用链接特征（置信度 `heuristic`）。库内基本没有 PoC 正文，`summary` 多数为空，宁可空着也不编。PoC 默认不参与排序，只有当关键词表达可利用意图时才作提升信号。
+   - **`_meta` 新增** `com.diting/reason`、`com.diting/pool-truncated`、`com.diting/product-match` 三个键。
+
+2. 修复了什么问题
+   - **MCP 工具面过宽**：此前对外暴露 `search_vulnerabilities` 与 `get_vulnerability` 两个工具、检索工具带 12 个参数，Agent 难以正确调用。现在只保留一个工具、三个参数（`software_name` / `version` / `keyword`），参数类型非法或出现表外参数一律报错而不是被忽略。
+   - **无匹配时语义不清**：以前查不到结果只能返回空数组，无法区分「软件没收录」「版本不受影响」「确实没有漏洞」。现在有 `reason` 与 `message` 说明。
+   - **关键词只当硬门槛**：旧口径下关键词不命中就是零结果。现在关键词既参与召回也参与排序（覆盖率信号），不命中不再一刀切掉全部结果。
+
+3. 修改或优化了那些东西
+   - **MCP 下线 `get_vulnerability` 工具**：漏洞详情随检索结果一并返回，需要按编号精确查询时走 REST 检索接口的 `id` 参数。HTTP 检索接口、前端检索页、ETL 同步、版本判定与重排客户端均不受影响。
+   - **检索结果上限 20 条**（原分页接口每页最多 100 条）：MCP 侧返回精简结果，避免 Agent 上下文被长列表淹没。
+   - **产品解析补上模糊兜底**：库内确有三个层级（精确别名 → 归一产品名 → trigram 模糊名，阈值 0.60，最高分与次高分差不足 0.10 视为歧义不采纳），仍以用户明确给出的软件名为准。
+   - **版本判定逻辑复用**：`resolveProductScope` 拆出 `scopeFromCandidates`，新旧两条检索路径共用同一套版本区间判定，REST 行为不变。
+   - **新增池内语义检索**（`semanticSearchInPool`）：语义召回限定在候选池内计算，避免全库向量扫描。
+   - **文档同步**：README 的「漏洞检索」章节拆分为「MCP 工具」与「REST 检索接口」两节；`docs/README-dev.md` 的 MCP 验收步骤同步。
+
 ### v0.8.1  2026-12-06
 
 同步状态自愈：进程被重启/杀掉后遗留的「运行中」不再一直卡在界面上，多实例部署时同一来源也只会有一个实例在同步。

@@ -35,6 +35,12 @@ const (
 	MetaDegradedReason = "com.diting/degraded-reason"
 	// MetaTransport 报告传输方式与协议版本。
 	MetaTransport = "com.diting/transport"
+	// MetaReason 报告本次检索的结论分类（ok / no_match_for_product / …）。
+	MetaReason = "com.diting/reason"
+	// MetaPoolTruncated 报告候选池是否被上限截断。
+	MetaPoolTruncated = "com.diting/pool-truncated"
+	// MetaProductMatch 报告产品解析命中级别（alias / product / trigram）。
+	MetaProductMatch = "com.diting/product-match"
 )
 
 // TransportName 是本实现对外声明的传输方式。
@@ -44,7 +50,7 @@ const TransportName = "streamable_http/" + ProtocolVersion
 //
 // 2026-07-28 把这段说明放到了 server/discover 结果里（2025-11-25 则在
 // initialize 结果里），两处用同一份文案。
-const ServerInstructions = "谛听本地漏洞情报服务：可用 search_vulnerabilities 按软件名/版本/关键词检索，get_vulnerability 取详情。"
+const ServerInstructions = "谛听本地漏洞情报服务：用 search_vulnerabilities 按软件名、版本与关键词检索漏洞，返回最匹配的若干条（含 PoC 信号与来源链接）；没有符合条件的漏洞时返回空结果并说明原因。"
 
 // 缓存字段（SEP-2549 CacheableResult）。
 //

@@ -67,15 +67,21 @@ func TestHandleJSONRPC_ToolsCall_Search(t *testing.T) {
 		t.Errorf("content 类型 = %v，期望 text", first["type"])
 	}
 	text, _ := first["text"].(string)
-	var payload search.Result
+	var payload searchPayload
 	if err := json.Unmarshal([]byte(text), &payload); err != nil {
 		t.Fatalf("content 文本不是合法 JSON：%v（%s）", err, text)
 	}
 	if payload.Total != 1 {
 		t.Errorf("命中数 = %d，期望 1", payload.Total)
 	}
+	if payload.Returned != 1 {
+		t.Errorf("返回条数 = %d，期望 1", payload.Returned)
+	}
+	if payload.Reason != search.PrecisionReasonOK {
+		t.Errorf("结论分类 = %q，期望 %s", payload.Reason, search.PrecisionReasonOK)
+	}
 
-	structured, ok := result["structuredContent"].(search.Result)
+	structured, ok := result["structuredContent"].(searchPayload)
 	if !ok {
 		t.Fatalf("structuredContent 类型异常：%T", result["structuredContent"])
 	}
@@ -85,13 +91,19 @@ func TestHandleJSONRPC_ToolsCall_Search(t *testing.T) {
 	if structured.Items[0].PrimaryID != "CVE-2024-0001" {
 		t.Errorf("主键 = %q，期望 CVE-2024-0001", structured.Items[0].PrimaryID)
 	}
+	if structured.Items[0].VersionMatch != "range" {
+		t.Errorf("版本命中 = %q，期望 range", structured.Items[0].VersionMatch)
+	}
+	if structured.Items[0].Scope != search.PrecisionScopeInScope {
+		t.Errorf("范围标记 = %q，期望 %s", structured.Items[0].Scope, search.PrecisionScopeInScope)
+	}
 
 	meta := result["_meta"].(map[string]any)
 	if meta[MetaEnhancementStatus] != "none" {
 		t.Errorf("增强状态 = %v，期望 none", meta[MetaEnhancementStatus])
 	}
-	if meta[MetaDegraded] != false {
-		t.Errorf("降级标记 = %v，期望 false", meta[MetaDegraded])
+	if meta[MetaDegraded] != true {
+		t.Errorf("降级标记 = %v，期望 true（测试环境没有向量服务）", meta[MetaDegraded])
 	}
 	if _, ok := meta[MetaDegradedReason]; !ok {
 		t.Errorf("_meta 缺少 %s", MetaDegradedReason)
@@ -99,15 +111,26 @@ func TestHandleJSONRPC_ToolsCall_Search(t *testing.T) {
 	if meta[MetaTransport] != TransportName {
 		t.Errorf("传输标记 = %v，期望 %s", meta[MetaTransport], TransportName)
 	}
+	if meta[MetaReason] != search.PrecisionReasonOK {
+		t.Errorf("结论分类元数据 = %v，期望 %s", meta[MetaReason], search.PrecisionReasonOK)
+	}
+	if _, ok := meta[MetaPoolTruncated]; !ok {
+		t.Errorf("_meta 缺少 %s", MetaPoolTruncated)
+	}
+	if _, ok := meta[MetaProductMatch]; !ok {
+		t.Errorf("_meta 缺少 %s", MetaProductMatch)
+	}
 }
 
-func TestHandleJSONRPC_ToolsCall_GetVulnerability(t *testing.T) {
+// TestHandleJSONRPC_ToolsCall_SearchNoMatch 断言没有符合条件的漏洞时返回空结果，
+// 而不是回退成「最近更新的漏洞」。
+func TestHandleJSONRPC_ToolsCall_SearchNoMatch(t *testing.T) {
 	deps := newSearchDeps(t)
 	resp, err := HandleJSONRPC(context.Background(), Request{
 		JSONRPC: "2.0",
 		ID:      json.RawMessage(`1`),
 		Method:  MethodToolsCall,
-		Params:  callParams(ToolGetVulnerability, map[string]any{"id": "CVE-2024-0001"}),
+		Params:  callParams(ToolSearchVulnerabilities, map[string]any{"software_name": "不存在的软件xyz"}),
 	}, deps)
 	if err != nil {
 		t.Fatalf("处理请求失败：%v", err)
@@ -116,12 +139,57 @@ func TestHandleJSONRPC_ToolsCall_GetVulnerability(t *testing.T) {
 		t.Fatalf("期望成功，收到错误：%+v", resp.Error)
 	}
 	result := resp.Result.(map[string]any)
-	item, ok := result["structuredContent"].(search.Item)
+	structured, ok := result["structuredContent"].(searchPayload)
 	if !ok {
 		t.Fatalf("structuredContent 类型异常：%T", result["structuredContent"])
 	}
-	if item.PrimaryID != "CVE-2024-0001" {
-		t.Errorf("主键 = %q，期望 CVE-2024-0001", item.PrimaryID)
+	if len(structured.Items) != 0 {
+		t.Errorf("条目数 = %d，期望 0", len(structured.Items))
+	}
+	if structured.Total != 0 {
+		t.Errorf("命中数 = %d，期望 0", structured.Total)
+	}
+	if structured.Reason != search.PrecisionReasonProductUnresolved {
+		t.Errorf("结论分类 = %q，期望 %s", structured.Reason, search.PrecisionReasonProductUnresolved)
+	}
+	if structured.Message == "" {
+		t.Error("无命中时应给出说明文案")
+	}
+}
+
+// TestHandleJSONRPC_ToolsCall_OnlySearchTool 断言工具清单里只有检索工具，
+// 取详情的工具已下线（详情随检索结果一起返回）。
+func TestHandleJSONRPC_ToolsCall_OnlySearchTool(t *testing.T) {
+	resp, err := HandleJSONRPC(context.Background(), Request{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`1`),
+		Method:  MethodToolsList,
+		Params:  metaParams(nil),
+	}, testDeps())
+	if err != nil {
+		t.Fatalf("处理请求失败：%v", err)
+	}
+	result := resp.Result.(map[string]any)
+	tools, ok := result["tools"].([]any)
+	if !ok {
+		t.Fatalf("tools 异常：%v", result["tools"])
+	}
+	if len(tools) != 1 {
+		t.Fatalf("工具数 = %d，期望 1", len(tools))
+	}
+	tool := tools[0].(map[string]any)
+	if tool["name"] != ToolSearchVulnerabilities {
+		t.Errorf("工具名 = %v，期望 %s", tool["name"], ToolSearchVulnerabilities)
+	}
+	schema := tool["inputSchema"].(map[string]any)
+	props := schema["properties"].(map[string]any)
+	for _, want := range []string{"software_name", "version", "keyword"} {
+		if _, ok := props[want]; !ok {
+			t.Errorf("入参 schema 缺少 %s", want)
+		}
+	}
+	if len(props) != 3 {
+		t.Errorf("入参个数 = %d，期望 3", len(props))
 	}
 }
 
@@ -131,17 +199,17 @@ func TestHandleJSONRPC_ToolsCall_NotFound(t *testing.T) {
 		JSONRPC: "2.0",
 		ID:      json.RawMessage(`1`),
 		Method:  MethodToolsCall,
-		Params:  callParams(ToolGetVulnerability, map[string]any{"id": "CVE-1999-0000"}),
+		Params:  callParams(ToolSearchVulnerabilities, map[string]any{"software_name": "不存在的软件xyz"}),
 	}, deps)
 	if err != nil {
 		t.Fatalf("处理请求失败：%v", err)
 	}
 	if resp.Error != nil {
-		t.Fatalf("业务错误应走 isError 结果，实际收到协议错误：%+v", resp.Error)
+		t.Fatalf("查不到漏洞不是协议错误，实际收到协议错误：%+v", resp.Error)
 	}
 	result := resp.Result.(map[string]any)
-	if result["isError"] != true {
-		t.Errorf("isError = %v，期望 true", result["isError"])
+	if result["isError"] == true {
+		t.Error("无命中是正常结果，不应标记 isError")
 	}
 }
 
@@ -177,47 +245,31 @@ func TestHandleJSONRPC_ToolsCall_InvalidArgumentType(t *testing.T) {
 	}
 }
 
-// TestSearchQueryFromArgs_IDAndSource 断言 MCP 工具入参里的 id / source
-// 会被解析进检索参数（按漏洞 ID 精准查询、按数据来源检索）。
-func TestSearchQueryFromArgs_IDAndSource(t *testing.T) {
-	q, err := searchQueryFromArgs(map[string]any{
-		"id":     "CVE-2024-0001",
-		"source": "osv",
+// TestPrecisionQueryFromArgs 断言 MCP 工具入参（软件名、版本、其他）
+// 会被解析进高精度检索参数。
+func TestPrecisionQueryFromArgs(t *testing.T) {
+	q, err := precisionQueryFromArgs(map[string]any{
+		"software_name": "nginx",
+		"version":       "1.5",
+		"keyword":       "远程代码执行",
 	})
 	if err != nil {
 		t.Fatalf("解析工具入参失败：%v", err)
 	}
-	if q.ID != "CVE-2024-0001" {
-		t.Errorf("id = %q，期望 CVE-2024-0001", q.ID)
+	if q.SoftwareName != "nginx" {
+		t.Errorf("software_name = %q，期望 nginx", q.SoftwareName)
 	}
-	if q.Source != "osv" {
-		t.Errorf("source = %q，期望 osv", q.Source)
+	if q.Version != "1.5" {
+		t.Errorf("version = %q，期望 1.5", q.Version)
+	}
+	if q.Keyword != "远程代码执行" {
+		t.Errorf("keyword = %q，期望 远程代码执行", q.Keyword)
 	}
 }
 
-// TestSearchQueryFromArgs_EnableFlags 断言 MCP 工具入参里的
-// enable_semantic / enable_rerank 会被真正解析进检索参数（此前只做校验、不生效）。
-func TestSearchQueryFromArgs_EnableFlags(t *testing.T) {
-	q, err := searchQueryFromArgs(map[string]any{
-		"software_name":   "nginx",
-		"enable_semantic": true,
-		"enable_rerank":   true,
-	})
-	if err != nil {
-		t.Fatalf("解析工具入参失败：%v", err)
-	}
-	if !q.EnableSemantic {
-		t.Error("enable_semantic 应解析为 true")
-	}
-	if !q.EnableRerank {
-		t.Error("enable_rerank 应解析为 true")
-	}
-
-	q, err = searchQueryFromArgs(map[string]any{"software_name": "nginx"})
-	if err != nil {
-		t.Fatalf("解析工具入参失败：%v", err)
-	}
-	if q.EnableSemantic || q.EnableRerank {
-		t.Errorf("未传开关时应为 false，实际 semantic=%v rerank=%v", q.EnableSemantic, q.EnableRerank)
+// TestPrecisionQueryFromArgs_InvalidType 断言参数类型不对时直接报错。
+func TestPrecisionQueryFromArgs_InvalidType(t *testing.T) {
+	if _, err := precisionQueryFromArgs(map[string]any{"version": 123}); err == nil {
+		t.Error("版本参数类型不对时应报错")
 	}
 }
