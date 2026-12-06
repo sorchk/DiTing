@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | 多源 ETL | cvelistV5 / NVD / OSV 每日增量同步（OSV 为全量快照包 + ETag 短路）；CNNVD 走手工导入；AVD 为默认关闭的可选补充源 | ✅ |
 | 漏洞检索 | 结构化模糊 + 版本区间判定 + 排序分页；关键字按「标题/描述包含」匹配（命中 trigram 索引）；真实数据量下 P95 263ms（目标 ≤500ms） | ✅ |
-| 账号与认证 | 密码登录、会话、TOTP 动态口令二次因子与一次性恢复码 | 密码登录 ✅，TOTP/恢复码 ✅ M1.5-01/05，Passkey ⏳ M1.5-02～04 |
+| 账号与认证 | 密码登录、会话、TOTP 动态口令二次因子与一次性恢复码 | 密码登录 ✅，TOTP/恢复码 ✅ M1.5-01/05，浏览器实测 ✅ M1.5-09（见 `docs/browser-compat.md`），Passkey ⏳ M1.5-02～04 |
 | MCP 服务 | 自研 Streamable HTTP MCP（2026-07-28 规范，兼带 2025-11-25 兼容层） | ✅ |
 | 管理接口 | 用户、MCP 令牌、系统设置、审计 | ✅ |
 | 语义检索 | pgvector + Embedding（OpenAI 兼容）；未配置/故障/回填未完成时自动降级并标记原因 | ✅ M2 |
@@ -180,6 +180,8 @@ docs/                  设计与计划文档、数据库升级脚本
 - 开发说明：`docs/README-dev.md`
 - 前端说明：`docs/web-frontend.md`
 - 数据来源说明：`docs/etl/`
+- 浏览器兼容性实测：`docs/browser-compat.md`（二次因子各流程、账号锁定与破窗、各管理页渲染的实测结论）
+- 检索性能实测：`docs/perf/hnsw-benchmark.md`（HNSW 延迟与召回对照）
 - 变更日志：`CHANGELOG.md`
 
 ## 许可

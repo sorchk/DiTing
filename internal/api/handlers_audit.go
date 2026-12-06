@@ -139,6 +139,7 @@ func (s *server) handleListAuditLogs(c *gin.Context) {
 // newAuditLogView 把内部结构转成对外视图。
 func newAuditLogView(entry audit.Entry) auditLogView {
 	view := auditLogView{
+		ID:        entry.ID,
 		Username:  entry.Username,
 		TokenName: entry.TokenName,
 		Action:    entry.Action,

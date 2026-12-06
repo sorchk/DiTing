@@ -223,6 +223,12 @@ func TestListAuditLogsReturnsEntries(t *testing.T) {
 	if resp.Items[0].Action != audit.ActionMCPToolCall {
 		t.Errorf("应按时间倒序，第一条 = %q", resp.Items[0].Action)
 	}
+	// 主键必须真的带出来：之前视图漏了 ID，前端编号列全是 0。
+	for _, item := range resp.Items {
+		if item.ID <= 0 {
+			t.Errorf("审计记录 ID 应大于 0，实际 %d（记录：%+v）", item.ID, item)
+		}
+	}
 }
 
 // TestListAuditLogsFilterByAction 断言按动作过滤生效。

@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
   DropdownMenuSeparator,
@@ -93,17 +94,21 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   }
                 />
                 <DropdownMenuContent align="end" className="w-56">
-                  <DropdownMenuLabel>
-                    <div className="flex flex-col gap-1">
-                      <span>{user.display_name || user.username}</span>
-                      <span className="text-xs font-normal text-muted-foreground">
-                        {user.username}
-                      </span>
-                      <Badge variant="outline" className="w-fit">
-                        {user.role === "admin" ? "管理员" : "普通用户"}
-                      </Badge>
-                    </div>
-                  </DropdownMenuLabel>
+                  {/* 标签用的是 Menu.GroupLabel，必须挂在 Menu.Group 里，
+                      否则 Base UI 会抛 "MenuGroupContext is missing"，整页崩掉。 */}
+                  <DropdownMenuGroup>
+                    <DropdownMenuLabel>
+                      <div className="flex flex-col gap-1">
+                        <span>{user.display_name || user.username}</span>
+                        <span className="text-xs font-normal text-muted-foreground">
+                          {user.username}
+                        </span>
+                        <Badge variant="outline" className="w-fit">
+                          {user.role === "admin" ? "管理员" : "普通用户"}
+                        </Badge>
+                      </div>
+                    </DropdownMenuLabel>
+                  </DropdownMenuGroup>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem
                     render={

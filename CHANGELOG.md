@@ -48,6 +48,7 @@
    - **HNSW 压测与性能实测文档（M2-07）**：`internal/search/bench/hnsw_bench_test.go`（build tag `hnswbench`）在**真实库**上用 10 条真实检索词做向量检索，对 `hnsw.ef_search` ∈ {40,100,200} 各重复 20 次统计 P50/P95/P99，并用「关闭索引扫描」的暴力精确检索做延迟与召回对照。结果与结论写进 **`docs/perf/hnsw-benchmark.md`**：ef=40 时 P95 13ms、ef=100 时 P95 16.6ms，暴力精确检索 8.5–16.5 秒（差约三个数量级）；ef=40 的 recall@50 只有 0.607，ef=100 为 0.750、recall@10 为 1.000。
    - **语义召回显式提高 `hnsw.ef_search` 到 100**：默认的 40 会漏掉一批真邻居（recall@50 仅 0.607），而语义召回的职责就是「补充召回」。检索侧在语义查询事务里 `SET LOCAL hnsw.ef_search = 100`，P95 只从 13ms 升到 16.6ms，仍远低于 M2 的 800ms 验收线。
    - **全量向量回填已完成**：真实库 68 万条漏洞**全部向量化完成**（680,436 条，`embedding_jobs` 无 pending、无 failed），耗时 5 小时 18 分、平均约 24 条/秒。实测规模：HNSW 索引 **5.15 GB**、向量列 **2.60 GB**（部署文档的磁盘预算已按实测更新）。
+   - **浏览器兼容性实测（M1.5-09）**：在独立容器（`pgvector/pgvector:pg16`）上把初始化、登录、绑定 TOTP、恢复码一次性展示、动态口令登录、恢复码登录与重复使用、改密二次因子、账号锁定与破窗重置、以及全部管理页渲染逐项跑通，结论与复现步骤写进 **`docs/browser-compat.md`**。实测同时发现并修复了两个真实缺陷：点账号菜单整页崩溃（Base UI 的 `Menu.GroupLabel` 缺 Group 上下文）、审计列表编号恒为 0（视图转换漏拷主键）。
 2. 修复了什么问题
    - **修复关键字过滤把绝大多数结果误杀的问题（R15）**：原口径 `similarity((title||' '||description), 关键字) > 0.15` 要求「整段文本」与关键字的相似度超过 0.15，实际几乎不成立——真库实测 `product='nginx'` 的 491 条漏洞加上关键字后**只剩 4 条**。改为「标题或描述包含关键字」（ILIKE 子串包含；多个词需全部出现、大小写不敏感；`%`/`_` 按字面量匹配）。同时该谓词能命中 `idx_vuln_text_trgm`（Bitmap Index Scan），真库实测 keyword='nginx' 约 **22ms**，原先是走不了索引的**全表扫描 25 秒**。检索与合规导出两条路径共用同一套口径。
    - **修复超长漏洞描述导致向量回填整批失败的问题**：真实数据里存在上万字符的 PoC 描述（最长 6.4 万字符），向量服务对超长输入直接返回 400，全量回填因此留下 3 条永久失败记录。Embedding 客户端现在把每条输入截断到 8000 字符（按字符而非字节，中文不会被砍坏），失败记录已全部补回成功。
@@ -60,6 +61,8 @@
 
    - 导出行的可空字段（描述、等级、CWE、参考链接等）在 SQL 侧统一 `coalesce` 成空串，扫描不再因 NULL 中断整批导出。
    - 修复源码里几处注释出现乱码字符（U+FFFD 替换字符）的问题：`cmd/diting/serve.go`、`internal/api/handlers_audit.go`、`docs/superpowers/plans/2026-12-05-diting-single-user-settings.md` 与 `.superpowers/sdd/2026-12-04-diting-m1-backend/progress.md`。
+   - **修复点右上角账号菜单整页崩溃的问题**：`DropdownMenuLabel` 用的是 Base UI 的 `Menu.GroupLabel`，必须挂在 `Menu.Group` 里才有上下文，否则 Base UI 抛 `MenuGroupContext is missing`（生产构建被压缩成错误码 31，落进 Next 全局错误边界 → 整页变成「This page couldn't load」）。现已在 `web/components/app-shell.tsx` 用 `DropdownMenuGroup` 包住标签。
+   - **修复审计日志列表编号恒为 0 的问题**：视图转换 `newAuditLogView` 漏拷 `entry.ID`，查询层取到的主键在转视图时被丢掉，导致 `/admin/audit` 的「编号」列全是 0。现已补上并加了回归断言。
 3. 修改或优化了那些东西
    - **新增 CI 流水线（M0-05）**：`.github/workflows/ci.yml` 两条主线——后端（gofmt + go vet + 全量单元测试 + 构建）与前端（Radix 依赖检查 + ESLint + 类型检查 + 静态导出构建）。测试用 `pgvector/pgvector:pg16` 服务容器：绝大多数测试要在真实库里跑真实迁移与真实 SQL，缺数据库的 CI 等于什么都没检查；迁移 0007 起还需要 vector 扩展，扩展装在 public，与测试连接的 search_path 一致。
    - `internal/api` 的 `Deps` 增 `Search` 字段：serve 装配时注入带向量客户端的检索服务，REST 与 MCP 共用同一个实例；未注入时退回按连接池构造的纯工程检索（测试与旧路径行为不变）。
