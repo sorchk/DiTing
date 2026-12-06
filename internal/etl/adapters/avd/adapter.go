@@ -1,39 +1,59 @@
 // Package avd 实现 AVD（阿里云漏洞库）数据源的适配器。
 //
 // 数据形态（2026-12-06 实测 https://avd.aliyun.com/）：
-//   - 首页是服务端渲染的 HTML 表格，每行一条漏洞，核心字段有五项：
-//     AVD 编号、标题、CWE、发布日期、关联 CVE；
+//   - 站点有两个可分页的列表：
+//     /nvd/list   —— 每行以 **CVE 编号** 开头（链接仍指向 /detail?id=AVD-YYYY-NNNNN），
+//     站点统计约 43.8 万条 / 14596 页；
+//     /nonvd/list —— 每行以 **AVD 编号** 开头，没有 CVE 编号，站点统计约 9.2 万条 / 3075 页。
+//     两个列表相加就是站点公开的全量漏洞。
+//   - 每页 30 行，按披露时间倒序，最新数据永远在第 1 页。
 //   - 详情页是 `/detail?id=AVD-YYYY-NNNNN`，链接就在列表行里。
 //
+// 风控（2026-12-06 实测）：
+//   - 除首页外，列表页与详情页都挂阿里云风控：未签名的请求拿到的是一段混淆 JS
+//     挑战页（26KB），而不是真实内容；挑战脚本算出一个查询参数
+//     （avd.aliyun.com 上是 timestamp__1384）附在 URL 上，服务端才放行。
+//   - 该签名算法已用纯 Go 复刻（同目录 waf 包），本适配器每个请求现算签名，
+//     不依赖浏览器、不依赖 Cookie。
+//
+// 抓取策略：
+//   - 按页滚动抓取，游标记录「当前列表 + 当前页码」，窗口循环由 ETL 管线驱动
+//     （Batch.Next.Extra["more"]，见 internal/etl/pipeline.go）。
+//   - 一轮同步抓满 MaxPagesPerRun 页就收工（游标里记着抓到哪里），
+//     下次同步接着上次的位置继续；两个列表轮流抓，轮完一圈从头再来，
+//     因此"最新数据在第 1 页"这个特性保证了新漏洞每轮都会被覆盖到。
+//
 // 为什么只取列表页字段（设计文档 §10「AVD（P2/M3）」一行）：
-//   - 该源定位是「可选补充源」，默认关闭；只取列表页核心字段已经够用
-//     （编号、标题、CWE、时间、关联 CVE），不必去抓详情页；
-//   - 抓详情页会把请求量放大一个数量级，对一个默认关闭的可选源不划算。
+//   - 该源定位是「可选补充源」，默认关闭；列表页已经带齐
+//     （编号、标题、CWE、披露时间、CVSS 评分、关联 CVE），抓详情页会把请求量
+//     放大一个数量级，对一个默认关闭的可选源不划算。
 //
 // 为什么失败静默跳过：
 //   - 设计文档明确要求「默认关闭；失败静默跳过」。因此抓取或解析失败时
 //     本适配器返回空批次而不是错误——不让一个可选源拖垮整轮同步。
 //   - 但「静默」不等于「不可见」：失败原因会写进游标 Extra（sync_state.cursor），
-//     运维在状态页上能看到「上次没抓到是为什么」。
+//     运维在状态页上能看到「上次没抓到是为什么」；整轮一条都没抓到时还会写进
+//     Extra[etl.ExtraKeyErrors]，让这次同步在状态页上显示为失败。
 //
 // 页面结构变化的风险（已知取舍）：
-//   - 解析用正则按「行 → 单元格」取字段，不引入 HTML DOM 解析依赖
+//   - 解析用正则按「表头 → 行 → 单元格」取字段，不引入 HTML DOM 解析依赖
 //     （本仓库依赖极少是既定原则）。页面改版时解析会失败，
 //     表现为「抓到 0 条 + 游标里写了原因」，不会污染已有数据。
 package avd
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/diting/diting/internal/domain"
 	"github.com/diting/diting/internal/etl"
+	"github.com/diting/diting/internal/etl/adapters/avd/waf"
 )
 
 // SourceName 是来源标识。
@@ -42,17 +62,35 @@ const SourceName = "avd"
 // DefaultBaseURL 是 AVD 站点地址。
 const DefaultBaseURL = "https://avd.aliyun.com"
 
-// DefaultListPath 是列表页路径（首页即最新漏洞列表）。
-const DefaultListPath = "/"
+// 列表页路径。
+const (
+	// listPathNVD 是带 CVE 编号的列表页。
+	listPathNVD = "/nvd/list"
+	// listPathNonNVD 是不带 CVE 编号的列表页。
+	listPathNonNVD = "/nonvd/list"
+)
 
-// defaultUserAgent 是缺省 User-Agent。
-const defaultUserAgent = "DiTing-ETL/1.0 (+local)"
-
-// defaultTimeout 是单次 HTTP 请求超时。
-const defaultTimeout = 30 * time.Second
-
-// maxPageBytes 限制单页 HTML 大小（正常 60KB 左右，留足余量）。
-const maxPageBytes = 8 << 20
+const (
+	// defaultUserAgent 是缺省 User-Agent。
+	defaultUserAgent = "DiTing-ETL/1.0 (+local)"
+	// defaultTimeout 是单次 HTTP 请求超时。
+	defaultTimeout = 30 * time.Second
+	// maxPageBytes 限制单页 HTML 大小（正常 60KB 左右，留足余量）。
+	maxPageBytes = 8 << 20
+	// defaultPagesPerWindow 是一个窗口抓几页（一个窗口 = 管线的一次 Fetch 调用）。
+	//
+	// 50 页 ≈ 1500 条，与 NVD 适配器「一个窗口 2000 条」的量级接近。
+	defaultPagesPerWindow = 50
+	// defaultMaxPagesPerRun 是一轮同步最多抓几页（30000 条）。
+	//
+	// 站点的两个列表合计约 1.8 万页，一轮抓不完是正常的：
+	// 游标记着位置，下次同步接着抓，轮完一圈重新从最新页开始。
+	defaultMaxPagesPerRun = 2000
+	// defaultRequestDelay 是相邻两次请求之间的间隔（对公开站点友好一点）。
+	defaultRequestDelay = 300 * time.Millisecond
+	// maxConsecutiveErrors 是连续失败多少页后放弃本轮（避免在坏页上空转）。
+	maxConsecutiveErrors = 5
+)
 
 // 游标 Extra 键名。
 const (
@@ -60,18 +98,55 @@ const (
 	extraNote = "avd_note"
 	// extraLastID 记录本次抓到的最后一个 AVD 编号，用于人工排查续传位置。
 	extraLastID = "avd_last_id"
+	// extraList 记录当前抓的是哪个列表（nvd / nonvd）。
+	extraList = "avd_list"
+	// extraPage 记录当前页码（1 起）。
+	extraPage = "avd_page"
+	// extraPagesDone 记录本轮已抓页数（用来给一轮同步封顶）。
+	extraPagesDone = "avd_pages_done"
+	// extraRound 记录已经完整轮过几圈。
+	extraRound = "avd_round"
+	// extraTotalPrefix 是各列表总页数的键前缀（avd_total_nvd / avd_total_nonvd）。
+	extraTotalPrefix = "avd_total_"
 )
+
+// listSpec 描述一个可分页的列表页。
+type listSpec struct {
+	// Key 是列表标识（写进游标，便于人工排查）。
+	Key string
+	// Path 是列表页路径。
+	Path string
+}
+
+// defaultLists 是默认抓取的两个列表。
+//
+// nvd/list 与 nonvd/list 是 AVD 的两块数据：前者每行以 CVE 编号开头，
+// 后者没有 CVE 编号（标题里常带「重复咨询：… CVE-2026-xxxxxx」）。
+func defaultLists() []listSpec {
+	return []listSpec{
+		{Key: "nvd", Path: listPathNVD},
+		{Key: "nonvd", Path: listPathNonNVD},
+	}
+}
 
 // Adapter 是 AVD 适配器。
 type Adapter struct {
 	// BaseURL 是站点地址（不带结尾斜杠）。
 	BaseURL string
-	// ListPath 是列表页路径。
-	ListPath string
 	// HTTP 是抓取用的客户端（可注入代理与超时）。
 	HTTP *http.Client
 	// UserAgent 是请求 UA。
 	UserAgent string
+	// Lists 是要抓的列表（按顺序轮流抓）。
+	Lists []listSpec
+	// PagesPerWindow 是一个窗口抓几页。
+	PagesPerWindow int
+	// MaxPagesPerRun 是一轮同步最多抓几页。
+	MaxPagesPerRun int
+	// RequestDelay 是相邻请求之间的间隔（<=0 表示不等）。
+	RequestDelay time.Duration
+	// now 是取当前时间的函数（测试可注入固定时间）。
+	now func() time.Time
 }
 
 // New 构造适配器。baseURL 为空时用默认站点地址。
@@ -83,10 +158,14 @@ func New(baseURL string, httpClient *http.Client, userAgent string) *Adapter {
 		userAgent = defaultUserAgent
 	}
 	return &Adapter{
-		BaseURL:   strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		ListPath:  DefaultListPath,
-		HTTP:      httpClient,
-		UserAgent: userAgent,
+		BaseURL:        strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		HTTP:           httpClient,
+		UserAgent:      userAgent,
+		Lists:          defaultLists(),
+		PagesPerWindow: defaultPagesPerWindow,
+		MaxPagesPerRun: defaultMaxPagesPerRun,
+		RequestDelay:   defaultRequestDelay,
+		now:            time.Now,
 	}
 }
 
@@ -106,56 +185,169 @@ func (a *Adapter) client() *http.Client {
 	return a.HTTP
 }
 
-// listURL 拼出列表页地址。
-func (a *Adapter) listURL() string {
-	path := a.ListPath
+// listURL 拼出某列表某页的地址（未签名）。
+func (a *Adapter) listURL(spec listSpec, page int) string {
+	path := spec.Path
 	if path == "" {
-		path = DefaultListPath
+		path = "/"
 	}
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
-	return a.BaseURL + path
+	raw := a.BaseURL + path
+	if page > 1 {
+		raw += "?page=" + strconv.Itoa(page)
+	}
+	return raw
 }
 
-// Fetch 抓取一批列表页记录。
+// Fetch 抓取一批记录（一个窗口 = 若干页）。
 //
-// 失败（网络错误、非 200、页面结构变化导致一条都解析不出来）都返回空批次，
-// 不返回错误——AVD 是默认关闭的可选源，不该让它的故障影响整轮同步。
+// 失败（网络错误、非 200、风控挑战页、页面结构变化导致一条都解析不出来）都返回
+// 已抓到的记录而不返回错误——AVD 是默认关闭的可选源，不该让它的故障影响整轮同步。
 func (a *Adapter) Fetch(ctx context.Context, cur etl.Cursor) (etl.Batch, error) {
 	next := etl.Cursor{Extra: map[string]string{}}
+	st := a.loadState(cur)
+	lists := a.lists()
 
-	page, err := a.fetchPage(ctx)
-	if err != nil {
-		next.Extra[extraNote] = "抓取失败：" + err.Error()
-		return etl.Batch{Records: nil, Next: next}, nil
+	var (
+		records []domain.SourceRecord
+		errs    []string
+		pages   int
+		// fullRound 表示这一轮把每个列表都抓完了一遍。
+		fullRound bool
+	)
+
+	for pages < a.pagesPerWindow() && st.PagesDone < a.maxPagesPerRun() {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err.Error())
+			break
+		}
+		if pages > 0 && a.RequestDelay > 0 {
+			select {
+			case <-ctx.Done():
+				errs = append(errs, ctx.Err().Error())
+			case <-time.After(a.RequestDelay):
+			}
+			if len(errs) > 0 {
+				break
+			}
+		}
+
+		spec := lists[st.ListIndex]
+		parsed, err := a.fetchListPage(ctx, spec, st.Page)
+		if err != nil {
+			errs = append(errs, fmt.Sprintf("%s 第 %d 页：%v", spec.Key, st.Page, err))
+			st.Page++
+			st.PagesDone++
+			pages++
+			if len(errs) >= maxConsecutiveErrors {
+				break
+			}
+			continue
+		}
+		if parsed.TotalPages > 0 {
+			st.Totals[spec.Key] = parsed.TotalPages
+		}
+		if len(parsed.Records) == 0 {
+			errs = append(errs, fmt.Sprintf("%s 第 %d 页没有可解析的漏洞行（页面结构可能已变化）", spec.Key, st.Page))
+		}
+		records = append(records, parsed.Records...)
+
+		st.Page++
+		st.PagesDone++
+		pages++
+
+		// 当前列表抓完了 → 切到下一个列表从头开始；
+		// 最后一个列表也抓完 = 这一轮（每个列表各一遍）跑完，收工等下次同步。
+		if total := st.Totals[spec.Key]; total > 0 && st.Page > total {
+			if st.ListIndex+1 < len(lists) {
+				st.ListIndex++
+				st.Page = 1
+			} else {
+				st.ListIndex = 0
+				st.Page = 1
+				st.Round++
+				fullRound = true
+			}
+		}
+		if fullRound {
+			break
+		}
 	}
 
-	records, parseErr := parseListPage(page, a.BaseURL)
-	if parseErr != nil {
-		next.Extra[extraNote] = "解析失败：" + parseErr.Error()
-		return etl.Batch{Records: nil, Next: next}, nil
-	}
-	if len(records) == 0 {
-		// 页面能取到但一条都解析不出来：多半是页面结构变了。
-		// 静默跳过，但把原因留下来。
-		next.Extra[extraNote] = "页面里没有可解析的漏洞行（结构可能已变化）"
-		return etl.Batch{Records: nil, Next: next}, nil
+	// 本轮预算用完 → 收工，下次同步接着上次的页码继续。
+	// 跑完一整轮也一样收工：一次同步把站点从头到尾爬一遍就够了，
+	// 剩下的新漏洞等下一次同步（站点按披露时间倒序，新漏洞排在最前面）再补。
+	more := pages > 0 && !fullRound && st.PagesDone < a.maxPagesPerRun() && len(errs) < maxConsecutiveErrors
+	if more {
+		next.Extra[etl.ExtraKeyMore] = "true"
+	} else {
+		st.PagesDone = 0
 	}
 
-	next.Extra[extraNote] = fmt.Sprintf("本次抓到 %d 条", len(records))
-	next.Extra[extraLastID] = records[len(records)-1].SourceID
+	a.saveState(next, st)
+
+	note := fmt.Sprintf("列表 %s，本次 %d 页 / %d 条（累计第 %d 轮）", lists[st.ListIndex].Key, pages, len(records), st.Round)
+	if fullRound {
+		note = fmt.Sprintf("本轮 %d 个列表已全部抓完，本次 %d 页 / %d 条（累计第 %d 轮）",
+			len(lists), pages, len(records), st.Round)
+	}
+	if len(errs) > 0 {
+		note += "；失败：" + strings.Join(errs, "；")
+	}
+	next.Extra[extraNote] = note
+	if len(records) > 0 {
+		next.Extra[extraLastID] = records[len(records)-1].SourceID
+	}
+	// 一条都没抓到时把原因升级成"部分失败"标记：状态页会显示这次同步失败。
+	// 抓到一部分时只写进 note（可选源不该因为个别坏页就整轮判失败）。
+	if len(records) == 0 && len(errs) > 0 {
+		next.Extra[etl.ExtraKeyErrors] = strings.Join(errs, "；")
+	}
+
 	return etl.Batch{Records: records, Next: next}, nil
 }
 
-// fetchPage 取回列表页 HTML。
-func (a *Adapter) fetchPage(ctx context.Context) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.listURL(), nil)
+// fetchListPage 取回一页列表并解析。
+//
+// 风控挑战页会重试一次（重新算签名）；连续两次都拿到挑战页才算失败。
+func (a *Adapter) fetchListPage(ctx context.Context, spec listSpec, page int) (listPage, error) {
+	raw := a.listURL(spec, page)
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		signed, err := waf.Sign(raw, a.currentTime())
+		if err != nil {
+			return listPage{}, fmt.Errorf("生成风控签名失败：%w", err)
+		}
+		body, err := a.get(ctx, signed)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if isChallengePage(body) {
+			lastErr = errors.New("拿到风控挑战页（签名未生效）")
+			continue
+		}
+		parsed, err := parseListPage(body, a.BaseURL)
+		if err != nil {
+			return listPage{}, err
+		}
+		parsed.Page = page
+		return parsed, nil
+	}
+	return listPage{}, lastErr
+}
+
+// get 发一次 GET 请求并读回响应体。
+func (a *Adapter) get(ctx context.Context, url string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("构造请求失败：%w", err)
 	}
 	req.Header.Set("User-Agent", a.UserAgent)
-	req.Header.Set("Accept", "text/html")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 
 	res, err := a.client().Do(req)
 	if err != nil {
@@ -174,132 +366,97 @@ func (a *Adapter) fetchPage(ctx context.Context) ([]byte, error) {
 	return body, nil
 }
 
-// 列表行解析用的正则。
-var (
-	// rowPattern 匹配一个表格行。
-	rowPattern = regexp.MustCompile(`(?is)<tr[^>]*>(.*?)</tr>`)
-	// cellPattern 匹配行内的一个单元格。
-	cellPattern = regexp.MustCompile(`(?is)<td[^>]*>(.*?)</td>`)
-	// linkPattern 匹配详情页链接（AVD 编号）。
-	linkPattern = regexp.MustCompile(`/detail\?id=(AVD-\d{4}-\d+)`)
-	// cvePattern 匹配 CVE 编号。
-	cvePattern = regexp.MustCompile(`CVE-\d{4}-\d{4,}`)
-	// cwePattern 匹配 CWE 编号。
-	cwePattern = regexp.MustCompile(`CWE-\d+`)
-	// datePattern 匹配发布日期。
-	datePattern = regexp.MustCompile(`\d{4}-\d{2}-\d{2}`)
-	// tagPattern 匹配 HTML 标签（用于剥掉标签取纯文本）。
-	tagPattern = regexp.MustCompile(`(?s)<[^>]*>`)
-)
-
-// parseListPage 解析列表页 HTML，返回归一化后的来源记录。
-func parseListPage(page []byte, baseURL string) ([]domain.SourceRecord, error) {
-	rows := rowPattern.FindAllSubmatch(page, -1)
-	if len(rows) == 0 {
-		return nil, nil
-	}
-
-	records := make([]domain.SourceRecord, 0, len(rows))
-	seen := make(map[string]struct{}, len(rows))
-
-	for _, row := range rows {
-		cells := cellPattern.FindAllSubmatch(row[1], -1)
-		if len(cells) < 2 {
-			continue
-		}
-
-		link := linkPattern.FindSubmatch(row[1])
-		if link == nil {
-			continue
-		}
-		avdID := string(link[1])
-		if _, dup := seen[avdID]; dup {
-			// 列表页里同一条可能出现多次（首页与高危列表重叠），按编号去重。
-			continue
-		}
-		seen[avdID] = struct{}{}
-
-		rec := domain.SourceRecord{
-			Source:   SourceName,
-			SourceID: avdID,
-		}
-
-		// 第 1 个单元格是编号链接，第 2 个是标题。
-		rec.Vulnerability.Title = textOf(cells[1][1])
-
-		// 其余单元格依次是 CWE、日期、关联 CVE。
-		publishedText := ""
-		cveID := ""
-		for _, cell := range cells[2:] {
-			text := textOf(cell[1])
-			if m := cwePattern.FindString(text); m != "" && len(rec.Vulnerability.CWEIDs) == 0 {
-				rec.Vulnerability.CWEIDs = []string{m}
-				rec.Vulnerability.VulnType = m
-				continue
-			}
-			if m := datePattern.FindString(text); m != "" && rec.Vulnerability.PublishedAt == nil {
-				if ts, err := time.Parse("2006-01-02", m); err == nil {
-					rec.Vulnerability.PublishedAt = &ts
-					publishedText = m
-				}
-				continue
-			}
-			if m := cvePattern.FindString(text); m != "" && cveID == "" {
-				cveID = m
-			}
-		}
-		// CVE 可能出现在标题里（「…漏洞（CVE-2026-104935）」），单元格没给时兜底取整行。
-		if cveID == "" {
-			if m := cvePattern.FindString(textOf(row[1])); m != "" {
-				cveID = m
-			}
-		}
-		if cveID != "" {
-			rec.Vulnerability.PrimaryID = cveID
-		}
-
-		// 没有关联 CVE 时，AVD 编号本身就是全局唯一编号（C1 回退链）。
-		if rec.Vulnerability.PrimaryID == "" {
-			rec.Vulnerability.PrimaryID = avdID
-		}
-		rec.Vulnerability.PrimaryID = domain.NormalizePrimaryID(rec.Vulnerability.PrimaryID)
-		rec.Vulnerability.Status = domain.StatusActive
-		rec.Vulnerability.RefURLs = []string{baseURL + "/detail?id=" + avdID}
-
-		raw, err := json.Marshal(map[string]any{
-			"avd_id":     avdID,
-			"title":      rec.Vulnerability.Title,
-			"cve":        cveID,
-			"cwe":        firstOrEmpty(rec.Vulnerability.CWEIDs),
-			"published":  publishedText,
-			"detail_url": baseURL + "/detail?id=" + avdID,
-		})
-		if err != nil {
-			return nil, fmt.Errorf("序列化原始记录失败：%w", err)
-		}
-		rec.Raw = raw
-
-		records = append(records, rec)
-	}
-	return records, nil
+// crawlState 是 AVD 的抓取进度（存在游标 Extra 里）。
+type crawlState struct {
+	// ListIndex 是当前列表在 Lists 里的下标。
+	ListIndex int
+	// Page 是当前页码（1 起）。
+	Page int
+	// PagesDone 是本轮已抓页数（一轮同步封顶用）。
+	PagesDone int
+	// Round 是已经完整轮过几圈。
+	Round int
+	// Totals 是各列表的总页数（从页面底部读到的）。
+	Totals map[string]int
 }
 
-// textOf 剥掉 HTML 标签并压缩空白，得到纯文本。
-func textOf(html []byte) string {
-	text := tagPattern.ReplaceAllString(string(html), "")
-	text = strings.ReplaceAll(text, "&nbsp;", " ")
-	text = strings.ReplaceAll(text, "&amp;", "&")
-	text = strings.ReplaceAll(text, "&lt;", "<")
-	text = strings.ReplaceAll(text, "&gt;", ">")
-	text = strings.ReplaceAll(text, "&quot;", "\"")
-	text = strings.Join(strings.Fields(text), " ")
-	return strings.TrimSpace(text)
+// loadState 从游标里读回抓取进度。
+func (a *Adapter) loadState(cur etl.Cursor) crawlState {
+	st := crawlState{Page: 1, Totals: map[string]int{}}
+	if cur.Extra == nil {
+		return st
+	}
+	lists := a.lists()
+	if key := strings.TrimSpace(cur.Extra[extraList]); key != "" {
+		for i, spec := range lists {
+			if spec.Key == key {
+				st.ListIndex = i
+			}
+		}
+	}
+	if v, err := strconv.Atoi(strings.TrimSpace(cur.Extra[extraPage])); err == nil && v > 0 {
+		st.Page = v
+	}
+	if v, err := strconv.Atoi(strings.TrimSpace(cur.Extra[extraPagesDone])); err == nil && v > 0 {
+		st.PagesDone = v
+	}
+	if v, err := strconv.Atoi(strings.TrimSpace(cur.Extra[extraRound])); err == nil && v > 0 {
+		st.Round = v
+	}
+	for _, spec := range lists {
+		if v, err := strconv.Atoi(strings.TrimSpace(cur.Extra[extraTotalPrefix+spec.Key])); err == nil && v > 0 {
+			st.Totals[spec.Key] = v
+		}
+	}
+	return st
 }
 
-// firstOrEmpty 返回切片首元素，空切片返回空串。
-func firstOrEmpty(items []string) string {
-	if len(items) == 0 {
-		return ""
+// saveState 把抓取进度写进下一轮游标。
+func (a *Adapter) saveState(next etl.Cursor, st crawlState) {
+	lists := a.lists()
+	if st.ListIndex < 0 || st.ListIndex >= len(lists) {
+		st.ListIndex = 0
 	}
-	return items[0]
+	spec := lists[st.ListIndex]
+	next.Extra[extraList] = spec.Key
+	next.Extra[extraPage] = strconv.Itoa(st.Page)
+	next.Extra[extraPagesDone] = strconv.Itoa(st.PagesDone)
+	next.Extra[extraRound] = strconv.Itoa(st.Round)
+	for _, s := range lists {
+		if total := st.Totals[s.Key]; total > 0 {
+			next.Extra[extraTotalPrefix+s.Key] = strconv.Itoa(total)
+		}
+	}
+}
+
+// lists 返回要抓的列表（缺省时用默认两个）。
+func (a *Adapter) lists() []listSpec {
+	if len(a.Lists) == 0 {
+		return defaultLists()
+	}
+	return a.Lists
+}
+
+// pagesPerWindow 返回一个窗口抓几页。
+func (a *Adapter) pagesPerWindow() int {
+	if a.PagesPerWindow <= 0 {
+		return defaultPagesPerWindow
+	}
+	return a.PagesPerWindow
+}
+
+// maxPagesPerRun 返回一轮同步最多抓几页。
+func (a *Adapter) maxPagesPerRun() int {
+	if a.MaxPagesPerRun <= 0 {
+		return defaultMaxPagesPerRun
+	}
+	return a.MaxPagesPerRun
+}
+
+// currentTime 返回当前时间（测试可注入固定时间）。
+func (a *Adapter) currentTime() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
 }

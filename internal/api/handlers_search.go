@@ -9,7 +9,6 @@ package api
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -27,8 +26,6 @@ import (
 const (
 	// msgSearchBodyFormat 请求体不是合法 JSON 时的提示。
 	msgSearchBodyFormat = "请求体格式不正确"
-	// msgSearchEmptyQuery 检索条件缺失（软件名与关键词都为空）时的提示。
-	msgSearchEmptyQuery = "检索条件不能为空：至少提供 software_name 或 keyword"
 	// msgSearchInternal 检索执行失败时的固定提示（不暴露内部细节）。
 	msgSearchInternal = "检索失败"
 )
@@ -44,6 +41,8 @@ type searchRequest struct {
 	SoftwareName     *string `json:"software_name"`
 	Version          *string `json:"version"`
 	Keyword          *string `json:"keyword"`
+	ID               *string `json:"id"`
+	Source           *string `json:"source"`
 	Sort             *string `json:"sort"`
 	Page             *int    `json:"page"`
 	PageSize         *int    `json:"page_size"`
@@ -52,18 +51,29 @@ type searchRequest struct {
 	EnableRerank     *bool   `json:"enable_rerank"`
 }
 
+// searchSourceView 是漏洞在某来源下的编号（带来源名）。
+//
+// 用于前端钻取：同一个 CVE 在 nvd / cvelistv5 / avd 下是三条不同的源内记录，
+// 只有带上来源名才能拼出各自的详情页地址。
+type searchSourceView struct {
+	Source   string `json:"source"`
+	SourceID string `json:"source_id"`
+}
+
 // searchItemView 是单条检索结果的对外视图。
 type searchItemView struct {
-	PrimaryID    string   `json:"primary_id"`
-	Title        string   `json:"title"`
-	Severity     string   `json:"severity"`
-	Status       string   `json:"status"`
-	VersionMatch string   `json:"version_match"`
-	SourceIDs    []string `json:"source_ids"`
-	Description  string   `json:"description"`
-	CVSSV3Score  *float64 `json:"cvss_v3_score"`
-	PublishedAt  *string  `json:"published_at"`
-	Software     string   `json:"software"`
+	PrimaryID    string             `json:"primary_id"`
+	Title        string             `json:"title"`
+	Severity     string             `json:"severity"`
+	Status       string             `json:"status"`
+	VersionMatch string             `json:"version_match"`
+	SourceIDs    []string           `json:"source_ids"`
+	Sources      []searchSourceView `json:"sources"`
+	RefURLs      []string           `json:"ref_urls"`
+	Description  string             `json:"description"`
+	CVSSV3Score  *float64           `json:"cvss_v3_score"`
+	PublishedAt  *string            `json:"published_at"`
+	Software     string             `json:"software"`
 }
 
 // searchResponse 是检索接口的响应体。
@@ -92,8 +102,9 @@ func (s *server) searchService() *search.Service {
 //
 // 错误映射：
 //   - 请求体不是合法 JSON → 400 invalid_request；
-//   - 检索条件为空 → 400 invalid_request；
 //   - 其它内部错误 → 500 internal_error（固定文案，不含内部细节）。
+//
+// 检索条件为空不是错误：不填任何条件时返回最近更新的漏洞。
 func (s *server) handleSearch(c *gin.Context) {
 	body, err := readSearchBody(c)
 	if err != nil {
@@ -103,20 +114,12 @@ func (s *server) handleSearch(c *gin.Context) {
 
 	q, software, err := mergeSearchQuery(c.Request.URL.Query(), body)
 	if err != nil {
-		if errors.Is(err, search.ErrEmptyQuery) {
-			respondError(c, http.StatusBadRequest, codeInvalidRequest, msgSearchEmptyQuery)
-			return
-		}
 		respondError(c, http.StatusBadRequest, codeInvalidRequest, err.Error())
 		return
 	}
 
 	res, err := s.searchService().Search(c.Request.Context(), q)
 	if err != nil {
-		if errors.Is(err, search.ErrEmptyQuery) {
-			respondError(c, http.StatusBadRequest, codeInvalidRequest, msgSearchEmptyQuery)
-			return
-		}
 		// 内部错误：只回固定文案，不暴露 SQL 错误、堆栈或连接信息。
 		respondError(c, http.StatusInternalServerError, codeInternal, msgSearchInternal)
 		return
@@ -166,10 +169,10 @@ func readSearchBody(c *gin.Context) (*searchRequest, error) {
 // 返回值：
 //   - q：最终的检索条件；
 //   - software：请求里的 software_name 原样文本（用于响应回显，可能为空串）；
-//   - err：参数不合法（非法分页等）或检索条件为空（search.ErrEmptyQuery）。
+//   - err：参数不合法（非法分页等）。
 func mergeSearchQuery(values url.Values, body *searchRequest) (search.Query, string, error) {
 	// 先铺请求体的值。
-	merged := make(url.Values, len(values)+7)
+	merged := make(url.Values, len(values)+9)
 	if body != nil {
 		if body.SoftwareName != nil {
 			merged.Set(search.ParamSoftwareName, *body.SoftwareName)
@@ -179,6 +182,12 @@ func mergeSearchQuery(values url.Values, body *searchRequest) (search.Query, str
 		}
 		if body.Keyword != nil {
 			merged.Set(search.ParamKeyword, *body.Keyword)
+		}
+		if body.ID != nil {
+			merged.Set(search.ParamID, *body.ID)
+		}
+		if body.Source != nil {
+			merged.Set(search.ParamSource, *body.Source)
 		}
 		if body.Sort != nil {
 			merged.Set(search.ParamSort, *body.Sort)
@@ -211,10 +220,6 @@ func mergeSearchQuery(values url.Values, body *searchRequest) (search.Query, str
 
 	q, err := search.ParseQuery(merged)
 	if err != nil {
-		if errors.Is(err, search.ErrEmptyQuery) {
-			// body 与 URL 都没有给出软件名或关键词。
-			return search.Query{}, "", err
-		}
 		// 分页参数不是合法整数等：按参数错误拒绝。
 		return search.Query{}, "", fmt.Errorf("查询参数不合法：%s", err.Error())
 	}
@@ -233,6 +238,17 @@ func newSearchResponse(res search.Result, softwareName string) searchResponse {
 		sourceIDs := make([]string, 0, len(it.SourceIDs))
 		sourceIDs = append(sourceIDs, it.SourceIDs...)
 
+		// sources / ref_urls 同样必须是空数组而不是 null。
+		sources := make([]searchSourceView, 0, len(it.Sources))
+		for _, ref := range it.Sources {
+			sources = append(sources, searchSourceView{
+				Source:   ref.Source,
+				SourceID: ref.SourceID,
+			})
+		}
+		refURLs := make([]string, 0, len(it.RefURLs))
+		refURLs = append(refURLs, it.RefURLs...)
+
 		item := searchItemView{
 			PrimaryID:    it.PrimaryID,
 			Title:        it.Title,
@@ -240,6 +256,8 @@ func newSearchResponse(res search.Result, softwareName string) searchResponse {
 			Status:       it.Status,
 			VersionMatch: it.VersionMatch,
 			SourceIDs:    sourceIDs,
+			Sources:      sources,
+			RefURLs:      refURLs,
 			Description:  it.Description,
 			CVSSV3Score:  it.CVSSV3Score,
 			Software:     softwareName,

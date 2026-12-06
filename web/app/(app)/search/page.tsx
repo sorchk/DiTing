@@ -4,9 +4,10 @@
 //
 // 数据来源：POST /api/v1/vulnerabilities/search（internal/api/handlers_search.go），
 // 请求字段与 internal/search.Query 一致：software_name / version / keyword /
-// sort / page / page_size / include_withdrawn / enable_semantic / enable_rerank。
+// id / source / sort / page / page_size / include_withdrawn /
+// enable_semantic / enable_rerank。
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, Loader2, RotateCcw, Search as SearchIcon } from "lucide-react";
 import { toast } from "sonner";
 
@@ -53,6 +54,7 @@ import {
   formatDateTime,
   labelOf,
 } from "@/lib/format";
+import { primaryIdUrl, safeRefUrls, sourceDetailUrl, sourceLabel } from "@/lib/source-links";
 import type { SearchItem, SearchResponse } from "@/lib/types";
 
 /** 排序方式（与 internal/search 的 Sort* 常量一一对应）。 */
@@ -61,6 +63,22 @@ const SORT_ITEMS: Record<string, string> = {
   published_desc: "发布时间降序",
   published_asc: "发布时间升序",
   type: "漏洞类型",
+};
+
+/**
+ * 数据来源选项（与 vulnerability_sources.source 取值一致）。
+ *
+ * 全部来源用 "all" 占位：Base UI 的 Select 不接受空字符串作为选项值，
+ * 提交时再把 "all" 还原成空串（表示不限来源）。
+ */
+const SOURCE_ITEMS: Record<string, string> = {
+  all: "全部来源",
+  cvelistv5: "CVE 列表（cvelistv5）",
+  nvd: "NVD",
+  osv: "OSV",
+  avd: "阿里云漏洞库（AVD）",
+  cnnvd: "CNNVD",
+  cnvd: "CNVD",
 };
 
 /** 每页条数选项。 */
@@ -75,6 +93,10 @@ interface SearchForm {
   softwareName: string;
   version: string;
   keyword: string;
+  /** 漏洞 ID 精准查询（CVE-/CNNVD-/CNVD-/GHSA- 等）。 */
+  id: string;
+  /** 数据来源（"all" 表示不限来源）。 */
+  source: string;
   sort: string;
   pageSize: string;
   includeWithdrawn: boolean;
@@ -89,12 +111,35 @@ const INITIAL_FORM: SearchForm = {
   softwareName: "",
   version: "",
   keyword: "",
-  sort: "cvss",
+  id: "",
+  source: "all",
+  sort: "published_desc",
   pageSize: "20",
   includeWithdrawn: false,
   enableSemantic: false,
   enableRerank: false,
 };
+
+/**
+ * 把表单状态拼成检索请求体。
+ *
+ * 空字段一律省略（而不是传空串），后端据此判断"没填条件"。
+ */
+function buildSearchPayload(form: SearchForm, page: number) {
+  return {
+    software_name: form.softwareName.trim() || undefined,
+    version: form.version.trim() || undefined,
+    keyword: form.keyword.trim() || undefined,
+    id: form.id.trim() || undefined,
+    source: form.source === "all" ? undefined : form.source,
+    sort: form.sort,
+    page,
+    page_size: Number(form.pageSize),
+    include_withdrawn: form.includeWithdrawn,
+    enable_semantic: form.enableSemantic,
+    enable_rerank: form.enableRerank,
+  };
+}
 
 /** 检索页主体。 */
 function SearchWorkbench() {
@@ -108,18 +153,10 @@ function SearchWorkbench() {
     async (nextForm: SearchForm, nextPage: number) => {
       setLoading(true);
       try {
-        const payload = {
-          software_name: nextForm.softwareName.trim() || undefined,
-          version: nextForm.version.trim() || undefined,
-          keyword: nextForm.keyword.trim() || undefined,
-          sort: nextForm.sort,
-          page: nextPage,
-          page_size: Number(nextForm.pageSize),
-          include_withdrawn: nextForm.includeWithdrawn,
-          enable_semantic: nextForm.enableSemantic,
-          enable_rerank: nextForm.enableRerank,
-        };
-        const response = await apiPost<SearchResponse>("/vulnerabilities/search", payload);
+        const response = await apiPost<SearchResponse>(
+          "/vulnerabilities/search",
+          buildSearchPayload(nextForm, nextPage),
+        );
         setResult(response);
         setApplied(nextForm);
       } catch (error) {
@@ -132,12 +169,35 @@ function SearchWorkbench() {
     [],
   );
 
+  // 进页面先拉一次最近更新的漏洞：不填条件时也有内容可看。
+  //
+  // 注意：状态更新必须发生在 await 之后（不能同步调用 runSearch），
+  // 否则会触发 react-hooks/set-state-in-effect 规则。
+  useEffect(() => {
+    let active = true;
+
+    void (async () => {
+      try {
+        const response = await apiPost<SearchResponse>(
+          "/vulnerabilities/search",
+          buildSearchPayload(INITIAL_FORM, 1),
+        );
+        if (active) {
+          setResult(response);
+          setApplied(INITIAL_FORM);
+        }
+      } catch (error) {
+        if (active) toast.error(errorMessage(error));
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
   function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!form.softwareName.trim() && !form.keyword.trim()) {
-      toast.error("请至少填写软件名或关键词");
-      return;
-    }
     void runSearch(form, 1);
   }
 
@@ -153,13 +213,18 @@ function SearchWorkbench() {
   const total = result?.total ?? 0;
   const totalPages = result ? Math.max(1, Math.ceil(total / (result.page_size || 20))) : 1;
 
+  // 详情弹窗里的钻取链接：主编号 → 权威详情页；各来源编号 → 来源详情页。
+  const detailPrimaryUrl = detail ? primaryIdUrl(detail.primary_id) : null;
+  const detailSources = detail?.sources ?? [];
+  const detailRefUrls = safeRefUrls(detail?.ref_urls);
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="space-y-1">
           <h1 className="text-2xl font-semibold tracking-tight">漏洞检索</h1>
           <p className="text-sm text-muted-foreground">
-            按软件名、版本或关键词检索漏洞情报，支持版本命中判定。
+            按软件名、版本、关键词、漏洞 ID 或数据来源检索漏洞情报，支持版本命中判定。
           </p>
         </div>
         {result ? (
@@ -185,7 +250,9 @@ function SearchWorkbench() {
       <Card>
         <CardHeader>
           <CardTitle className="text-base">查询条件</CardTitle>
-          <CardDescription>软件名与关键词至少填写一项；版本用于判断漏洞是否命中当前版本。</CardDescription>
+          <CardDescription>
+            不填任何条件时展示最近更新的漏洞；版本用于判断漏洞是否命中当前版本。
+          </CardDescription>
         </CardHeader>
         <CardContent>
           <form className="space-y-4" onSubmit={handleSubmit}>
@@ -218,12 +285,45 @@ function SearchWorkbench() {
                 />
               </div>
               <div className="space-y-2">
+                <Label htmlFor="vuln-id">漏洞 ID</Label>
+                <Input
+                  id="vuln-id"
+                  value={form.id}
+                  onChange={(event) => setForm({ ...form, id: event.target.value })}
+                  placeholder="例如 CVE-2024-0001"
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="source">来源</Label>
+                <Select
+                  items={SOURCE_ITEMS}
+                  value={form.source}
+                  onValueChange={(value) =>
+                    setForm({ ...form, source: (value as string) ?? "all" })
+                  }
+                >
+                  <SelectTrigger id="source" className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {Object.entries(SOURCE_ITEMS).map(([value, label]) => (
+                      <SelectItem key={value} value={value}>
+                        {label}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">
+                  部分来源（如 NVD）的历史记录已合并为重复条目，默认不展示，勾选「已撤回漏洞」可见。
+                </p>
+              </div>
+              <div className="space-y-2">
                 <Label htmlFor="sort">排序</Label>
                 <Select
                   items={SORT_ITEMS}
                   value={form.sort}
                   onValueChange={(value) =>
-                    setForm({ ...form, sort: (value as string) ?? "cvss" })
+                    setForm({ ...form, sort: (value as string) ?? "published_desc" })
                   }
                 >
                   <SelectTrigger id="sort" className="w-full">
@@ -411,7 +511,7 @@ function SearchWorkbench() {
             </div>
           ) : (
             <div className="rounded-md border border-dashed py-12 text-center text-sm text-muted-foreground">
-              填写软件名或关键词后点击「检索」开始查询。
+              暂无数据。未填写条件时展示最近更新的漏洞。
             </div>
           )}
 
@@ -447,7 +547,23 @@ function SearchWorkbench() {
         <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle>{detail?.title}</DialogTitle>
-            <DialogDescription className="font-mono text-xs">{detail?.primary_id}</DialogDescription>
+            <DialogDescription className="font-mono text-xs">
+              {detail?.primary_id ? (
+                detailPrimaryUrl ? (
+                  <a
+                    href={detailPrimaryUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="underline underline-offset-2 hover:text-foreground"
+                    title="在来源站点查看详情"
+                  >
+                    {detail.primary_id}
+                  </a>
+                ) : (
+                  detail.primary_id
+                )
+              ) : null}
+            </DialogDescription>
           </DialogHeader>
           {detail ? (
             <div className="space-y-4 text-sm">
@@ -482,7 +598,29 @@ function SearchWorkbench() {
                 <div className="sm:col-span-2">
                   <dt className="text-xs text-muted-foreground">来源</dt>
                   <dd className="flex flex-wrap gap-1">
-                    {detail.source_ids.length > 0 ? (
+                    {detailSources.length > 0 ? (
+                      detailSources.map((item) => {
+                        const url = sourceDetailUrl(item.source, item.source_id);
+                        return (
+                          <Badge key={`${item.source}:${item.source_id}`} variant="outline" className="font-mono text-xs">
+                            {url ? (
+                              <a
+                                href={url}
+                                target="_blank"
+                                rel="noreferrer"
+                                title={`在${sourceLabel(item.source)}查看 ${item.source_id}`}
+                                className="underline underline-offset-2 hover:text-foreground"
+                              >
+                                {sourceLabel(item.source)} · {item.source_id}
+                              </a>
+                            ) : (
+                              `${sourceLabel(item.source)} · ${item.source_id}`
+                            )}
+                          </Badge>
+                        );
+                      })
+                    ) : detail.source_ids.length > 0 ? (
+                      // 兜底：后端没给来源明细时，至少把编号列出来。
                       detail.source_ids.map((sourceId) => (
                         <Badge key={sourceId} variant="outline" className="font-mono text-xs">
                           {sourceId}
@@ -494,6 +632,26 @@ function SearchWorkbench() {
                   </dd>
                 </div>
               </dl>
+
+              {detailRefUrls.length > 0 ? (
+                <div>
+                  <h3 className="mb-1 text-xs text-muted-foreground">参考链接</h3>
+                  <ul className="space-y-1">
+                    {detailRefUrls.map((url) => (
+                      <li key={url} className="truncate text-xs">
+                        <a
+                          href={url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="underline underline-offset-2 hover:text-foreground"
+                        >
+                          {url}
+                        </a>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null}
 
               <div>
                 <h3 className="mb-1 text-xs text-muted-foreground">描述</h3>

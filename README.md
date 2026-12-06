@@ -10,8 +10,8 @@
 
 | 能力 | 说明 | 状态 |
 | --- | --- | --- |
-| 多源 ETL | cvelistV5 / NVD / OSV 每日增量同步（OSV 为全量快照包 + ETag 短路）；CNNVD 走手工导入；AVD 为默认关闭的可选补充源 | ✅ |
-| 漏洞检索 | 结构化模糊 + 版本区间判定 + 排序分页；关键字按「标题/描述包含」匹配（命中 trigram 索引）；真实数据量下 P95 263ms（目标 ≤500ms） | ✅ |
+| 多源 ETL | cvelistV5 / NVD / OSV 每日增量同步（OSV 为全量快照包 + ETag 短路）；CNNVD 走手工导入；AVD 为默认关闭的可选补充源（分页抓 NVD 列表 + 非 NVD 列表，纯 Go 现算风控签名，抓到 CVE 即按 CVE 归一合并） | ✅ |
+| 漏洞检索 | 结构化模糊 + 版本区间判定 + 排序分页；关键字按「标题/描述包含」匹配（命中 trigram 索引）；支持按漏洞 ID 精准查询、按数据来源检索；不填条件时返回最近更新的漏洞；真实数据量下 P95 263ms（目标 ≤500ms） | ✅ |
 | 账号与认证 | 单用户模式：显示名默认 DiTing，登录只需密码；会话、TOTP 动态口令二次因子、一次性恢复码与 Passkey（WebAuthn） | 密码登录 ✅，TOTP/恢复码 ✅ M1.5-01/05，浏览器实测 ✅ M1.5-09（见 `docs/browser-compat.md`），Passkey ✅ M1.5-02～04 |
 | MCP 服务 | 自研 Streamable HTTP MCP（2026-07-28 规范，兼带 2025-11-25 兼容层） | ✅ |
 | 管理接口 | MCP 令牌、系统设置（KV 元数据驱动）、审计 | ✅ |
@@ -118,13 +118,32 @@ make build
 | --- | --- | --- |
 | `/admin/tokens` | `/api/v1/mcp-tokens` | MCP 令牌管理：列出、创建（**明文只显示一次**）、吊销 |
 | `/admin/settings` | `/api/v1/settings`、`/api/v1/settings/test` | 系统设置：分组展示、保存、清除单项、连通性测试 |
-| `/admin/etl` | `/api/v1/etl/*` | 同步运维：数据源状态、手动触发同步、向量回填进度 |
+| `/admin/etl` | `/api/v1/etl/*` | 同步运维：数据源状态、手动触发同步、向量回填进度、点「累计条数」查看该来源已入库明细（分页 20 条 / 名称编号模糊搜索 / 按漏洞时间排序） |
 | `/admin/audit` | `/api/v1/audit-logs` | 审计日志：按动作与时间范围只读查询 |
 | `/admin/export` | `/api/v1/export`、`/api/v1/export/templates` | 合规导出：按检索口径导出 CSV/Excel，字段映射可自定义并存成模板 |
 
 系统设置的取值口径是**库中设置优先、环境变量兜底**：`null` 表示清除该项、回到环境变量口径。
 敏感项（向量服务与重排服务的 API Key）存库加密，接口只回显「是否已配置」与末尾提示，不回显明文。
 向量维度（`embedding.dim`）只读——改维度必须走 `diting embedding rebuild` 重建（设计与实现见 docs/superpowers/specs）。
+
+## 漏洞检索
+
+`POST /api/v1/vulnerabilities/search`（前端 `/search`，MCP 工具 `search_vulnerabilities`）的检索条件：
+
+| 参数 | 说明 |
+| --- | --- |
+| `software_name` | 产品名，可命中别名表（如 `nginx` 命中 `Nginx Plus`）；配合 `version` 做版本区间判定 |
+| `version` | 目标版本：版本区间命中记 `range`，精确匹配记 `exact`，无法判定记 `unknown`（宁不过滤不误过滤） |
+| `keyword` | 标题或描述包含该关键字（子串包含、大小写不敏感，命中 trigram 索引） |
+| `id` | 漏洞 ID 精准查询：规范编号（`CVE-` / `CNNVD-` / `CNVD-`）、数据源自己的编号（如 `GHSA-xxxx`、`GO-2022-0387`）或内部 UUID；大小写不敏感 |
+| `source` | 数据来源（`cvelistv5` / `nvd` / `osv` / `avd` …），大小写不敏感；也可以直接填来源编号 |
+| `sort` | `published_desc`（默认）/ `cvss` / `published_asc` / `type` |
+| `page`、`page_size` | 分页，每页最多 100 条 |
+| `include_withdrawn` | 为真时同时返回 `withdrawn` / `rejected` 记录（默认只返回 `active`） |
+
+- **不填任何条件是合法请求**：返回最近更新的漏洞（默认按发布时间倒序）。多源归一后 NVD 等来源的历史记录会被合并为重复条目（状态 `rejected`），因此按这些来源检索默认看不到内容，需勾选「已撤回漏洞」。
+- **默认排序**为发布时间倒序，REST / MCP / 界面三处口径一致。
+- **结果带钻取信息**：每条结果的 `sources` 给出各来源的编号明细（来源名 + 源内编号），`ref_urls` 给出各来源给出的详情页地址。检索页把编号渲染成链接——点 AVD 编号跳阿里云漏洞库详情，点 CVE 编号跳 CVE 官方记录，同一条漏洞的多个来源可以互相跳转。
 
 ## 合规导出
 
@@ -149,6 +168,17 @@ make build
 
 单元测试需要真实 PostgreSQL：绝大多数用例会在独立 schema 里跑真实迁移与真实 SQL。
 CI 用 `pgvector/pgvector:pg16` 服务容器并预装 `vector` 扩展（迁移 0007 起需要）。
+
+## 数据库注释
+
+库里的 15 张表与 129 个字段都带中文注释（迁移 `0009_table_comments`）：表注释说明这张表的职责，
+字段注释说明这一列的语义、取值范围与关键约定（例如 `severity` 的取值集合、
+`system_settings.value` 在 `is_secret` 为真时存的是密文）。查库时直接看注释即可：
+
+```bash
+psql "$DATABASE_URL" -c '\d+ vulnerabilities'   # 带注释的表结构
+psql "$DATABASE_URL" -c "SELECT obj_description('vulnerabilities'::regclass, 'pg_class')"
+```
 
 ## 目录结构
 

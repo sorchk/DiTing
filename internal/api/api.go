@@ -189,6 +189,7 @@ func NewRouter(deps Deps) *gin.Engine {
 
 	// 运维接口（M3-04 / §9）：数据源同步状态与手动触发。仅 admin。
 	ops.GET("/sources", s.handleListETLSources)
+	ops.GET("/sources/:name/records", s.handleListETLSourceRecords)
 	ops.POST("/sources/:name/sync", s.handleTriggerETLSync)
 
 	// 审计日志只读查询（D15）。仅 admin。

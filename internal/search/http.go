@@ -12,6 +12,8 @@ const (
 	ParamSoftwareName     = "software_name"
 	ParamVersion          = "version"
 	ParamKeyword          = "keyword"
+	ParamID               = "id"
+	ParamSource           = "source"
 	ParamSort             = "sort"
 	ParamPage             = "page"
 	ParamPageSize         = "page_size"
@@ -29,6 +31,8 @@ func ParseQuery(values url.Values) (Query, error) {
 		SoftwareName:     strings.TrimSpace(values.Get(ParamSoftwareName)),
 		Version:          strings.TrimSpace(values.Get(ParamVersion)),
 		Keyword:          strings.TrimSpace(values.Get(ParamKeyword)),
+		ID:               strings.TrimSpace(values.Get(ParamID)),
+		Source:           strings.TrimSpace(values.Get(ParamSource)),
 		Sort:             strings.TrimSpace(values.Get(ParamSort)),
 		IncludeWithdrawn: parseBool(values.Get(ParamIncludeWithdrawn)),
 		EnableSemantic:   parseBool(values.Get(ParamEnableSemantic)),
@@ -48,17 +52,14 @@ func ParseQuery(values url.Values) (Query, error) {
 		}
 		q.PageSize = n
 	}
-	if err := q.Validate(); err != nil {
-		return Query{}, err
-	}
 	return q, nil
 }
 
-// Validate 校验查询条件。软件名与关键词至少有一个。
+// Validate 校验查询条件。
+//
+// 空条件是合法的：不填任何检索条件时返回最近更新的漏洞，
+// 所以这里只保留给未来做参数合法性校验用。
 func (q Query) Validate() error {
-	if strings.TrimSpace(q.SoftwareName) == "" && strings.TrimSpace(q.Keyword) == "" {
-		return ErrEmptyQuery
-	}
 	return nil
 }
 

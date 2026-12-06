@@ -2,7 +2,6 @@ package search
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -202,15 +201,138 @@ func TestSearch_UnknownVersionDoesNotFilter(t *testing.T) {
 	}
 }
 
-func TestSearch_EmptyQueryReturnsError(t *testing.T) {
+// 空查询是合法请求：返回最近更新的漏洞（默认按发布时间倒序）。
+func TestSearch_EmptyQueryReturnsLatest(t *testing.T) {
 	pool := newSearchPool(t)
+	ctx := context.Background()
+
+	seed(t, pool, vulnFixture{
+		PrimaryID: "CVE-2024-0001", Title: "旧漏洞", Severity: "low",
+		CVSS: f64(3.0), Published: tm("2024-01-01T00:00:00Z"),
+		VersionFrom: "1.0", VersionTo: "1.9", VersionEnd: true,
+	})
+	seed(t, pool, vulnFixture{
+		PrimaryID: "CVE-2024-0002", Title: "中间漏洞", Severity: "medium",
+		CVSS: f64(5.0), Published: tm("2024-03-01T00:00:00Z"),
+		VersionFrom: "1.0", VersionTo: "1.9", VersionEnd: true,
+	})
+	seed(t, pool, vulnFixture{
+		PrimaryID: "CVE-2024-0003", Title: "最新漏洞", Severity: "critical",
+		CVSS: f64(9.8), Published: tm("2024-05-01T00:00:00Z"),
+		VersionFrom: "1.0", VersionTo: "1.9", VersionEnd: true,
+	})
+
 	svc := New(pool)
-	res, err := svc.Search(context.Background(), Query{})
-	if !errors.Is(err, ErrEmptyQuery) {
-		t.Fatalf("错误 = %v，期望 ErrEmptyQuery", err)
+	res, err := svc.Search(ctx, Query{})
+	if err != nil {
+		t.Fatalf("空条件检索失败：%v", err)
 	}
-	if len(res.Items) != 0 {
-		t.Errorf("空查询不应返回结果，实际 %d 条", len(res.Items))
+	if res.Total != 3 {
+		t.Fatalf("命中数 = %d，期望 3（空条件应返回最近更新的漏洞）", res.Total)
+	}
+	got := ids(res.Items)
+	want := []string{"CVE-2024-0003", "CVE-2024-0002", "CVE-2024-0001"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("第 %d 条 = %q，期望 %q（完整顺序 %v）", i+1, got[i], want[i], got)
+		}
+	}
+}
+
+// 按漏洞 ID 精准查询：规范编号、来源编号、内部 UUID 都要能命中。
+func TestSearch_FilterByID(t *testing.T) {
+	pool := newSearchPool(t)
+	ctx := context.Background()
+
+	seed(t, pool, vulnFixture{
+		PrimaryID: "CVE-2025-47278", Title: "命中漏洞", Severity: "high",
+		CVSS: f64(7.5), Published: tm("2025-01-01T00:00:00Z"),
+		SourceID: "GHSA-4grg-w6v8-c28g", Source: "osv",
+		VersionFrom: "1.0", VersionTo: "1.9", VersionEnd: true,
+	})
+	seed(t, pool, vulnFixture{
+		PrimaryID: "CVE-2024-0002", Title: "无关漏洞", Severity: "low",
+		CVSS: f64(3.0), Published: tm("2024-01-01T00:00:00Z"),
+		VersionFrom: "1.0", VersionTo: "1.9", VersionEnd: true,
+	})
+
+	var uuid string
+	if err := pool.QueryRow(ctx,
+		`SELECT id::text FROM vulnerabilities WHERE primary_id = 'CVE-2025-47278'`).Scan(&uuid); err != nil {
+		t.Fatalf("读取漏洞主键失败：%v", err)
+	}
+
+	svc := New(pool)
+	cases := []struct {
+		name string
+		id   string
+	}{
+		{"规范编号", "CVE-2025-47278"},
+		{"小写编号", "cve-2025-47278"},
+		{"来源编号", "GHSA-4grg-w6v8-c28g"},
+		{"内部 UUID", uuid},
+	}
+	for _, c := range cases {
+		res, err := svc.Search(ctx, Query{ID: c.id})
+		if err != nil {
+			t.Fatalf("%s 检索失败：%v", c.name, err)
+		}
+		if res.Total != 1 {
+			t.Fatalf("%s 命中数 = %d，期望 1", c.name, res.Total)
+		}
+		if len(res.Items) != 1 || res.Items[0].PrimaryID != "CVE-2025-47278" {
+			t.Errorf("%s 命中结果 = %v，期望 CVE-2025-47278", c.name, ids(res.Items))
+		}
+	}
+
+	// 查不到的编号返回空结果，不报错。
+	res, err := svc.Search(ctx, Query{ID: "CVE-1999-9999"})
+	if err != nil {
+		t.Fatalf("检索失败：%v", err)
+	}
+	if res.Total != 0 || len(res.Items) != 0 {
+		t.Errorf("不存在的编号应返回空结果，实际 %d 条", res.Total)
+	}
+}
+
+// 按数据来源过滤。
+func TestSearch_FilterBySource(t *testing.T) {
+	pool := newSearchPool(t)
+	ctx := context.Background()
+
+	seed(t, pool, vulnFixture{
+		PrimaryID: "CVE-2025-47278", Title: "OSV 漏洞", Severity: "high",
+		CVSS: f64(7.5), Published: tm("2025-01-01T00:00:00Z"),
+		SourceID: "GHSA-4grg-w6v8-c28g", Source: "osv",
+		VersionFrom: "1.0", VersionTo: "1.9", VersionEnd: true,
+	})
+	seed(t, pool, vulnFixture{
+		PrimaryID: "CVE-2024-0002", Title: "NVD 漏洞", Severity: "low",
+		CVSS: f64(3.0), Published: tm("2024-01-01T00:00:00Z"),
+		SourceID: "CVE-2024-0002", Source: "nvd",
+		VersionFrom: "1.0", VersionTo: "1.9", VersionEnd: true,
+	})
+
+	svc := New(pool)
+	cases := []struct {
+		source string
+		want   string
+	}{
+		{"osv", "CVE-2025-47278"},
+		{"OSV", "CVE-2025-47278"},
+		{"nvd", "CVE-2024-0002"},
+	}
+	for _, c := range cases {
+		res, err := svc.Search(ctx, Query{Source: c.source})
+		if err != nil {
+			t.Fatalf("来源 %s 检索失败：%v", c.source, err)
+		}
+		if res.Total != 1 {
+			t.Fatalf("来源 %s 命中数 = %d，期望 1", c.source, res.Total)
+		}
+		if len(res.Items) != 1 || res.Items[0].PrimaryID != c.want {
+			t.Errorf("来源 %s 命中结果 = %v，期望 %s", c.source, ids(res.Items), c.want)
+		}
 	}
 }
 
@@ -359,6 +481,62 @@ func TestGet_ByPrimaryID(t *testing.T) {
 
 	if _, ok, err := svc.Get(ctx, "CVE-1999-9999"); err != nil || ok {
 		t.Errorf("不存在的记录应返回 (false, nil)，实际 ok=%v err=%v", ok, err)
+	}
+}
+
+// TestGet_SourcesAndRefURLs 断言按主编号取详情时带来源明细与参考链接。
+//
+// 这里锁住一个曾经踩过的坑：来源查询若拿入参 id（可能是主编号 CVE-xxxx）
+// 去比 vulnerability_id::text，一条都匹配不上，来源列表恒为空——
+// 而前端钻取恰恰依赖这份来源明细。
+func TestGet_SourcesAndRefURLs(t *testing.T) {
+	pool := newSearchPool(t)
+	ctx := context.Background()
+
+	seed(t, pool, vulnFixture{
+		PrimaryID: "CVE-2026-145613", Title: "Windows 权限提升漏洞",
+		Severity: "high", Source: "nvd", SourceID: "CVE-2026-145613",
+		VersionFrom: "1.0", VersionTo: "1.9", VersionEnd: true,
+	})
+
+	// 追加一条 avd 来源记录与参考链接（模拟 AVD 与 NVD 合并到同一行）。
+	var vulnID string
+	if err := pool.QueryRow(ctx,
+		`SELECT id::text FROM vulnerabilities WHERE primary_id = $1`,
+		"CVE-2026-145613").Scan(&vulnID); err != nil {
+		t.Fatalf("读取漏洞主键失败：%v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO vulnerability_sources (vulnerability_id, source, source_id, raw)
+		 VALUES ($1,'avd','AVD-2026-1963026',$2)`,
+		vulnID, []byte(`{}`)); err != nil {
+		t.Fatalf("写入 avd 来源失败：%v", err)
+	}
+	if _, err := pool.Exec(ctx,
+		`UPDATE vulnerabilities SET ref_urls = $2 WHERE id = $1::uuid`,
+		vulnID, []string{"https://avd.aliyun.com/detail?id=AVD-2026-1963026"}); err != nil {
+		t.Fatalf("写入参考链接失败：%v", err)
+	}
+
+	svc := New(pool)
+	it, ok, err := svc.Get(ctx, "CVE-2026-145613")
+	if err != nil {
+		t.Fatalf("查询失败：%v", err)
+	}
+	if !ok {
+		t.Fatal("应查询到记录")
+	}
+	if len(it.SourceIDs) != 2 {
+		t.Fatalf("source_ids = %v，期望 2 条（nvd + avd）", it.SourceIDs)
+	}
+	if len(it.Sources) != 2 {
+		t.Fatalf("sources = %+v，期望 2 条", it.Sources)
+	}
+	if it.Sources[0].Source != "avd" || it.Sources[0].SourceID != "AVD-2026-1963026" {
+		t.Errorf("sources[0] = %+v，期望 avd/AVD-2026-1963026", it.Sources[0])
+	}
+	if len(it.RefURLs) != 1 {
+		t.Fatalf("ref_urls = %v，期望 1 条", it.RefURLs)
 	}
 }
 

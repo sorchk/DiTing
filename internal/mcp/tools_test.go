@@ -177,6 +177,24 @@ func TestHandleJSONRPC_ToolsCall_InvalidArgumentType(t *testing.T) {
 	}
 }
 
+// TestSearchQueryFromArgs_IDAndSource 断言 MCP 工具入参里的 id / source
+// 会被解析进检索参数（按漏洞 ID 精准查询、按数据来源检索）。
+func TestSearchQueryFromArgs_IDAndSource(t *testing.T) {
+	q, err := searchQueryFromArgs(map[string]any{
+		"id":     "CVE-2024-0001",
+		"source": "osv",
+	})
+	if err != nil {
+		t.Fatalf("解析工具入参失败：%v", err)
+	}
+	if q.ID != "CVE-2024-0001" {
+		t.Errorf("id = %q，期望 CVE-2024-0001", q.ID)
+	}
+	if q.Source != "osv" {
+		t.Errorf("source = %q，期望 osv", q.Source)
+	}
+}
+
 // TestSearchQueryFromArgs_EnableFlags 断言 MCP 工具入参里的
 // enable_semantic / enable_rerank 会被真正解析进检索参数（此前只做校验、不生效）。
 func TestSearchQueryFromArgs_EnableFlags(t *testing.T) {

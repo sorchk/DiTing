@@ -22,6 +22,8 @@ var searchInputSchema = map[string]any{
 		"software_name":     map[string]any{"type": "string"},
 		"version":           map[string]any{"type": "string"},
 		"keyword":           map[string]any{"type": "string"},
+		"id":                map[string]any{"type": "string"},
+		"source":            map[string]any{"type": "string"},
 		"sort":              map[string]any{"type": "string", "enum": []string{"cvss", "published_desc", "published_asc", "type"}},
 		"page":              map[string]any{"type": "integer", "minimum": 1},
 		"page_size":         map[string]any{"type": "integer", "minimum": 1, "maximum": 100},
@@ -29,9 +31,21 @@ var searchInputSchema = map[string]any{
 		"enable_semantic":   map[string]any{"type": "boolean"},
 		"enable_rerank":     map[string]any{"type": "boolean"},
 	},
-	"anyOf": []any{
-		map[string]any{"required": []string{"software_name"}},
-		map[string]any{"required": []string{"keyword"}},
+	// 允许一个条件都不给：不填时返回最近更新的漏洞。
+}
+
+// sourceRefsSchema 是"来源明细"字段的 schema：来源名 + 源内编号。
+//
+// 调用方据此钻取到各来源的详情页（AVD、NVD、OSV 等）。
+var sourceRefsSchema = map[string]any{
+	"type": "array",
+	"items": map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"source":    map[string]any{"type": "string"},
+			"source_id": map[string]any{"type": "string"},
+		},
+		"required": []string{"source", "source_id"},
 	},
 }
 
@@ -50,6 +64,8 @@ var searchOutputSchema = map[string]any{
 					"status":        map[string]any{"type": "string"},
 					"version_match": map[string]any{"type": "string"},
 					"source_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"sources":       sourceRefsSchema,
+					"ref_urls":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				},
 				"required": []string{"primary_id", "title", "severity", "status", "version_match", "source_ids"},
 			},
@@ -84,6 +100,8 @@ var getOutputSchema = map[string]any{
 		"status":        map[string]any{"type": "string"},
 		"version_match": map[string]any{"type": "string"},
 		"source_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+		"sources":       sourceRefsSchema,
+		"ref_urls":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 		"description":   map[string]any{"type": "string"},
 	},
 	"required": []string{"primary_id", "title", "severity", "status", "version_match", "source_ids"},
@@ -95,7 +113,7 @@ func toolDefinitions() []any {
 		map[string]any{
 			"name":         ToolSearchVulnerabilities,
 			"title":        "检索漏洞",
-			"description":  "按软件名、版本或关键词检索本地漏洞库。",
+			"description":  "按软件名、版本、关键词、漏洞 ID 或数据来源检索本地漏洞库；不填条件时返回最近更新的漏洞。",
 			"inputSchema":  searchInputSchema,
 			"outputSchema": searchOutputSchema,
 			"annotations": map[string]any{
@@ -147,6 +165,12 @@ func searchQueryFromArgs(args map[string]any) (search.Query, error) {
 		return q, err
 	}
 	if q.Keyword, err = optString(args, "keyword"); err != nil {
+		return q, err
+	}
+	if q.ID, err = optString(args, "id"); err != nil {
+		return q, err
+	}
+	if q.Source, err = optString(args, "source"); err != nil {
 		return q, err
 	}
 	if q.Sort, err = optString(args, "sort"); err != nil {

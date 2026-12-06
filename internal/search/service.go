@@ -68,6 +68,9 @@ const (
 )
 
 // ErrEmptyQuery 查询条件为空：software_name 与 keyword 都未提供。
+//
+// Deprecated: 空查询现在是合法请求——不填任何条件时返回最近更新的漏洞
+// （见 Search 的说明）。该错误保留只为兼容旧调用方。
 var ErrEmptyQuery = errors.New("查询条件为空：software_name 与 keyword 至少需要提供一个")
 
 // Query 是一次结构化检索的入参。
@@ -78,7 +81,22 @@ type Query struct {
 	Version string
 	// Keyword 标题/描述关键词（可空）。
 	Keyword string
-	// Sort 排序方式：cvss（默认）/ published_desc / published_asc / type。
+	// ID 漏洞 ID 精准查询（可空）。
+	//
+	// 支持三种形态：
+	//   - 规范编号（primary_id，如 CVE-2024-0001、CNNVD-2024-001）；
+	//   - 数据源自己的编号（source_id，如 GHSA-xxxx、GO-2022-0387）；
+	//   - 内部 UUID。
+	//
+	// 大小写不敏感：常见前缀（CVE-/CNNVD-/CNVD-）会被归一，
+	// 其余编号同时按原样与全大写两种形态匹配。
+	ID string
+	// Source 数据来源（可空）。
+	//
+	// 匹配 vulnerability_sources.source（nvd / cvelistv5 / osv / avd 等），
+	// 大小写不敏感；同时兼容直接填来源编号（source_id）。
+	Source string
+	// Sort 排序方式：published_desc（默认）/ cvss / published_asc / type。
 	Sort string
 	// Page 页码，从 1 开始；<=0 视为 1。
 	Page int
@@ -98,6 +116,18 @@ type Query struct {
 	EnableRerank bool
 }
 
+// SourceRef 是一条漏洞在某来源下的记录标识。
+//
+// 用途：检索结果要能"钻取"到各来源的详情页，就得知道每个源内编号
+// 属于哪个来源（同一个 CVE-xxxx 在 nvd 与 cvelistv5 下是两个不同的源内编号，
+// 但对应的详情页不一样）。SourceIDs 只是编号列表，SourceRef 带上来源名。
+type SourceRef struct {
+	// Source 是来源标识（cvelistv5 / nvd / osv / cnnvd / cnvd / avd）。
+	Source string `json:"source"`
+	// SourceID 是源内编号（CVE 编号 / AVD 编号 / GHSA 等）。
+	SourceID string `json:"source_id"`
+}
+
 // Item 是一条检索结果。
 //
 // JSON 字段名与 MCP 工具声明的 outputSchema 保持一致（snake_case），
@@ -112,6 +142,10 @@ type Item struct {
 	VersionMatch string     `json:"version_match"`
 	SourceIDs    []string   `json:"source_ids"`
 	Description  string     `json:"description,omitempty"`
+	// Sources 是各来源的编号明细（带来源名），供前端钻取到来源详情页。
+	Sources []SourceRef `json:"sources,omitempty"`
+	// RefURLs 是该漏洞的参考链接集合（各来源给出的详情页地址）。
+	RefURLs []string `json:"ref_urls,omitempty"`
 }
 
 // Result 是一次检索的结果。
@@ -162,9 +196,8 @@ func (s *Service) Search(ctx context.Context, q Query) (Result, error) {
 
 	softwareName := strings.TrimSpace(q.SoftwareName)
 	keyword := strings.TrimSpace(q.Keyword)
-	if softwareName == "" && keyword == "" {
-		return Result{}, ErrEmptyQuery
-	}
+	// 空查询是合法请求：不填任何条件时返回最近更新的漏洞，
+	// 让检索页在用户还没输入时也有内容可看（排序默认 published_desc）。
 
 	page, pageSize := normalizePaging(q.Page, q.PageSize)
 	sort := normalizeSort(q.Sort)
@@ -178,17 +211,29 @@ func (s *Service) Search(ctx context.Context, q Query) (Result, error) {
 
 	// 宽列（标题/描述/等级）是否在主查询里取：
 	//   - 有关键字过滤时必须取（过滤条件就在宽列上）；
-	//   - 没有产品维度时也直接取（走 idx_vuln_text_trgm / idx_vuln_sort_cvss）。
-	// 其余情况（产品维度 + 无关键字）先只取排序需要的窄列，
-	// 再按主键回表补齐宽列——避免为 20 条结果回表几万行漏洞记录。
-	withWide := keyword != "" || !scope.filter
+	//   - 有产品维度时也直接取（命中集合已被产品维度收窄，取宽列代价可接受）。
+	// 其余情况（无产品维度 + 无关键字）先只取排序需要的窄列，
+	// 再按主键回表补齐宽列——避免为 20 条结果回表几十万行漏洞记录。
+	withWide := keyword != "" || scope.filter
 
-	listSQL, args, needRank, err := s.buildSearchQuery(scope, keyword, q.IncludeWithdrawn, sort, page, pageSize, withWide)
+	plan, err := s.buildSearchQuery(scope, q, sort, page, pageSize, withWide)
 	if err != nil {
 		return Result{}, err
 	}
 
-	rows, err := s.pool.Query(ctx, listSQL, args...)
+	// 总数统计与当页查询互不依赖，并行发起。
+	//
+	// 无产品维度时命中集合可能覆盖整表（真库 68 万行），
+	// count(*) OVER () 会把整表物化出来，所以总数单独查一次；
+	// 两次查询都得扫表，串行执行耗时相加，并行后接近单次扫描的耗时。
+	totalCh := make(chan countResult, 1)
+	if plan.countSQL != "" {
+		go func() {
+			totalCh <- s.countHits(ctx, plan)
+		}()
+	}
+
+	rows, err := s.pool.Query(ctx, plan.listSQL, plan.listArgs...)
 	if err != nil {
 		return Result{}, fmt.Errorf("执行检索失败：%w", err)
 	}
@@ -240,6 +285,15 @@ func (s *Service) Search(ctx context.Context, q Query) (Result, error) {
 	}
 	if err := rows.Err(); err != nil {
 		return Result{}, fmt.Errorf("读取检索结果失败：%w", err)
+	}
+
+	// 收总数：单独统计时以统计查询为准（列表查询里的 total 列是占位 0）。
+	if plan.countSQL != "" {
+		c := <-totalCh
+		if c.err != nil {
+			return Result{}, c.err
+		}
+		total = c.total
 	}
 
 	// 宽列回表：主查询没取宽列时，按主键把这一页的几十行补齐。
@@ -298,7 +352,7 @@ func (s *Service) Search(ctx context.Context, q Query) (Result, error) {
 
 	// 版本命中类型：窄列形态没带 rk，这里按当页漏洞回查一次。
 	ranks := map[string]int{}
-	if needRank {
+	if plan.needRank {
 		ranks, err = s.fetchVersionRanks(ctx, scope, vulnIDs)
 		if err != nil {
 			return Result{}, err
@@ -307,7 +361,7 @@ func (s *Service) Search(ctx context.Context, q Query) (Result, error) {
 
 	for _, r := range results {
 		rank := r.rank
-		if needRank {
+		if plan.needRank {
 			if v, ok := ranks[r.id]; ok {
 				rank = v
 			} else {
@@ -328,28 +382,56 @@ func (s *Service) Search(ctx context.Context, q Query) (Result, error) {
 	}
 
 	// 聚合来源 ID：一条漏洞可能有多个来源记录。
+	//
+	// 一次查询同时取三样东西：来源名、源内编号、参考链接。
+	//   - 来源名 + 源内编号：前端据此钻取到各来源的详情页（同一个 CVE 在不同
+	//     来源下的详情页不同，只有编号是不够的）；
+	//   - 参考链接（vulnerabilities.ref_urls）：AVD 等来源给出的详情页地址，
+	//     是"从 CVE 钻到 AVD 详情"的直接入口。
 	if len(vulnIDs) > 0 {
 		srcRows, err := s.pool.Query(ctx,
-			`SELECT vulnerability_id::text, source_id FROM vulnerability_sources
-			 WHERE vulnerability_id = ANY($1::text[]::uuid[]) ORDER BY source, source_id`, vulnIDs)
+			`SELECT vs.vulnerability_id::text, vs.source, vs.source_id,
+			        coalesce(v.ref_urls, '{}'::text[])
+			   FROM vulnerability_sources vs
+			   JOIN vulnerabilities v ON v.id = vs.vulnerability_id
+			  WHERE vs.vulnerability_id = ANY($1::text[]::uuid[])
+			  ORDER BY vs.source, vs.source_id`, vulnIDs)
 		if err != nil {
 			return Result{}, fmt.Errorf("读取漏洞来源失败：%w", err)
 		}
 		defer srcRows.Close()
-		byID := make(map[string][]string, len(vulnIDs))
+		byID := make(map[string][]SourceRef, len(vulnIDs))
+		urlsByID := make(map[string][]string, len(vulnIDs))
 		for srcRows.Next() {
-			var vid, sid string
-			if err := srcRows.Scan(&vid, &sid); err != nil {
+			var (
+				vid     string
+				ref     SourceRef
+				refURLs []string
+			)
+			if err := srcRows.Scan(&vid, &ref.Source, &ref.SourceID, &refURLs); err != nil {
 				return Result{}, fmt.Errorf("读取漏洞来源失败：%w", err)
 			}
-			byID[vid] = append(byID[vid], sid)
+			byID[vid] = append(byID[vid], ref)
+			if len(refURLs) > 0 && len(urlsByID[vid]) == 0 {
+				urlsByID[vid] = refURLs
+			}
 		}
 		if err := srcRows.Err(); err != nil {
 			return Result{}, fmt.Errorf("读取漏洞来源失败：%w", err)
 		}
 		for i := range items {
-			if srcs, ok := byID[vulnIDs[i]]; ok && len(srcs) > 0 {
-				items[i].SourceIDs = srcs
+			refs, ok := byID[vulnIDs[i]]
+			if !ok || len(refs) == 0 {
+				continue
+			}
+			items[i].Sources = refs
+			ids := make([]string, 0, len(refs))
+			for _, ref := range refs {
+				ids = append(ids, ref.SourceID)
+			}
+			items[i].SourceIDs = ids
+			if urls := urlsByID[vulnIDs[i]]; len(urls) > 0 {
+				items[i].RefURLs = urls
 			}
 		}
 	}
@@ -435,23 +517,41 @@ func (s *Service) Get(ctx context.Context, id string) (Item, bool, error) {
 	it.PublishedAt = published
 	it.SourceIDs = []string{}
 
-	srcSQL := `SELECT source_id FROM vulnerability_sources WHERE vulnerability_id::text = $1
-		 ORDER BY source, source_id`
+	// 来源明细：来源名 + 源内编号 + 参考链接（钻取到各来源详情页用）。
+	//
+	// 注意用的是 vulnID（上面查到的行主键）而不是入参 id：
+	// 入参可能是 primary_id（如 CVE-2024-0001），拿它去比 vulnerability_id
+	// 会一条都匹配不上，来源列表就是空的。
+	srcSQL := `SELECT vs.source, vs.source_id, coalesce(v.ref_urls, '{}'::text[])
+			   FROM vulnerability_sources vs
+			   JOIN vulnerabilities v ON v.id = vs.vulnerability_id
+			  WHERE vs.vulnerability_id = $1::uuid
+			  ORDER BY vs.source, vs.source_id`
 	if byUUID {
-		srcSQL = `SELECT source_id FROM vulnerability_sources WHERE vulnerability_id = $1::uuid
-		 ORDER BY source, source_id`
+		srcSQL = `SELECT vs.source, vs.source_id, coalesce(v.ref_urls, '{}'::text[])
+			   FROM vulnerability_sources vs
+			   JOIN vulnerabilities v ON v.id = vs.vulnerability_id
+			  WHERE vs.vulnerability_id = $1::uuid
+			  ORDER BY vs.source, vs.source_id`
 	}
-	rows, err := s.pool.Query(ctx, srcSQL, id)
+	rows, err := s.pool.Query(ctx, srcSQL, vulnID)
 	if err != nil {
 		return Item{}, false, fmt.Errorf("读取漏洞来源失败：%w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var sid string
-		if err := rows.Scan(&sid); err != nil {
+		var (
+			ref     SourceRef
+			refURLs []string
+		)
+		if err := rows.Scan(&ref.Source, &ref.SourceID, &refURLs); err != nil {
 			return Item{}, false, fmt.Errorf("读取漏洞来源失败：%w", err)
 		}
-		it.SourceIDs = append(it.SourceIDs, sid)
+		it.Sources = append(it.Sources, ref)
+		it.SourceIDs = append(it.SourceIDs, ref.SourceID)
+		if len(refURLs) > 0 && len(it.RefURLs) == 0 {
+			it.RefURLs = refURLs
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return Item{}, false, fmt.Errorf("读取漏洞来源失败：%w", err)
@@ -773,8 +873,48 @@ func (s *Service) candidateVersionTuples(ctx context.Context, vendors, products 
 //
 // 返回的 needRank 表示：命中集合是按版本过滤得到的（rk 有意义），
 // 但窄列形态拿不到 rk，需要另外查一次（见 fetchVersionRanks）。
-func (s *Service) buildSearchQuery(scope *productScope, keyword string, includeWithdrawn bool, sort string, page, pageSize int, withWide bool) (string, []any, bool, error) {
-	args := make([]any, 0, 8)
+// searchPlan 是一次检索的 SQL 计划。
+type searchPlan struct {
+	// listSQL 取当页数据的 SQL。
+	listSQL string
+	// listArgs 是 listSQL 的参数。
+	listArgs []any
+	// countSQL 统计命中总数的 SQL；为空表示总数由列表查询的
+	// count(*) OVER () 列给出。
+	//
+	// 产品维度（scope.filter）下命中集合已被收窄，窗口函数代价可接受；
+	// 无产品维度时命中集合可能覆盖整表（真库 68 万行），
+	// 窗口函数会把整表物化出来，必须单独查一次。
+	countSQL string
+	// countArgs 是 countSQL 的参数。
+	countArgs []any
+	// needRank 表示命中集合是按版本过滤得到的，需要另外查一次命中类型。
+	needRank bool
+}
+
+// buildSearchQuery 组装最终检索 SQL 与参数。
+//
+// 产品维度走 CTE：cand（候选产品）→ hits（命中漏洞集合）。
+// 版本过滤通过 keepKeys（命中的版本元组键）在 hits 里收窄，键由 SQL 生成、
+// 原样回传，避免两边口径漂移。
+//
+// 关键：命中集合通过 `v.id = ANY(ARRAY(SELECT vid FROM hits))` 过滤，
+// 而不是 JOIN。实测（65 万条漏洞 / 118 万条受影响产品）：
+//
+//	JOIN 形式 → planner 选 Hash Join + Seq Scan on vulnerabilities（~500ms）
+//	ANY 形式 → planner 选 Index Scan（Index Cond: id = ANY），配合
+//	            vulnerabilities(id) INCLUDE(排序键) 的覆盖索引时
+//	            能走 Index Only Scan，23 万命中集取 20 条只要 ~113ms。
+//
+// 关键字维度走标题+描述的 trigram 匹配。
+//
+// 漏洞 ID 精准查询走 targets CTE（UNION 形态），来源过滤走半连接，
+// 两者都拼在同一个 where 里。
+//
+// 返回的 needRank 表示：命中集合是按版本过滤得到的（rk 有意义），
+// 但窄列形态拿不到 rk，需要另外查一次（见 fetchVersionRanks）。
+func (s *Service) buildSearchQuery(scope *productScope, q Query, sort string, page, pageSize int, withWide bool) (searchPlan, error) {
+	args := make([]any, 0, 10)
 
 	var hitsCTE string
 	if scope.filter {
@@ -802,18 +942,55 @@ func (s *Service) buildSearchQuery(scope *productScope, keyword string, includeW
 		}
 	}
 
+	// 漏洞 ID 精准查询：targets CTE 用 UNION，而不是 WHERE 里的 OR。
+	//
+	// OR 形式（v.primary_id = ... OR v.id IN (SELECT ...)）会让 planner
+	// 选 Seq Scan on vulnerabilities（真库 68 万行 540ms）；
+	// UNION 形式两次索引扫描即可（实测 14ms）。
+	var targetsCTE string
+	if id := strings.TrimSpace(q.ID); id != "" {
+		args = append(args, idMatchCandidates(id))
+		idArg := len(args)
+		if isUUID(id) {
+			args = append(args, id)
+			uuidArg := len(args)
+			targetsCTE = fmt.Sprintf(`targets AS (
+	SELECT id FROM vulnerabilities WHERE primary_id = ANY($%d::text[])
+	UNION
+	SELECT id FROM vulnerabilities WHERE id = $%d::uuid
+	UNION
+	SELECT vulnerability_id AS id FROM vulnerability_sources WHERE source_id = ANY($%d::text[]))`, idArg, uuidArg, idArg)
+		} else {
+			targetsCTE = fmt.Sprintf(`targets AS (
+	SELECT id FROM vulnerabilities WHERE primary_id = ANY($%d::text[])
+	UNION
+	SELECT vulnerability_id AS id FROM vulnerability_sources WHERE source_id = ANY($%d::text[]))`, idArg, idArg)
+		}
+	}
+
 	// 状态过滤：默认排除 withdrawn / rejected。
 	where := "TRUE"
-	if !includeWithdrawn {
+	if !q.IncludeWithdrawn {
 		where += " AND v.status = 'active'"
 	}
 
 	// 关键字过滤：标题或描述里包含关键字（子串包含、大小写不敏感）。
+	keyword := strings.TrimSpace(q.Keyword)
 	if keyword != "" {
 		var clause string
 		args, clause = appendKeywordFilter(args, keyword)
 		where += clause
 	}
+
+	// 来源过滤：按数据来源（nvd / cvelistv5 / osv / avd 等）或来源编号过滤。
+	if source := strings.TrimSpace(q.Source); source != "" {
+		var clause string
+		args, clause = appendSourceFilter(args, source)
+		where += clause
+	}
+
+	// 过滤条件参数（count 查询只用到这些）。
+	filterArgs := append([]any{}, args...)
 
 	args = append(args, pageSize)
 	limitArg := len(args)
@@ -828,39 +1005,216 @@ func (s *Service) buildSearchQuery(scope *productScope, keyword string, includeW
 		cols += `, NULL::text, NULL::text, NULL::text`
 	}
 
-	var sql string
-	if scope.filter {
-		if withWide {
-			// 有关键字过滤时宽列必须一起取（过滤条件在宽列上），
-			// 这时 JOIN 与 ANY 的差别不大，保持 JOIN 形态。
-			sql = `WITH ` + hitsCTE + `
-SELECT ` + cols + `, h.rk, count(*) OVER () AS total
+	// WITH 子句：hits / targets 按需拼接。
+	ctes := make([]string, 0, 2)
+	if hitsCTE != "" {
+		ctes = append(ctes, hitsCTE)
+	}
+	if targetsCTE != "" {
+		ctes = append(ctes, targetsCTE)
+	}
+	withClause := ""
+	if len(ctes) > 0 {
+		withClause = "WITH " + strings.Join(ctes, ",\n") + "\n"
+	}
+	// targets 的挂接方式：targets 很小，直接 JOIN 更快；
+	// 窄列形态（走 ANY 过滤命中集合）用 IN 半连接。
+	targetsJoin := ""
+	targetsWhere := ""
+	if targetsCTE != "" {
+		targetsJoin = "  JOIN targets t ON t.id = v.id\n"
+		targetsWhere = "\n    AND v.id IN (SELECT id FROM targets)"
+	}
+
+	// fastByPublished 表示"可以直接按发布时间倒序走有序索引"的形态。
+	//
+	// 条件：
+	//   - 没有产品维度与关键字过滤（命中集合不是算出来的，只能靠索引顺序取当页）；
+	//   - 没有 ID 过滤（ID 查询走 targets CTE，命中集合很小，不走这条路）；
+	//   - 排序是发布时间倒序（与 idx_vuln_sort_published 的顺序一致）；
+	//   - 来源过滤要么没有，要么是"来源名"形态（能走索引探针）。
+	//
+	// 只有这种形态能安全地加 `published_at IS NOT NULL`：其它形态的命中集合
+	// 本来就可能包含发布时间为空的记录，加了这个条件会漏数据。
+	// 没有发布时间的记录本来就无法参与"按时间排序"，因此总数统计用同一个条件，
+	// 保证列表条数与总数口径一致。
+	sourceRaw := strings.TrimSpace(q.Source)
+	fastByPublished := !scope.filter &&
+		keyword == "" &&
+		strings.TrimSpace(q.ID) == "" &&
+		sort == SortPublishedDes &&
+		(sourceRaw == "" || sourceFilterIndexable(sourceRaw))
+	if fastByPublished {
+		where += " AND v.published_at IS NOT NULL"
+	}
+
+	plan := searchPlan{}
+	switch {
+	case scope.filter && withWide:
+		// 有关键字过滤时宽列必须一起取（过滤条件就在宽列上），
+		// 这时 JOIN 与 ANY 的差别不大，保持 JOIN 形态。
+		plan.listSQL = withClause + `SELECT ` + cols + `, h.rk, count(*) OVER () AS total
   FROM hits h
   JOIN vulnerabilities v ON v.id = h.vid
- WHERE ` + where + `
+` + targetsJoin + ` WHERE ` + where + targetsWhere + `
  ORDER BY ` + orderByClause(sort) + fmt.Sprintf(`
  LIMIT $%d OFFSET $%d`, limitArg, offsetArg)
+	case scope.filter:
+		// 窄列形态：用 ANY 过滤命中集合，让 planner 走索引。
+		plan.listSQL = withClause + `SELECT ` + cols + `, NULL::int AS rk, count(*) OVER () AS total
+  FROM vulnerabilities v
+ WHERE v.id = ANY(ARRAY(SELECT vid FROM hits))` + targetsWhere + `
+    AND ` + where + `
+ ORDER BY ` + orderByClause(sort) + fmt.Sprintf(`
+ LIMIT $%d OFFSET $%d`, limitArg, offsetArg)
+	default:
+		// 无产品维度：命中集合可能覆盖整表，count(*) OVER () 会把整表物化，
+		// 因此总数单独查一次（countSQL），与列表查询并行发起。
+		if fastByPublished {
+			// 索引快路径：ORDER BY published_at DESC 与 idx_vuln_sort_published 一致，
+			// 命中集合靠 EXISTS 索引探针逐行过滤（来源过滤形态），
+			// 直接取当页：真库 68 万行，空条件约 2ms、按来源约 36ms。
+			plan.listSQL = withClause + `SELECT ` + cols + `, 1 AS rk, 0::bigint AS total
+  FROM vulnerabilities v
+ WHERE ` + where + `
+  ORDER BY v.published_at DESC, v.cvss_v3_score DESC NULLS LAST, v.primary_id ASC` + fmt.Sprintf(`
+  LIMIT $%d OFFSET $%d`, limitArg, offsetArg)
 		} else {
-			// 窄列形态：用 ANY 过滤命中集合，让 planner 走索引。
-			sql = `WITH ` + hitsCTE + `
-SELECT ` + cols + `, NULL::int AS rk, count(*) OVER () AS total
+			plan.listSQL = withClause + `SELECT ` + cols + `, 1 AS rk, 0::bigint AS total
   FROM vulnerabilities v
- WHERE v.id = ANY(ARRAY(SELECT vid FROM hits))
-   AND ` + where + `
- ORDER BY ` + orderByClause(sort) + fmt.Sprintf(`
- LIMIT $%d OFFSET $%d`, limitArg, offsetArg)
+` + targetsJoin + ` WHERE ` + where + `
+  ORDER BY ` + orderByClause(sort) + fmt.Sprintf(`
+  LIMIT $%d OFFSET $%d`, limitArg, offsetArg)
 		}
-	} else {
-		sql = `SELECT ` + cols + `, 1 AS rk, count(*) OVER () AS total
+		plan.countSQL = withClause + `SELECT count(*)
   FROM vulnerabilities v
- WHERE ` + where + `
- ORDER BY ` + orderByClause(sort) + fmt.Sprintf(`
- LIMIT $%d OFFSET $%d`, limitArg, offsetArg)
+` + targetsJoin + ` WHERE ` + where
 	}
+	plan.listArgs = args
+	plan.countArgs = filterArgs
 	// 只有走版本过滤的命中集合才需要额外查 rk。
 	// 宽列形态的 hits CTE 里已经带出 h.rk，不用再查一次。
-	needRank := scope.filter && !scope.keepAll && !withWide
-	return sql, args, needRank, nil
+	plan.needRank = scope.filter && !scope.keepAll && !withWide
+	return plan, nil
+}
+
+// countResult 是一次总数统计的结果。
+type countResult struct {
+	total int64
+	err   error
+}
+
+// countHits 统计命中总数。
+//
+// 单独一个方法（而不是内联在 Search 里）是为了让总数查询能与列表查询并行：
+// 两次查询都得扫表，串行执行耗时相加，并行后接近单次扫描的耗时。
+func (s *Service) countHits(ctx context.Context, plan searchPlan) countResult {
+	var total int64
+	if err := s.pool.QueryRow(ctx, plan.countSQL, plan.countArgs...).Scan(&total); err != nil {
+		return countResult{err: fmt.Errorf("统计检索结果失败：%w", err)}
+	}
+	return countResult{total: total}
+}
+
+// idMatchCandidates 生成漏洞 ID 的匹配候选串。
+//
+// 库里的编号口径不完全一致：CVE-/CNNVD-/CNVD- 这类前缀是大写，
+// 而 GHSA- 之类保持入库时的大小写。因此对同一个输入给出两种候选：
+//   - 归一后的串（domain.NormalizePrimaryID：已知前缀大写、其余保持原样）；
+//   - 全大写的串（用户直接输入大写形式时命中）。
+func idMatchCandidates(raw string) []string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	out := make([]string, 0, 2)
+	add := func(s string) {
+		if s == "" {
+			return
+		}
+		for _, exist := range out {
+			if exist == s {
+				return
+			}
+		}
+		out = append(out, s)
+	}
+	add(domain.NormalizePrimaryID(raw))
+	add(strings.ToUpper(raw))
+	return out
+}
+
+// knownSourceNames 是库里出现过的数据来源名（小写）。
+//
+// 命中来源名与命中来源编号（source_id，如 GHSA-xxxx）是两回事：
+// 来源名走 idx_vuln_sources_source_vuln 索引探针，
+// 来源编号只能走 idx_vuln_sources_source_id，两者代价差一个数量级。
+var knownSourceNames = map[string]bool{
+	"cvelistv5": true,
+	"nvd":       true,
+	"osv":       true,
+	"cnnvd":     true,
+	"cnvd":      true,
+	"avd":       true,
+}
+
+// sourceFilterIndexable 报告来源过滤能否走"来源名"形态
+// （即能否用 idx_vuln_sources_source_vuln 做索引探针）。
+func sourceFilterIndexable(raw string) bool {
+	return knownSourceNames[strings.ToLower(strings.TrimSpace(raw))]
+}
+
+// appendSourceFilter 追加"按数据来源过滤"的 SQL 片段。
+//
+// 口径：vulnerability_sources.source 是数据来源名（nvd / cvelistv5 / osv / avd），
+// 大小写不敏感；同时兼容直接填来源编号（source_id，如 GHSA-xxxx）。
+//
+// 形态一（来源名，命中已知来源名）：EXISTS 半连接，条件是
+// (source, vulnerability_id) 的等值对，能走 idx_vuln_sources_source_vuln 索引探针，
+// 与 idx_vuln_sort_published 的有序扫描配合时取当页 20 条约 36ms（真库 68 万行）。
+//
+// 形态二（其余输入）：来源名与来源编号两种口径一起匹配，
+// 两边用 OR 连接，无法走单列索引探针，只能退化成哈希半连接
+// （真库 68 万行约 2.6s）——来源编号本身是精确查询，命中集合通常很小。
+//
+// 注意：来源过滤的**总数**统计天然是重查询：候选集合有 30 多万条，
+// 要与 68 万条漏洞做半连接才能数出「有多少条漏洞属于这个来源」。
+// 索引把这条链路从 2.6s 压到 1.4s，再往下压需要改产品形态
+// （异步计数或按来源维护物化计数），不属于检索层的优化范围。
+func appendSourceFilter(args []any, raw string) ([]any, string) {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return args, ""
+	}
+	if sourceFilterIndexable(name) {
+		// 来源名大小写不敏感：库里统一小写，给出小写/原样/大写三种候选。
+		names := make([]string, 0, 3)
+		for _, c := range []string{strings.ToLower(name), name, strings.ToUpper(name)} {
+			dup := false
+			for _, exist := range names {
+				if exist == c {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				names = append(names, c)
+			}
+		}
+		args = append(args, names)
+		nameArg := len(args)
+		return args, fmt.Sprintf(` AND EXISTS (SELECT 1 FROM vulnerability_sources vs
+    WHERE vs.source = ANY($%d::text[]) AND vs.vulnerability_id = v.id)`, nameArg)
+	}
+	// 来源名与来源编号两种口径一起匹配（兼容库里出现过的自定义来源名）。
+	args = append(args, []string{strings.ToLower(name), name, strings.ToUpper(name)})
+	nameArg := len(args)
+	args = append(args, idMatchCandidates(name))
+	idArg := len(args)
+	return args, fmt.Sprintf(` AND (EXISTS (SELECT 1 FROM vulnerability_sources vs
+    WHERE vs.source = ANY($%d::text[]) AND vs.vulnerability_id = v.id)
+     OR EXISTS (SELECT 1 FROM vulnerability_sources vs
+    WHERE vs.source_id = ANY($%d::text[]) AND vs.vulnerability_id = v.id))`, nameArg, idArg)
 }
 
 // fetchVersionRanks 查询这一页漏洞的版本命中类型。
@@ -946,7 +1300,10 @@ func normalizePaging(page, pageSize int) (int, int) {
 	return page, pageSize
 }
 
-// normalizeSort 归一化排序方式，未识别取值一律按默认（cvss）处理。
+// normalizeSort 归一化排序方式，未识别取值一律按默认（published_desc）处理。
+//
+// 默认按发布时间倒序：不填任何检索条件时，返回的就是最近更新的漏洞；
+// 检索页的排序下拉默认项与之保持一致。
 func normalizeSort(sort string) string {
 	switch strings.ToLower(strings.TrimSpace(sort)) {
 	case SortCVSS:
@@ -958,7 +1315,7 @@ func normalizeSort(sort string) string {
 	case SortType:
 		return SortType
 	default:
-		return SortCVSS
+		return SortPublishedDes
 	}
 }
 

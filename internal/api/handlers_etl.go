@@ -2,6 +2,7 @@
 //
 //	GET  /api/v1/etl/sources            列出数据源及同步状态
 //	POST /api/v1/etl/sources/:name/sync 手动触发某个来源的同步
+//	GET  /api/v1/etl/sources/:name/records 查看某个来源已入库的漏洞明细
 //
 // 语义说明：
 //   - 同步可能跑很久（NVD 首次全量要几十个窗口），因此手动触发是**异步**的：
@@ -12,6 +13,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -65,6 +67,36 @@ type etlRunView struct {
 type etlSourcesResponse struct {
 	// Items 是各来源的同步状态。
 	Items []etlSourceView `json:"items"`
+}
+
+// etlSourceRecordView 是单条漏洞明细的对外视图。
+type etlSourceRecordView struct {
+	// PrimaryID 是漏洞的规范编号。
+	PrimaryID string `json:"primary_id"`
+	// SourceID 是来源自己的编号。
+	SourceID string `json:"source_id"`
+	// Title 是漏洞名称。
+	Title string `json:"title"`
+	// Severity 是危害等级。
+	Severity string `json:"severity"`
+	// Status 是漏洞状态。
+	Status string `json:"status"`
+	// PublishedAt 是漏洞发布时间（可能为空）。
+	PublishedAt *string `json:"published_at"`
+	// ModifiedAt 是漏洞最后修改时间（可能为空）。
+	ModifiedAt *string `json:"modified_at"`
+}
+
+// etlSourceRecordsResponse 是 GET /etl/sources/:name/records 的响应体。
+type etlSourceRecordsResponse struct {
+	// Items 是当前页的漏洞明细。
+	Items []etlSourceRecordView `json:"items"`
+	// Total 是该来源明细的总条数（受关键字过滤影响）。
+	Total int64 `json:"total"`
+	// Page 是当前页码，从 1 开始。
+	Page int `json:"page"`
+	// PageSize 是每页条数。
+	PageSize int `json:"page_size"`
 }
 
 // syncAcceptedResponse 是手动触发同步的响应体。
@@ -127,6 +159,95 @@ func (s *server) handleTriggerETLSync(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusAccepted, syncAcceptedResponse{Source: name, Status: "accepted"})
+}
+
+// handleListETLSourceRecords 列出某个来源已入库的漏洞明细（仅 admin）。
+//
+// 运维界面点击「累计条数」后打开的详情窗口用：
+// 支持分页（默认每页 20 条）、按名称/编号模糊搜索、按漏洞时间排序。
+func (s *server) handleListETLSourceRecords(c *gin.Context) {
+	name := strings.ToLower(strings.TrimSpace(c.Param("name")))
+	if name == "" {
+		respondError(c, http.StatusBadRequest, codeInvalidRequest, "来源不能为空")
+		return
+	}
+
+	// 只允许查已启用的来源：明细接口等于把库里的漏洞数据按来源摊开，
+	// 不该成为探测未配置来源的后门。
+	if !containsSourceName(s.enabledSources(c.Request.Context()), name) {
+		respondError(c, http.StatusBadRequest, codeInvalidRequest,
+			"来源 "+name+" 未启用或不受支持（当前启用："+strings.Join(s.enabledSources(c.Request.Context()), "、")+"）")
+		return
+	}
+
+	sortField := strings.ToLower(strings.TrimSpace(c.Query("sort")))
+	switch sortField {
+	case "", "published_at", "published", "modified_at", "modified":
+	default:
+		respondError(c, http.StatusBadRequest, codeInvalidRequest,
+			"不支持的排序字段："+sortField+"（可用：published_at、modified_at）")
+		return
+	}
+	sortOrder := strings.ToLower(strings.TrimSpace(c.Query("order")))
+	switch sortOrder {
+	case "", "asc", "desc":
+	default:
+		respondError(c, http.StatusBadRequest, codeInvalidRequest,
+			"不支持的排序方向："+sortOrder+"（可用：asc、desc）")
+		return
+	}
+
+	result, err := etl.ListSourceRecords(c.Request.Context(), s.deps.Pool, name, etl.RecordsQuery{
+		Keyword:  c.Query("keyword"),
+		Sort:     sortField,
+		Order:    sortOrder,
+		Page:     queryInt(c, "page", 1),
+		PageSize: queryInt(c, "page_size", etl.RecordsDefaultPageSize),
+	})
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, codeInternal, "查询明细失败")
+		return
+	}
+
+	items := make([]etlSourceRecordView, 0, len(result.Items))
+	for _, rec := range result.Items {
+		item := etlSourceRecordView{
+			PrimaryID: rec.PrimaryID,
+			SourceID:  rec.SourceID,
+			Title:     rec.Title,
+			Severity:  rec.Severity,
+			Status:    rec.Status,
+		}
+		if rec.PublishedAt != nil {
+			v := rec.PublishedAt.UTC().Format(time.RFC3339)
+			item.PublishedAt = &v
+		}
+		if rec.ModifiedAt != nil {
+			v := rec.ModifiedAt.UTC().Format(time.RFC3339)
+			item.ModifiedAt = &v
+		}
+		items = append(items, item)
+	}
+
+	c.JSON(http.StatusOK, etlSourceRecordsResponse{
+		Items:    items,
+		Total:    result.Total,
+		Page:     result.Page,
+		PageSize: result.PageSize,
+	})
+}
+
+// queryInt 读取整型查询参数，缺省或非法时返回 def。
+func queryInt(c *gin.Context, name string, def int) int {
+	raw := strings.TrimSpace(c.Query(name))
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return def
+	}
+	return v
 }
 
 // sourceRunning 判断来源当前是否有一轮同步在跑。

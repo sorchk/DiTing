@@ -26,6 +26,7 @@ import (
 const (
 	etlSourcesTestPath = "/api/v1/etl/sources"
 	etlSyncTestPath    = "/api/v1/etl/sources/:name/sync"
+	etlRecordsTestPath = "/api/v1/etl/sources/:name/records"
 	auditLogsTestPath  = "/api/v1/audit-logs"
 	healthzTestPath    = "/healthz"
 )
@@ -42,6 +43,7 @@ func newOpsEnv(t *testing.T) *searchEnv {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	r.GET(etlSourcesTestPath, env.server.requireAuth(), env.server.requireAdmin(), env.server.handleListETLSources)
+	r.GET(etlRecordsTestPath, env.server.requireAuth(), env.server.requireAdmin(), env.server.handleListETLSourceRecords)
 	r.POST(etlSyncTestPath, env.server.requireAuth(), env.server.requireAdmin(), env.server.handleTriggerETLSync)
 	r.GET(auditLogsTestPath, env.server.requireAuth(), env.server.requireAdmin(), env.server.handleListAuditLogs)
 	r.GET(healthzTestPath, env.server.handleHealthz)
@@ -373,6 +375,72 @@ func TestHealthzUnavailable(t *testing.T) {
 	}
 	if resp.Status != "degraded" || resp.Database != "unavailable" {
 		t.Errorf("健康状态不符：%+v", resp)
+	}
+}
+
+// TestListETLSourceRecordsReturnsRows 断言明细接口返回分页数据与总数。
+func TestListETLSourceRecordsReturnsRows(t *testing.T) {
+	env := newOpsEnv(t)
+	ctx := context.Background()
+
+	if _, err := env.pool.Exec(ctx, `
+		INSERT INTO vulnerabilities (primary_id, title, severity, published_at)
+		VALUES ('CVE-2024-0001', 'Struts 反序列化漏洞', 'high', NOW())`); err != nil {
+		t.Fatalf("写入漏洞失败：%v", err)
+	}
+	if _, err := env.pool.Exec(ctx, `
+		INSERT INTO vulnerability_sources (vulnerability_id, source, source_id, raw)
+		SELECT id, 'osv', 'GHSA-aaaa', '{}'::jsonb FROM vulnerabilities WHERE primary_id = 'CVE-2024-0001'`); err != nil {
+		t.Fatalf("写入来源关联失败：%v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/etl/sources/osv/records?page=1&page_size=20", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: env.cookie})
+	rr := httptest.NewRecorder()
+	env.router.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("状态码应为 200，实际 %d（响应体：%s）", rr.Code, rr.Body.String())
+	}
+	var resp etlSourceRecordsResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("解析响应失败：%v", err)
+	}
+	if resp.Total != 1 || len(resp.Items) != 1 {
+		t.Fatalf("应返回 1 条明细，实际 total=%d items=%d", resp.Total, len(resp.Items))
+	}
+	if resp.Page != 1 || resp.PageSize != 20 {
+		t.Errorf("分页参数不符：page=%d page_size=%d", resp.Page, resp.PageSize)
+	}
+	if resp.Items[0].PrimaryID != "CVE-2024-0001" || resp.Items[0].SourceID != "GHSA-aaaa" {
+		t.Errorf("明细内容不符：%+v", resp.Items[0])
+	}
+}
+
+// TestListETLSourceRecordsRejectsUnknownSource 断言未启用的来源被拒绝。
+func TestListETLSourceRecordsRejectsUnknownSource(t *testing.T) {
+	env := newOpsEnv(t)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/etl/sources/cnnvd/records", nil)
+	req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: env.cookie})
+	rr := httptest.NewRecorder()
+	env.router.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("未启用的来源应返回 400，实际 %d（响应体：%s）", rr.Code, rr.Body.String())
+	}
+}
+
+// TestListETLSourceRecordsRequiresSession 断言未登录时返回 401。
+func TestListETLSourceRecordsRequiresSession(t *testing.T) {
+	env := newOpsEnv(t)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/etl/sources/osv/records", nil)
+	rr := httptest.NewRecorder()
+	env.router.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("未带会话应返回 401，实际 %d", rr.Code)
 	}
 }
 

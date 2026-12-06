@@ -47,6 +47,10 @@ export interface SearchPayload {
   software_name?: string;
   version?: string;
   keyword?: string;
+  /** 漏洞 ID 精准查询（CVE-/CNNVD-/CNVD-/GHSA- 等）。 */
+  id?: string;
+  /** 数据来源（nvd / cvelistv5 / osv / avd 等）。 */
+  source?: string;
   sort?: string;
   page?: number;
   page_size?: number;
@@ -54,6 +58,12 @@ export interface SearchPayload {
 }
 
 /** 单条检索结果。 */
+/** 漏洞在某来源下的记录（来源名 + 源内编号），用于钻取到来源详情页。 */
+export interface SearchSource {
+  source: string;
+  source_id: string;
+}
+
 export interface SearchItem {
   primary_id: string;
   title: string;
@@ -61,6 +71,10 @@ export interface SearchItem {
   status: string;
   version_match: "exact" | "range" | "unknown" | string;
   source_ids: string[];
+  /** 各来源的编号明细（含来源名），可钻取到来源详情页。 */
+  sources: SearchSource[];
+  /** 各来源给出的详情页 / 参考链接。 */
+  ref_urls: string[];
   description: string;
   cvss_v3_score: number | null;
   published_at: string | null;
@@ -118,6 +132,36 @@ export interface ETLSourcesResponse {
 export interface ETLSyncAcceptedResponse {
   source: string;
   status: string;
+}
+
+/** 单条漏洞明细（GET /etl/sources/:name/records 的一项）。 */
+export interface ETLSourceRecord {
+  /** 漏洞规范编号（如 CVE-2024-1234）。 */
+  primary_id: string;
+  /** 来源自己的编号（如 GHSA-xxxx）。 */
+  source_id: string;
+  /** 漏洞名称。 */
+  title: string;
+  /** 危害等级。 */
+  severity: string;
+  /** 漏洞状态。 */
+  status: string;
+  /** 发布时间（可能为空）。 */
+  published_at: string | null;
+  /** 最后修改时间（可能为空）。 */
+  modified_at: string | null;
+}
+
+/** 数据源已入库明细（GET /etl/sources/:name/records）。 */
+export interface ETLSourceRecordsResponse {
+  /** 当前页的明细。 */
+  items: ETLSourceRecord[];
+  /** 明细总条数（受关键字过滤影响）。 */
+  total: number;
+  /** 当前页码，从 1 开始。 */
+  page: number;
+  /** 每页条数。 */
+  page_size: number;
 }
 
 /** 向量回填进度（GET /etl/backfill）。 */

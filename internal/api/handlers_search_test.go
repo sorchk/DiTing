@@ -183,6 +183,10 @@ type searchFixture struct {
 	VersionRangeRaw     string
 	// WithSource 为真时写入一条来源记录。
 	WithSource bool
+	// RefURLs 写入漏洞的参考链接（详情页地址）。
+	RefURLs []string
+	// ExtraSources 追加的来源记录（来源名 + 源内编号）。
+	ExtraSources [][2]string
 }
 
 // seedSearchFixture 写入一条漏洞 + 受影响产品（可选来源记录）。
@@ -225,6 +229,23 @@ func seedSearchFixture(t *testing.T, pool *pgxpool.Pool, f searchFixture) {
 			 VALUES ($1,$2,$3,$4)`,
 			vulnID, "nvd", f.PrimaryID, []byte(`{}`)); err != nil {
 			t.Fatalf("写入来源失败：%v", err)
+		}
+	}
+
+	for _, s := range f.ExtraSources {
+		if _, err := pool.Exec(t.Context(),
+			`INSERT INTO vulnerability_sources (vulnerability_id, source, source_id, raw)
+			 VALUES ($1,$2,$3,$4)`,
+			vulnID, s[0], s[1], []byte(`{}`)); err != nil {
+			t.Fatalf("写入来源失败：%v", err)
+		}
+	}
+
+	if len(f.RefURLs) > 0 {
+		if _, err := pool.Exec(t.Context(),
+			`UPDATE vulnerabilities SET ref_urls = $2 WHERE id = $1::uuid`,
+			vulnID, f.RefURLs); err != nil {
+			t.Fatalf("写入参考链接失败：%v", err)
 		}
 	}
 
@@ -274,16 +295,64 @@ func TestHandleSearch_RequiresLogin(t *testing.T) {
 	}
 }
 
-// TestHandleSearch_EmptyRequest 断言既没有请求体也没有查询参数时返回 400。
+// TestHandleSearch_EmptyRequest 断言既没有请求体也没有查询参数时返回 200：
+// 空条件是合法请求，内容是最近更新的漏洞。
 func TestHandleSearch_EmptyRequest(t *testing.T) {
 	e := newSearchEnv(t)
 
+	seedSearchFixture(t, e.pool, searchFixture{
+		PrimaryID: "CVE-2024-0001", Title: "旧漏洞", Severity: "low",
+		CVSS: searchFloat(3.0), Published: searchTime("2024-01-01T00:00:00Z"),
+	})
+	seedSearchFixture(t, e.pool, searchFixture{
+		PrimaryID: "CVE-2024-0002", Title: "新漏洞", Severity: "critical",
+		CVSS: searchFloat(9.8), Published: searchTime("2024-05-01T00:00:00Z"),
+	})
+
 	rr := e.search(t, searchTestPath, "")
-	if rr.Code != http.StatusBadRequest {
-		t.Fatalf("空请求应返回 400，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
+	if rr.Code != http.StatusOK {
+		t.Fatalf("空请求应返回 200，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
 	}
-	if code := searchErrorCode(t, rr); code != codeInvalidRequest {
-		t.Errorf("错误码 = %q，期望 %q", code, codeInvalidRequest)
+	resp := decodeSearchResponse(t, rr)
+	if resp.Total != 2 {
+		t.Fatalf("命中数 = %d，期望 2（空条件应返回最近更新的漏洞）", resp.Total)
+	}
+	if len(resp.Items) != 2 || resp.Items[0].PrimaryID != "CVE-2024-0002" {
+		t.Errorf("结果 = %+v，期望第一条是 CVE-2024-0002", resp.Items)
+	}
+}
+
+// TestHandleSearch_FilterByIDAndSource 断言按漏洞 ID 与数据来源过滤可用。
+func TestHandleSearch_FilterByIDAndSource(t *testing.T) {
+	e := newSearchEnv(t)
+
+	seedSearchFixture(t, e.pool, searchFixture{
+		PrimaryID: "CVE-2025-47278", Title: "命中漏洞", Severity: "high",
+		CVSS: searchFloat(7.5), Published: searchTime("2025-01-01T00:00:00Z"),
+		WithSource: true,
+	})
+	seedSearchFixture(t, e.pool, searchFixture{
+		PrimaryID: "CVE-2024-0002", Title: "无关漏洞", Severity: "low",
+		CVSS: searchFloat(3.0), Published: searchTime("2024-01-01T00:00:00Z"),
+	})
+
+	rr := e.search(t, searchTestPath, `{"id":"CVE-2025-47278"}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("按 ID 检索应返回 200，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
+	}
+	resp := decodeSearchResponse(t, rr)
+	if resp.Total != 1 || len(resp.Items) != 1 || resp.Items[0].PrimaryID != "CVE-2025-47278" {
+		t.Errorf("按 ID 检索结果 = %+v，期望只命中 CVE-2025-47278", resp.Items)
+	}
+
+	// 来源过滤：只有写了来源记录的那条命中。
+	rr = e.search(t, searchTestPath, `{"source":"nvd"}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("按来源检索应返回 200，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
+	}
+	resp = decodeSearchResponse(t, rr)
+	if resp.Total != 1 || len(resp.Items) != 1 || resp.Items[0].PrimaryID != "CVE-2025-47278" {
+		t.Errorf("按来源检索结果 = %+v，期望只命中 CVE-2025-47278", resp.Items)
 	}
 }
 
@@ -419,6 +488,45 @@ func TestHandleSearch_SourceIDsEmptyArray(t *testing.T) {
 	}
 	if strings.Contains(rr.Body.String(), `"source_ids":null`) {
 		t.Errorf("响应体不应包含 \"source_ids\":null，实际：%s", rr.Body.String())
+	}
+}
+
+// TestHandleSearch_SourcesAndRefURLs 断言检索结果带来源明细与参考链接：
+// 前端靠它们把编号渲染成链接（从 CVE 钻到 AVD 详情、再从 AVD 钻回 CVE）。
+func TestHandleSearch_SourcesAndRefURLs(t *testing.T) {
+	e := newSearchEnv(t)
+
+	seedSearchFixture(t, e.pool, searchFixture{
+		PrimaryID: "CVE-2026-145613", Title: "Windows 权限提升漏洞",
+		VersionFrom: "1.0", VersionTo: "1.9", VersionEndInclusive: true,
+		WithSource:   true,
+		RefURLs:      []string{"https://avd.aliyun.com/detail?id=AVD-2026-1963026"},
+		ExtraSources: [][2]string{{"avd", "AVD-2026-1963026"}},
+	})
+	seedSearchAlias(t, e.pool, "nginx", "f5", "nginx")
+
+	rr := e.search(t, searchTestPath, `{"software_name":"nginx"}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("检索应返回 200，实际 HTTP %d（响应体 %s）", rr.Code, rr.Body.String())
+	}
+	resp := decodeSearchResponse(t, rr)
+	if len(resp.Items) != 1 {
+		t.Fatalf("items 条数 = %d，期望 1", len(resp.Items))
+	}
+	item := resp.Items[0]
+
+	if len(item.Sources) != 2 {
+		t.Fatalf("sources 条数 = %d，期望 2（nvd + avd）：%+v", len(item.Sources), item.Sources)
+	}
+	// 按来源名排序：avd 在前，nvd 在后。
+	if item.Sources[0].Source != "avd" || item.Sources[0].SourceID != "AVD-2026-1963026" {
+		t.Errorf("sources[0] = %+v，期望 avd/AVD-2026-1963026", item.Sources[0])
+	}
+	if item.Sources[1].Source != "nvd" || item.Sources[1].SourceID != "CVE-2026-145613" {
+		t.Errorf("sources[1] = %+v，期望 nvd/CVE-2026-145613", item.Sources[1])
+	}
+	if len(item.RefURLs) != 1 || !strings.Contains(item.RefURLs[0], "AVD-2026-1963026") {
+		t.Errorf("ref_urls = %v，期望含 AVD 详情页链接", item.RefURLs)
 	}
 }
 

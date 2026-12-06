@@ -5,6 +5,7 @@
 // 对应接口：
 //   GET  /api/v1/etl/sources             列出数据源及同步状态
 //   POST /api/v1/etl/sources/:name/sync  手动触发某个来源的同步（异步）
+//   GET  /api/v1/etl/sources/:name/records 查询某个来源已入库的漏洞明细
 //   GET  /api/v1/etl/backfill            查询向量回填进度
 
 import { useCallback, useEffect, useState } from "react";
@@ -31,6 +32,7 @@ import type {
   ETLSourcesResponse,
   ETLSyncAcceptedResponse,
 } from "@/lib/types";
+import { SourceRecordsDialog } from "./source-records-dialog";
 
 /** 同步状态文案。 */
 const SYNC_STATUS_LABELS: Record<string, string> = {
@@ -59,6 +61,8 @@ function EtlAdmin() {
   const [backfill, setBackfill] = useState<BackfillProgressResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [triggering, setTriggering] = useState<string | null>(null);
+  // 当前查看明细的来源；点「累计条数」打开明细窗口。
+  const [recordsSource, setRecordsSource] = useState<string | null>(null);
 
   // 只取数据，不改状态：状态更新放在调用方，这样首屏加载可以在 effect 里
   // 避免同步 setState（React 会警告级联渲染）。
@@ -207,7 +211,15 @@ function EtlAdmin() {
                         {formatDateTime(source.last_success_at)}
                       </TableCell>
                       <TableCell className="tabular-nums">
-                        {source.records_total.toLocaleString("zh-CN")}
+                        <Button
+                          variant="link"
+                          size="xs"
+                          className="h-auto p-0 tabular-nums"
+                          title={`查看 ${source.source} 已入库明细`}
+                          onClick={() => setRecordsSource(source.source)}
+                        >
+                          {source.records_total.toLocaleString("zh-CN")}
+                        </Button>
                       </TableCell>
                       <TableCell className="text-sm text-muted-foreground">
                         {source.recent_run ? (
@@ -311,6 +323,15 @@ function EtlAdmin() {
           )}
         </CardContent>
       </Card>
+
+      {/* 明细窗口按来源 key 重建，切换来源时内部状态（关键字、页码）自然重置。 */}
+      {recordsSource ? (
+        <SourceRecordsDialog
+          key={recordsSource}
+          source={recordsSource}
+          onClose={() => setRecordsSource(null)}
+        />
+      ) : null}
     </div>
   );
 }

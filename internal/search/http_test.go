@@ -1,7 +1,6 @@
 package search
 
 import (
-	"errors"
 	"net/url"
 	"testing"
 )
@@ -34,10 +33,31 @@ func TestParseQuery_ReadsAllParams(t *testing.T) {
 	}
 }
 
-func TestParseQuery_EmptyReturnsError(t *testing.T) {
-	_, err := ParseQuery(url.Values{})
-	if !errors.Is(err, ErrEmptyQuery) {
-		t.Fatalf("错误 = %v，期望 ErrEmptyQuery", err)
+// 空条件是合法请求：不填任何条件时返回最近更新的漏洞。
+func TestParseQuery_EmptyIsAllowed(t *testing.T) {
+	q, err := ParseQuery(url.Values{})
+	if err != nil {
+		t.Fatalf("空条件不应报错，实际 %v", err)
+	}
+	if q.SoftwareName != "" || q.Keyword != "" || q.ID != "" || q.Source != "" {
+		t.Errorf("空条件解析结果应全为空：%+v", q)
+	}
+}
+
+// 漏洞 ID 与来源参数要能解析出来。
+func TestParseQuery_ReadsIDAndSource(t *testing.T) {
+	q, err := ParseQuery(url.Values{
+		ParamID:     {" CVE-2024-0001 "},
+		ParamSource: {" osv "},
+	})
+	if err != nil {
+		t.Fatalf("解析失败：%v", err)
+	}
+	if q.ID != "CVE-2024-0001" {
+		t.Errorf("漏洞 ID = %q，期望 CVE-2024-0001", q.ID)
+	}
+	if q.Source != "osv" {
+		t.Errorf("来源 = %q，期望 osv", q.Source)
 	}
 }
 
@@ -85,9 +105,13 @@ func TestParseQuery_BooleanValues(t *testing.T) {
 	}
 }
 
-func TestParseQuery_WhitespaceOnlyIsEmpty(t *testing.T) {
-	_, err := ParseQuery(url.Values{ParamSoftwareName: {"   "}})
-	if !errors.Is(err, ErrEmptyQuery) {
-		t.Fatalf("错误 = %v，期望 ErrEmptyQuery（纯空白视为空）", err)
+// 纯空白视为没填（不是错误）。
+func TestParseQuery_WhitespaceOnlyIsEmptyValue(t *testing.T) {
+	q, err := ParseQuery(url.Values{ParamSoftwareName: {"   "}})
+	if err != nil {
+		t.Fatalf("纯空白不应报错，实际 %v", err)
+	}
+	if q.SoftwareName != "" {
+		t.Errorf("软件名 = %q，期望空串（纯空白视为没填）", q.SoftwareName)
 	}
 }

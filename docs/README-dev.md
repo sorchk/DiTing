@@ -45,6 +45,7 @@ $EDITOR .env
 - 迁移 SQL 位于 `internal/store/migrations/`，由 `internal/store/migrate.go` 内嵌执行，带 advisory lock 与校验和。
 - `docs/db/` 下有等价的**人工升级脚本**（文件名格式：`年-月-日-v当前版本号-功能名.sql`），用于手工执行场景。
 - `internal/store/migrate_test.go` 会把两条路径分别建库执行并**逐列 / 逐约束 / 逐索引比对**，防止文档脚本与内嵌迁移走样。
+- 表与字段的中文注释写在迁移 `0009_table_comments.sql` 里（`COMMENT ON` 天然幂等）。该迁移一旦发布到目标库就不可再改（迁移器校验 checksum），此后新增表或字段需要另开一个迁移补上注释，不要回头改 0009。
 
 ### 测试隔离
 

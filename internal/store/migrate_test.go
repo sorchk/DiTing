@@ -211,6 +211,12 @@ func TestMigrate_CreatesVulnerabilityTables(t *testing.T) {
 			t.Errorf("缺少索引 %s", name)
 		}
 	}
+
+	// 来源过滤索引（迁移 0010）：「来源 × 漏洞」等值对必须能一次索引探针命中，
+	// 否则按数据来源检索会退化成全表扫描。
+	if !hasIndex(t, pool, "idx_vuln_sources_source_vuln") {
+		t.Error("缺少索引 idx_vuln_sources_source_vuln")
+	}
 }
 
 // TestMigrate_RecordsVulnSourcesNormalizedMigration 断言迁移记录表里
@@ -1666,6 +1672,8 @@ func TestDocsDbScripts_MatchMigrations(t *testing.T) {
 		"../../docs/db/2026-12-05-v0.4.0-single-user-settings.sql",
 		"../../docs/db/2026-12-05-v0.4.0-drop-users.sql",
 		"../../docs/db/2026-12-06-v0.4.0-embedding-retry-backoff.sql",
+		"../../docs/db/2026-12-06-v0.6.3-table-comments.sql",
+		"../../docs/db/2026-12-06-v0.6.4-vuln-sources-source-index.sql",
 	}
 	for _, path := range scripts {
 		body := docsScriptBody(t, path)
@@ -1769,6 +1777,8 @@ func TestMigrate_CoexistsWithDocsScripts(t *testing.T) {
 		"../../docs/db/2026-12-05-v0.4.0-single-user-settings.sql",
 		"../../docs/db/2026-12-05-v0.4.0-drop-users.sql",
 		"../../docs/db/2026-12-06-v0.4.0-embedding-retry-backoff.sql",
+		"../../docs/db/2026-12-06-v0.6.3-table-comments.sql",
+		"../../docs/db/2026-12-06-v0.6.4-vuln-sources-source-index.sql",
 	}
 	for _, path := range scripts {
 		if _, err := pool.Exec(ctx, docsScriptBody(t, path)); err != nil {
@@ -1858,6 +1868,8 @@ func TestDocsScript_MatchesMigrationVerbatim(t *testing.T) {
 	}{
 		{"migrations/0007_single_user_settings.sql", "../../docs/db/2026-12-05-v0.4.0-single-user-settings.sql"},
 		{"migrations/0008_drop_users.sql", "../../docs/db/2026-12-05-v0.4.0-drop-users.sql"},
+		{"migrations/0009_table_comments.sql", "../../docs/db/2026-12-06-v0.6.3-table-comments.sql"},
+		{"migrations/0010_vuln_sources_source_index.sql", "../../docs/db/2026-12-06-v0.6.4-vuln-sources-source-index.sql"},
 	}
 	for _, c := range cases {
 		migrationRaw, err := os.ReadFile(c.migrationPath)
@@ -1970,5 +1982,85 @@ func TestMigration_NoPublicQualifiedNames(t *testing.T) {
 	}
 	if body := stripSQLCommentsAndBlanks(string(raw)); strings.Contains(body, "public.") {
 		t.Errorf("迁移 %s 不应使用 public. 限定名（守卫与搬迁语句必须同口径）", migrationPath)
+	}
+}
+
+// TestMigrate_AddsChineseTableAndColumnComments 断言迁移 0009 给全部表与字段
+// 补上了中文注释：表注释说清表的职责，字段注释说清语义、取值范围与关键约定。
+//
+// 背景：表结构从 0001 演进到 0008 之后，DDL 里只有零散的行内注释，
+// 数据库自身（obj_description / col_description）没有任何说明。
+// 看库时只能看到字段名，不知道这一列是什么口径，只能回仓库读 DDL 与 Go 代码。
+// 本用例锁住「注释必须存在且必须是中文」，防止后续加列时漏注释。
+func TestMigrate_AddsChineseTableAndColumnComments(t *testing.T) {
+	pool := testsupport.NewTestDB(t)
+	ctx := context.Background()
+
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatalf("Migrate 返回错误：%v", err)
+	}
+	schema := currentSchema(t, pool)
+
+	// 中文判定：注释里至少要有一个汉字。
+	hasHan := regexp.MustCompile(`\p{Han}`)
+
+	// 1) 表注释：业务表都要有。
+	tables := []string{
+		"schema_migrations", "sessions", "auth_challenges", "mcp_tokens", "audit_logs",
+		"vulnerabilities", "vulnerability_sources", "affected_products", "product_aliases",
+		"sync_state", "sync_runs", "embedding_jobs", "embedding_meta",
+		"export_templates", "system_settings",
+	}
+	for _, tbl := range tables {
+		var comment string
+		if err := pool.QueryRow(ctx, `
+			SELECT COALESCE(obj_description(c.oid, 'pg_class'), '')
+			FROM pg_class c
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = $1 AND c.relname = $2`, schema, tbl).Scan(&comment); err != nil {
+			t.Fatalf("读取表 %s 的注释失败：%v", tbl, err)
+		}
+		if comment == "" {
+			t.Errorf("表 %s 缺少表注释", tbl)
+			continue
+		}
+		if !hasHan.MatchString(comment) {
+			t.Errorf("表 %s 的注释不是中文：%q", tbl, comment)
+		}
+	}
+
+	// 2) 字段注释：每个列都要有，且必须是中文。
+	rows, err := pool.Query(ctx, `
+		SELECT c.relname, a.attname, COALESCE(col_description(c.oid, a.attnum), '')
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+		WHERE n.nspname = $1 AND c.relkind = 'r'
+		ORDER BY c.relname, a.attnum`, schema)
+	if err != nil {
+		t.Fatalf("查询列注释失败：%v", err)
+	}
+	defer rows.Close()
+
+	total := 0
+	for rows.Next() {
+		var tbl, col, comment string
+		if err := rows.Scan(&tbl, &col, &comment); err != nil {
+			t.Fatalf("扫描列注释失败：%v", err)
+		}
+		total++
+		if comment == "" {
+			t.Errorf("字段 %s.%s 缺少字段注释", tbl, col)
+			continue
+		}
+		if !hasHan.MatchString(comment) {
+			t.Errorf("字段 %s.%s 的注释不是中文：%q", tbl, col, comment)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("遍历列注释失败：%v", err)
+	}
+	if total == 0 {
+		t.Fatal("未采集到任何列注释，用例无效")
 	}
 }
