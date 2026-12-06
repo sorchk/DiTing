@@ -4,8 +4,9 @@
 // 独立的 schema（diting_test_<pid>_<unixnano>），测试结束后自动删除该 schema。
 //
 // 为什么用独立 schema 而不是独立数据库：
-// 本项目使用远程实例 127.0.0.1:5436/diting，账号 diting 没有 CREATEDB 权限，
-// 无法创建/删除独立数据库，因此改为在同一个库里用独立 schema 做隔离。
+// 本项目使用项目自有的 PostgreSQL 实例（地址写在部署环境的 .env 里，不在仓库中固定），
+// 账号 diting 没有 CREATEDB 权限，无法创建/删除独立数据库，
+// 因此改为在同一个库里用独立 schema 做隔离。
 //
 // 已知风险（务必遵守）：
 // 测试连接的 search_path 是 "<测试 schema>, public"。public 必须在 search_path 里，

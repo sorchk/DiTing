@@ -109,7 +109,7 @@ published_at, primary_id, status)`。**缺一不可**：只有前者 P95=468ms�
 
 - 模块路径固定为 `github.com/diting/diting`。
 - Go 工具链在仓库内：`.toolchain/go`，每个 shell 先 `source .toolchain/env.sh`（提供 `PATH`、`GOPATH`、`GOMODCACHE`、`GOCACHE`）。Go 版本 1.27.4 linux/arm64。
-- 数据库：使用项目自有**远程实例** `127.0.0.1:5436/diting`（账号 `diting`，口令见仓库本地 `.env`，不提交）。PostgreSQL 18.3。**不使用任何容器**：仓库不再提供 `deploy/docker-compose.yml`，也不得自行启动容器或本地数据库服务。
+- 数据库：使用项目自有**实例**（示例地址 `127.0.0.1:5436/diting`，实际地址与口令见仓库本地 `.env`，不提交）。PostgreSQL 18.3。**不使用任何容器**：仓库不再提供 `deploy/docker-compose.yml`，也不得自行启动容器或本地数据库服务。
 - 远程账号权限：`diting` **无 CREATEDB、无 superuser**；`pg_trgm` 是 trusted 扩展、已批准装到 `public`；`vector` 扩展该账号装不了，由用户在 M2 之前手动安装。
 - 集成测试一律用 `internal/testsupport` 在应用库 `diting` 内用**独立 schema** 隔离（`diting_test_<pid>_<unixnano>`），连接池 `search_path` 设为 `<schema>, public`；测试结束 `DROP SCHEMA ... CASCADE`。不得在 `public` schema 建表，也不得执行 `diting migrate`（应用表等迁移全部写完后再一次性建）。
 - **已知风险**：`search_path` 含 `public`，测试代码里拼错的表名会静默落到 `public` 的真实表上。测试代码一律使用不带 schema 前缀的表名，禁止硬编码 `public.` 前缀，禁止使用 `public` 中已存在的表。

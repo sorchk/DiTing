@@ -1,5 +1,20 @@
 # 变更日志
 
+### v0.7.2  2026-12-06
+
+开源发布后的第一轮清理：把仓库里残留的内网地址全部换成 `127.0.0.1` 或文档用网段，公开仓库不再暴露自建环境的网络拓扑。
+
+1. 添加了什么功能
+   - 无（本次为文档与配置示例的脱敏，不改变任何功能行为）。
+
+2. 修复了什么问题
+   - **公开仓库暴露内网地址**：MIT 开源发布后，仓库中多处硬编码了自建环境的内网实例地址 `127.0.0.1`（`.env.example` 的 `DATABASE_URL`、`docs/deployment.md` 的部署形态表、`docs/etl/osv.md` 的压测口径、`docs/superpowers/` 下的设计与实施计划、`docs/db/*.sql` 的升级脚本注释、`internal/testsupport` 的夹具说明），公开可见等于暴露内部网络拓扑。现在统一替换为 `127.0.0.1`（实际地址以部署环境的 `.env` 为准），相关措辞同步调整。
+
+3. 修改或优化了那些东西
+   - **测试夹具**：`cmd/diting/main_test.go` 中用于验证「远程主机判定」的样例地址改用 RFC 5737 文档用网段 `192.0.2.10`（`10.0.0.1` 属通用私有网段，保留）——这两处必须是非本机地址，否则远程库守卫的用例就失去意义。
+   - **示例占位**：`docs/deployment.md` 中「用 IP 访问」的示例由 `http://<内网 IP>:9191` 改为 `http://<内网 IP>:9191`。
+   - **版本号**：服务对外版本号由 `0.7.1` 升级到 `0.7.2`（`cmd/diting/serve.go` 的 `appVersion`），并打上 `v0.7.2` 标签。
+
 ### v0.7.1  2026-12-06
 
 谛听正式以 MIT 协议开源发布：仓库新增 LICENSE 文件，README 补充许可说明与许可证徽章，同步发布到 GitHub（sorchk/DiTing）。
@@ -12,7 +27,7 @@
 2. 修复了什么问题
    - **CI 后端 lint 失败**：`go vet ./...` 报 `internal/web/web.go:23:12: pattern all:dist: no matching files found`——前端产物目录 `internal/web/dist/` 在仓库里是空的（`.gitignore` 把它整个排除，`.gitkeep` 也从未入库），`//go:embed all:dist` 在干净检出的仓库里匹配不到任何文件。现在把 `internal/web/dist/.gitkeep` 强制纳入版本管理，保证 embed 至少有一个匹配文件。
    - **CI 前端任务失败**：`安装 Node` 步骤报 `Unable to locate executable file: pnpm`——`setup-node` 开了 `cache: pnpm` 时要执行 `pnpm store path` 定位缓存目录，而 pnpm 是在它之后才通过 corepack 安装的。改为用 `pnpm/action-setup` 在 `setup-node` 之前装好 pnpm。
-   - **CI 单元测试失败**：`TestRunSetupToken_RemoteRefused` 依赖「测试库部署在远程主机」这一环境事实——开发机的测试库在内网远程实例（127.0.0.1）上，而 CI 的测试库在 127.0.0.1，远程库守卫因此不触发，命令成功返回，测试反而判定失败。现在把连接串显式换成远程主机名（守卫在建立连接之前判定目标是否本机），测试不再依赖部署拓扑。
+   - **CI 单元测试失败**：`TestRunSetupToken_RemoteRefused` 依赖「测试库部署在远程主机」这一环境事实——开发机的测试库在内网远程实例上，而 CI 的测试库在 127.0.0.1，远程库守卫因此不触发，命令成功返回，测试反而判定失败。现在把连接串显式换成远程主机名（守卫在建立连接之前判定目标是否本机），测试不再依赖部署拓扑。
 
 3. 修改或优化了那些东西
    - **版本号**：服务对外版本号由 `0.7.0` 升级到 `0.7.1`（`cmd/diting/serve.go` 的 `appVersion`），并打上 `v0.7.1` 标签。

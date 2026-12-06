@@ -98,7 +98,7 @@ Go + Gin；自研 Streamable HTTP MCP 对齐 2026-07-28；PostgreSQL + pgvector�
 - B 前后端分离双端口（3000 + 9191）：生产要两个进程加反代，还要处理跨域 Cookie 与多 origin 的 WebAuthn。与 D1 冲突。
 - C 前端 SSR：需要 Node 常驻进程，违背依赖极简。
 
-**数据库形态（2026-12-04 确定）**：使用项目自有的**远程 PostgreSQL 实例** `127.0.0.1:5436/diting`（账号 `diting`，口令写在仓库本地 `.env` 中，不提交）。因此：
+**数据库形态（2026-12-04 确定）**：使用项目自有的 **PostgreSQL 实例**（示例地址 `127.0.0.1:5436/diting`，实际地址写在仓库本地 `.env` 中，不提交；账号 `diting`，口令同样不提交）。因此：
 
 - **不再提供 docker compose / 容器编排**，仓库中的 `deploy/docker-compose.yml` 已删除；部署文档与运维流程都按「已有远程库」来写，不要出现 `docker compose up` 之类的步骤。
 - **本地开发用 `.env`**：复制 `.env.example` 为 `.env`，填入 `DATABASE_URL` 与 `OTP_ENCRYPTION_KEY` 等实际值；`.env` 不提交到仓库。`make test` 与 `make migrate` 会在 `.env` 存在时自动加载它。
@@ -839,7 +839,7 @@ WEBAUTHN_RP_ORIGIN=http://localhost:9191
 WEBAUTHN_RP_NAME=谛听
 
 # 数据库
-DATABASE_URL=postgres://diting:***@127.0.0.1:5436/diting   # 项目自有远程实例；口令写在仓库本地 .env 中
+DATABASE_URL=postgres://diting:***@127.0.0.1:5436/diting   # 项目自有实例；口令写在仓库本地 .env 中
 
 # 认证
 OTP_ENCRYPTION_KEY=<32字节 hex>            # AES-GCM
@@ -881,7 +881,7 @@ ETL_AVD_CRAWL_INTERVAL=24h
 ### M0 工程底座（PRD 未列，建议补入）
 
 - M0-01 `git init`、`.gitignore`、目录骨架、`Makefile`（build/test/lint/migrate）
-- M0-02 示例 `.env`（连接项目自有远程库 `127.0.0.1:5436/diting`）；**不再有 docker compose**
+- M0-02 示例 `.env`（连接项目自有实例 `127.0.0.1:5436/diting`）；**不再有 docker compose**
 - M0-03 配置加载与启动校验（必填项、密钥长度、`PUBLIC_ORIGIN` 与 WebAuthn 一致性）
 - M0-04 迁移执行器（顺序 SQL、事务、`schema_migrations`）
 - M0-05 CI：Go lint + test、前端 lint + build、Radix 依赖检查

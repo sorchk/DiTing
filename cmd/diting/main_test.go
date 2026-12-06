@@ -16,7 +16,7 @@ func TestDescribeDatabaseTarget_LocalAndRemote(t *testing.T) {
 		{"localhost", "postgres://u:p@localhost:5432/diting", "localhost", "diting", true},
 		{"IPv6 回环", "postgres://u:p@[::1]:5432/diting", "::1", "diting", true},
 		{"127 网段", "postgres://u:p@127.0.0.5:5432/diting", "127.0.0.5", "diting", true},
-		{"远程主机", "postgres://u:p@127.0.0.1:5436/diting", "127.0.0.1", "diting", false},
+		{"远程主机", "postgres://u:p@192.0.2.10:5432/diting", "192.0.2.10", "diting", false},
 		{"远程域名", "postgres://u:p@db.example.com:5432/diting", "db.example.com", "diting", false},
 		{"缺库名", "postgres://u:p@db.example.com:5432/", "db.example.com", "(默认库)", false},
 	}
@@ -49,7 +49,7 @@ func TestDescribeDatabaseTarget_InvalidDSN(t *testing.T) {
 // TestIsLocalHost 单独覆盖回环判定，避免以后把远程主机误判为本机。
 func TestIsLocalHost(t *testing.T) {
 	local := []string{"", "localhost", "127.0.0.1", "127.0.0.53", "::1"}
-	remote := []string{"127.0.0.1", "10.0.0.1", "db.example.com", "128.0.0.1"}
+	remote := []string{"192.0.2.10", "10.0.0.1", "db.example.com", "128.0.0.1"}
 	for _, h := range local {
 		if !isLocalHost(h) {
 			t.Errorf("isLocalHost(%q) = false，期望 true", h)
