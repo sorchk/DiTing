@@ -253,6 +253,41 @@ export interface MCPTokenCreatedResponse {
   mcp_url?: string;
 }
 
+/**
+ * MCP 工具定义（GET /mcp/tools 的一项）。
+ *
+ * input_schema / output_schema 是 JSON Schema 片段，
+ * 页面据此动态渲染参数表单，所以类型用宽松的 Record<string, unknown>。
+ */
+export interface MCPToolDefinition {
+  name: string;
+  title: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+  output_schema?: Record<string, unknown>;
+  read_only: boolean;
+}
+
+/** MCP 工具清单响应（GET /mcp/tools）。 */
+export interface MCPToolListResponse {
+  items: MCPToolDefinition[];
+}
+
+/**
+ * MCP 工具自测响应（POST /mcp/tools/test）。
+ *
+ * ok 表示调用过程没出错；is_error 表示工具级失败（例如查不到漏洞），
+ * 此时 HTTP 仍是 200，页面按失败展示但保留工具返回的文案。
+ */
+export interface MCPToolTestResponse {
+  name: string;
+  ok: boolean;
+  is_error: boolean;
+  text: string;
+  structured?: unknown;
+  duration_ms: number;
+}
+
 /** 系统设置项（GET /settings 的一项）。 */
 export interface SettingItem {
   key: string;

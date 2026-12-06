@@ -141,7 +141,7 @@ export function SourceRecordsDialog({ source, onClose }: SourceRecordsDialogProp
 
   return (
     <Dialog open={source !== null} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-w-5xl">
+      <DialogContent className="sm:max-w-6xl">
         <DialogHeader>
           <DialogTitle>
             {source} 已入库明细
@@ -191,11 +191,11 @@ export function SourceRecordsDialog({ source, onClose }: SourceRecordsDialogProp
               <Skeleton className="h-8 w-full" />
             </div>
           ) : (
-            <Table>
+            <Table className="min-w-[960px]">
               <TableHeader>
                 <TableRow>
-                  <TableHead>编号</TableHead>
-                  <TableHead>源内编号</TableHead>
+                  <TableHead className="w-44">编号</TableHead>
+                  <TableHead className="w-44">源内编号</TableHead>
                   <TableHead>名称</TableHead>
                   <TableHead className="w-24">等级</TableHead>
                   <TableHead className="w-24">状态</TableHead>
@@ -210,7 +210,7 @@ export function SourceRecordsDialog({ source, onClose }: SourceRecordsDialogProp
                     <TableCell className="font-mono text-xs text-muted-foreground">
                       {item.source_id}
                     </TableCell>
-                    <TableCell className="max-w-md truncate" title={item.title}>
+                    <TableCell className="max-w-md min-w-56 truncate" title={item.title}>
                       {item.title || "-"}
                     </TableCell>
                     <TableCell>

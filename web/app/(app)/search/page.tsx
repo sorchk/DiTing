@@ -544,9 +544,9 @@ function SearchWorkbench() {
       </Card>
 
       <Dialog open={detail !== null} onOpenChange={(open) => !open && setDetail(null)}>
-        <DialogContent className="max-w-2xl">
+        <DialogContent className="sm:max-w-3xl">
           <DialogHeader>
-            <DialogTitle>{detail?.title}</DialogTitle>
+            <DialogTitle className="leading-snug break-words">{detail?.title}</DialogTitle>
             <DialogDescription className="font-mono text-xs">
               {detail?.primary_id ? (
                 detailPrimaryUrl ? (
@@ -638,7 +638,7 @@ function SearchWorkbench() {
                   <h3 className="mb-1 text-xs text-muted-foreground">参考链接</h3>
                   <ul className="space-y-1">
                     {detailRefUrls.map((url) => (
-                      <li key={url} className="truncate text-xs">
+                      <li key={url} className="break-all text-xs">
                         <a
                           href={url}
                           target="_blank"
@@ -655,7 +655,7 @@ function SearchWorkbench() {
 
               <div>
                 <h3 className="mb-1 text-xs text-muted-foreground">描述</h3>
-                <p className="leading-relaxed whitespace-pre-wrap">
+                <p className="leading-relaxed break-words whitespace-pre-wrap">
                   {detail.description || "暂无描述。"}
                 </p>
               </div>

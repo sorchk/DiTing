@@ -32,6 +32,17 @@ const (
 	defaultETLHTTPTimeout   = 60 * time.Second
 	defaultETLUserAgent     = "diting/1.0 (+local)"
 	defaultETLCrawlInterval = 24 * time.Hour
+
+	// 自动向量回填（服务进程内常驻消费 embedding_jobs 待办队列）的默认值。
+	//
+	// 默认开启：ETL 同步入库后新漏洞会排进待办队列，
+	// 没人消费它们就一直没有向量，语义检索长期降级。
+	defaultEmbeddingAutoBackfill       = true
+	defaultEmbeddingBackfillWorkers    = 4
+	defaultEmbeddingBackfillBatch      = 32
+	defaultEmbeddingBackfillMaxAttempt = 3
+	defaultEmbeddingBackfillBackoff    = 10 * time.Second
+	defaultEmbeddingBackfillIdle       = 5 * time.Second
 )
 
 // Config 是服务的完整配置。
@@ -68,11 +79,22 @@ type Config struct {
 	RerankTimeout    time.Duration
 	AIProxy          string
 
+	// 自动向量回填：服务启动后常驻消费 embedding_jobs 待办队列。
+	EmbeddingAutoBackfill         bool
+	EmbeddingBackfillWorkers      int
+	EmbeddingBackfillBatch        int
+	EmbeddingBackfillMaxAttempts  int
+	EmbeddingBackfillBackoff      time.Duration
+	EmbeddingBackfillIdleInterval time.Duration
+
 	// ETL
-	ETLSources          []string
-	ETLOsvEcosystems    []string
-	ETLSyncInterval     time.Duration
-	ETLNVDAPIKey        string
+	ETLSources       []string
+	ETLOsvEcosystems []string
+	ETLSyncInterval  time.Duration
+	ETLNVDAPIKey     string
+	// ETLHTTPTimeout 是 ETL 抓取的**空闲读超时**：连续这么久没有收到
+	// 任何响应数据才判定为卡死。慢速但持续有数据的下载不会被打断
+	// （整体超时另有 30 分钟上限兜底）。
 	ETLHTTPTimeout      time.Duration
 	ETLUserAgent        string
 	ETLProxy            string
@@ -133,6 +155,28 @@ func LoadFromEnv(getenv func(string) string) (*Config, error) {
 	c.RerankModel = envString(getenv, "RERANK_MODEL", "")
 	c.RerankTimeout = envDuration(getenv, "RERANK_TIMEOUT", defaultRerankTimeout, &errs)
 	c.AIProxy = envString(getenv, "AI_PROXY", "")
+
+	// 自动向量回填
+	c.EmbeddingAutoBackfill = envBool(getenv, "EMBEDDING_AUTO_BACKFILL", defaultEmbeddingAutoBackfill, &errs)
+	c.EmbeddingBackfillWorkers = envInt(getenv, "EMBEDDING_BACKFILL_WORKERS", defaultEmbeddingBackfillWorkers, &errs)
+	c.EmbeddingBackfillBatch = envInt(getenv, "EMBEDDING_BACKFILL_BATCH", defaultEmbeddingBackfillBatch, &errs)
+	c.EmbeddingBackfillMaxAttempts = envInt(getenv, "EMBEDDING_BACKFILL_MAX_ATTEMPTS", defaultEmbeddingBackfillMaxAttempt, &errs)
+	c.EmbeddingBackfillBackoff = envDuration(getenv, "EMBEDDING_BACKFILL_BACKOFF", defaultEmbeddingBackfillBackoff, &errs)
+	c.EmbeddingBackfillIdleInterval = envDuration(getenv, "EMBEDDING_BACKFILL_IDLE_INTERVAL", defaultEmbeddingBackfillIdle, &errs)
+	// 回填参数为 0 或负数没有意义（取不到任务、或一失败就判死），
+	// 按「未设置」处理回落到默认值，而不是让服务起不来。
+	if c.EmbeddingBackfillWorkers < 1 {
+		c.EmbeddingBackfillWorkers = defaultEmbeddingBackfillWorkers
+	}
+	if c.EmbeddingBackfillBatch < 1 {
+		c.EmbeddingBackfillBatch = defaultEmbeddingBackfillBatch
+	}
+	if c.EmbeddingBackfillMaxAttempts < 1 {
+		c.EmbeddingBackfillMaxAttempts = defaultEmbeddingBackfillMaxAttempt
+	}
+	if c.EmbeddingBackfillIdleInterval <= 0 {
+		c.EmbeddingBackfillIdleInterval = defaultEmbeddingBackfillIdle
+	}
 
 	// ETL
 	// 默认三源自动同步；CNNVD 不做逆向抓取，改由管理员手工导入官方 XML 包（D21）。

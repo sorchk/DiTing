@@ -20,6 +20,7 @@ package nvd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -42,9 +43,16 @@ const (
 	// defaultUserAgent 是缺省 User-Agent（上游要求可识别的 UA）。
 	defaultUserAgent = "DiTing-ETL/1.0 (+https://github.com/diting/diting)"
 	// defaultTimeout 是缺省 HTTP 超时。
-	defaultTimeout = 60 * time.Second
+	//
+	// NVD 单页 JSON 可达数十 MB（2000 条/页，含 configurations / references），
+	// 整体超时必须留足余量：默认 60s 会把慢速下载判死，报
+	// "context deadline exceeded (Client.Timeout or context cancellation while reading body)"。
+	defaultTimeout = 10 * time.Minute
 	// defaultResultsPerPage 是缺省分页大小（上游上限 2000）。
 	defaultResultsPerPage = 2000
+	// minResultsPerPage 是分页大小的下限：响应体超限时靠调小分页重试，
+	// 但不能无限调小（页数会爆炸）。
+	minResultsPerPage = 200
 	// defaultRateLimit / defaultRateWindow 是缺省限速：
 	// 无 API Key 时官方限速 5 次/30 秒。
 	defaultRateLimit  = 5
@@ -62,11 +70,14 @@ const (
 	earliestDate = "1999-01-01T00:00:00.000"
 	// dateLayout 是上游接受的时间格式（毫秒精度、无时区）。
 	dateLayout = "2006-01-02T15:04:05.000"
-	// maxResponseBytes 限制单个响应体的读取上限。
-	maxResponseBytes = 64 << 20
 	// maxPages 是单个窗口内的最大页数（防御上游异常，避免死循环）。
 	maxPages = 100000
 )
+
+// maxResponseBytes 限制单个响应体的读取上限。
+//
+// 用 var 而不是 const：测试需要临时调小它来验证"响应体超限 → 调小分页重试"。
+var maxResponseBytes int64 = 64 << 20
 
 const (
 	// extraNextStart 是游标里"下一个窗口起点"的键名。
@@ -299,6 +310,18 @@ func (a *Adapter) fetchWindow(ctx context.Context, start, end time.Time) (window
 
 		body, err := a.get(ctx, q)
 		if err != nil {
+			// 响应体超限：这一页的记录太密（分页太大）。调小分页后重试同一页，
+			// 而不是把这一轮同步判死 —— 否则这个窗口永远抓不完。
+			if errors.Is(err, errResponseTooLarge) && a.resultsPerPage() > minResultsPerPage {
+				size := a.resultsPerPage() / 2
+				if size < minResultsPerPage {
+					size = minResultsPerPage
+				}
+				a.ResultsPerPage = size
+				q.Set("resultsPerPage", strconv.Itoa(size))
+				page-- // 重试同一页（for 的 page++ 会把它补回来）
+				continue
+			}
 			return windowResult{}, err
 		}
 
@@ -404,10 +427,24 @@ func (a *Adapter) get(ctx context.Context, q url.Values) ([]byte, error) {
 
 		body, readErr := readBody(resp)
 		if resp.StatusCode == http.StatusOK {
-			if readErr != nil {
-				return nil, fmt.Errorf("读取 NVD 响应失败：%w", readErr)
+			if readErr == nil {
+				return body, nil
 			}
-			return body, nil
+			// 响应体超限：调小分页也没用（同样的大小），直接上报，由调用方处理。
+			if errors.Is(readErr, errResponseTooLarge) {
+				return nil, readErr
+			}
+			// 读体失败（连接被重置、网络抖动、空闲超时）说明这一页**没拿到**，
+			// 属于可重试的瞬时故障：退避后重发同一个请求。
+			// 直接判死会让整轮同步白跑（前面的窗口都白抓了）。
+			lastErr = fmt.Errorf("读取 NVD 响应失败：%w", readErr)
+			if attempt == a.maxRetries() {
+				break
+			}
+			if err := sleepCtx(ctx, a.backoff(attempt)); err != nil {
+				return nil, err
+			}
+			continue
 		}
 
 		msg := strings.TrimSpace(resp.Header.Get("message"))
@@ -452,10 +489,26 @@ func retryDelay(resp *http.Response, fallback time.Duration) time.Duration {
 	return fallback
 }
 
+// errResponseTooLarge 表示响应体超过了 maxResponseBytes 上限。
+//
+// 用哨兵错误而不是普通错误：调用方据此判断"这一页太重"，调小分页后重试，
+// 而不是简单地把它当成一次失败。
+var errResponseTooLarge = errors.New("NVD 响应体超过上限")
+
 // readBody 读取响应体（带上限）。
+//
+// 上限用"多读 1 字节"的方式判断：io.LimitReader 只会**静默截断**，
+// 截断后的 JSON 解析会报"意外的结尾"，看不出真正原因是响应体太大。
 func readBody(resp *http.Response) ([]byte, error) {
 	defer func() { _ = resp.Body.Close() }()
-	return io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxResponseBytes {
+		return nil, fmt.Errorf("%w（%d 字节）", errResponseTooLarge, maxResponseBytes)
+	}
+	return data, nil
 }
 
 // sleepCtx 可被上下文取消的等待。

@@ -585,11 +585,14 @@ func printSummary(cfg *config.Config) {
 	fmt.Printf("  ETL 数据源        : %s\n", strings.Join(cfg.ETLSources, ", "))
 	fmt.Printf("  ETL OSV 生态      : %s\n", strings.Join(cfg.ETLOsvEcosystems, ", "))
 	fmt.Printf("  ETL 同步间隔      : %s\n", cfg.ETLSyncInterval)
-	fmt.Printf("  ETL HTTP 超时     : %s\n", cfg.ETLHTTPTimeout)
+	fmt.Printf("  ETL HTTP 空闲超时 : %s\n", cfg.ETLHTTPTimeout)
 	fmt.Printf("  ETL User-Agent    : %s\n", cfg.ETLUserAgent)
 	fmt.Printf("  ETL 代理          : %s\n", maskProxy(cfg.ETLProxy))
 	fmt.Printf("  ETL NVD API Key   : %s\n", configured(cfg.ETLNVDAPIKey != ""))
 	fmt.Printf("  ETL AVD           : enabled=%t interval=%s\n", cfg.ETLAVDEnabled, cfg.ETLAVDCrawlInterval)
+	fmt.Printf("  向量自动回填      : enabled=%t workers=%d batch=%d max_attempts=%d backoff=%s idle=%s\n",
+		cfg.EmbeddingAutoBackfill, cfg.EmbeddingBackfillWorkers, cfg.EmbeddingBackfillBatch,
+		cfg.EmbeddingBackfillMaxAttempts, cfg.EmbeddingBackfillBackoff, cfg.EmbeddingBackfillIdleInterval)
 }
 
 // configured 返回密钥是否已配置的说明，不泄漏取值。

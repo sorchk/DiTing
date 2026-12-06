@@ -30,8 +30,7 @@ interface NavItem {
 /** 顶部导航项。 */
 const NAV_ITEMS: NavItem[] = [
   { href: "/search", label: "漏洞检索" },
-  { href: "/profile", label: "个人中心" },
-  { href: "/admin/tokens", label: "MCP 令牌" },
+  { href: "/admin/mcp", label: "MCP 服务" },
   { href: "/admin/etl", label: "同步运维" },
   { href: "/admin/settings", label: "系统设置" },
   { href: "/admin/audit", label: "审计日志" },

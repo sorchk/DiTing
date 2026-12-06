@@ -323,6 +323,88 @@ func TestValidate(t *testing.T) {
 	})
 }
 
+// TestLoadFromEnv_BackfillOptions 自动回填参数的默认值、覆盖与非法值处理。
+func TestLoadFromEnv_BackfillOptions(t *testing.T) {
+	t.Run("默认值", func(t *testing.T) {
+		c, err := LoadFromEnv(validEnv(nil))
+		if err != nil {
+			t.Fatalf("期望合法配置通过校验，实际错误：%v", err)
+		}
+		if !c.EmbeddingAutoBackfill {
+			t.Error("自动回填默认应开启")
+		}
+		if c.EmbeddingBackfillWorkers != 4 {
+			t.Errorf("并发数默认应为 4，实际 %d", c.EmbeddingBackfillWorkers)
+		}
+		if c.EmbeddingBackfillBatch != 32 {
+			t.Errorf("批量默认应为 32，实际 %d", c.EmbeddingBackfillBatch)
+		}
+		if c.EmbeddingBackfillMaxAttempts != 3 {
+			t.Errorf("重试上限默认应为 3，实际 %d", c.EmbeddingBackfillMaxAttempts)
+		}
+		if c.EmbeddingBackfillBackoff != 10*time.Second {
+			t.Errorf("退避默认应为 10s，实际 %s", c.EmbeddingBackfillBackoff)
+		}
+		if c.EmbeddingBackfillIdleInterval != 5*time.Second {
+			t.Errorf("空闲轮询间隔默认应为 5s，实际 %s", c.EmbeddingBackfillIdleInterval)
+		}
+	})
+
+	t.Run("可覆盖", func(t *testing.T) {
+		c, err := LoadFromEnv(validEnv(map[string]string{
+			"EMBEDDING_AUTO_BACKFILL":          "false",
+			"EMBEDDING_BACKFILL_WORKERS":       "8",
+			"EMBEDDING_BACKFILL_BATCH":         "64",
+			"EMBEDDING_BACKFILL_MAX_ATTEMPTS":  "5",
+			"EMBEDDING_BACKFILL_BACKOFF":       "1m",
+			"EMBEDDING_BACKFILL_IDLE_INTERVAL": "30s",
+		}))
+		if err != nil {
+			t.Fatalf("期望合法配置通过校验，实际错误：%v", err)
+		}
+		if c.EmbeddingAutoBackfill {
+			t.Error("EMBEDDING_AUTO_BACKFILL=false 时应关闭自动回填")
+		}
+		if c.EmbeddingBackfillWorkers != 8 || c.EmbeddingBackfillBatch != 64 {
+			t.Errorf("并发/批量覆盖失败：workers=%d batch=%d", c.EmbeddingBackfillWorkers, c.EmbeddingBackfillBatch)
+		}
+		if c.EmbeddingBackfillMaxAttempts != 5 {
+			t.Errorf("重试上限覆盖失败，实际 %d", c.EmbeddingBackfillMaxAttempts)
+		}
+		if c.EmbeddingBackfillBackoff != time.Minute {
+			t.Errorf("退避覆盖失败，实际 %s", c.EmbeddingBackfillBackoff)
+		}
+		if c.EmbeddingBackfillIdleInterval != 30*time.Second {
+			t.Errorf("空闲轮询间隔覆盖失败，实际 %s", c.EmbeddingBackfillIdleInterval)
+		}
+	})
+
+	t.Run("非法值报错", func(t *testing.T) {
+		if _, err := LoadFromEnv(validEnv(map[string]string{
+			"EMBEDDING_AUTO_BACKFILL":    "开",
+			"EMBEDDING_BACKFILL_WORKERS": "四",
+		})); err == nil {
+			t.Fatal("期望非法回填参数返回错误")
+		}
+	})
+
+	t.Run("非正数回落默认值", func(t *testing.T) {
+		c, err := LoadFromEnv(validEnv(map[string]string{
+			"EMBEDDING_BACKFILL_WORKERS":       "0",
+			"EMBEDDING_BACKFILL_BATCH":         "-1",
+			"EMBEDDING_BACKFILL_MAX_ATTEMPTS":  "0",
+			"EMBEDDING_BACKFILL_IDLE_INTERVAL": "0s",
+		}))
+		if err != nil {
+			t.Fatalf("非正数应回落默认值而不是报错，实际错误：%v", err)
+		}
+		if c.EmbeddingBackfillWorkers != 4 || c.EmbeddingBackfillBatch != 32 ||
+			c.EmbeddingBackfillMaxAttempts != 3 || c.EmbeddingBackfillIdleInterval != 5*time.Second {
+			t.Errorf("非正数未回落默认值：%+v", c)
+		}
+	})
+}
+
 func TestLoad(t *testing.T) {
 	// Load 走 os.Getenv，结果取决于宿主环境；这里只校验契约：
 	// 成功时返回非 nil 配置，失败时返回 nil 配置与错误。

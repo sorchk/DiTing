@@ -57,7 +57,10 @@ const (
 	//
 	// 纪律：**禁止**直接使用没有超时的 http.DefaultClient ——
 	// 上游偶尔会挂住，无超时会让整个同步任务卡死。
-	defaultTimeout = 60 * time.Second
+	//
+	// 另外 cvelistv5 按年 zip 有几十 MB，整体超时不能太短：太短会把
+	// 慢速下载判死（"context deadline exceeded … while reading body"）。
+	defaultTimeout = 10 * time.Minute
 	// defaultConcurrency 是记录级并发上限的默认值。
 	defaultConcurrency = 8
 	// defaultMaxFailRatio 是单轮失败率上限的默认值（20%）。

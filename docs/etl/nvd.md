@@ -28,7 +28,14 @@ GET https://services.nvd.nist.gov/rest/json/cves/2.0
 
 - 公开接口限速 **5 次 / 30 秒**，带 API Key 时额度更高。
 - 遇到 `429` / `503` / `5xx` 时按 `Retry-After` 退避（支持整数秒与 HTTP 日期两种格式），缺失时用指数退避。
+- **读响应体失败**（连接被重置、网络抖动、客户端空闲超时）说明这一页**没拿到**，会退避后重发同一个请求；重试耗尽才报错。原先读体失败直接判死，会让整轮同步白跑（前面的窗口都白抓了）。
+- **响应体超过 64MB 上限**时会自动把分页减半（下限 200）后重试同一页：这一页的记录太密时只有分页调小才抓得完，不会把这一轮同步判死。
 - 单条记录解析失败只跳过该条并计入 `failed_ids`，不会中断整页。
+
+## 超时
+
+- 抓取用的 HTTP 客户端是「**空闲读超时**」语义（见 `internal/settings` 的 `NewBulkHTTPClient`）：连续 `ETL_HTTP_TIMEOUT`（默认 `60s`）没收到任何响应数据才判定为卡死。
+- NVD 单页 JSON 可达数十 MB，整体超时（`http.Client.Timeout`）一刀切会把**慢速但稳定**的下载判死，报 `context deadline exceeded (Client.Timeout or context cancellation while reading body)`。因此抓取侧另设 5 分钟响应头超时与 60 分钟整体上限兜底。
 
 ## 字段映射
 

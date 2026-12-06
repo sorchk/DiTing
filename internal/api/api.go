@@ -198,6 +198,13 @@ func NewRouter(deps Deps) *gin.Engine {
 	tokens.POST("", s.handleCreateToken)
 	tokens.POST("/:id/revoke", s.handleRevokeToken)
 
+	// MCP 服务运维：工具清单与工具自测。仅 admin。
+	// 与 /mcp 端点（外部客户端用 Bearer Token 访问）不是一回事：
+	// 这里是管理界面对着同一套工具定义做运维与试调。
+	mcpTools := v1.Group("/mcp", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin())
+	mcpTools.GET("/tools", s.handleListMCPTools)
+	mcpTools.POST("/tools/test", s.handleTestMCPTool)
+
 	// 系统设置（M1.5-10）。仅 admin。
 	v1.GET("/settings", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin(), s.handleListSettings)
 	v1.PATCH("/settings", s.requireAuth(), s.mustChangePasswordGuard(), s.requireAdmin(), s.handleUpdateSettings)

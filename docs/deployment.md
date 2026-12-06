@@ -17,7 +17,7 @@
 | 数据库 | **已有的 PostgreSQL 实例**（本项目实例：`127.0.0.1:5436/diting`，实际地址以部署环境的 `.env` 为准）。仓库不提供 docker compose / 容器编排。 |
 | 依赖 | 运行时零外部依赖；可选依赖只有 Embedding / Rerank 模型服务（不配置时系统功能完整，检索退化为纯工程模式）。 |
 
-进程内部同时跑四件事：HTTP 服务、ETL 定时调度、迁移执行（仅启动时）、可选的向量回填 worker（`serve` 不自动回填，回填是独立命令）。
+进程内部同时跑四件事：HTTP 服务、ETL 定时调度、迁移执行（仅启动时）、向量回填消费者（服务启动后自动接手队列里已有的待办，见 [§11.2](#112-回填)）。
 
 ### 1.2 目录
 
@@ -144,7 +144,7 @@ Makefile 目标：`build`（前端 + 后端）、`test`、`lint`、`migrate`、`
 | `ETL_OSV_ECOSYSTEMS` | `npm,pypi,go,maven,debian,alpine` | OSV 生态范围。 |
 | `ETL_SYNC_INTERVAL` | `24h` | 同步间隔。 |
 | `ETL_NVD_API_KEY` | 空 | NVD API Key（强烈建议配置，配了才有更高速率）。 |
-| `ETL_HTTP_TIMEOUT` | `60s` | 抓取超时。 |
+| `ETL_HTTP_TIMEOUT` | `60s` | 抓取的**空闲读超时**：连续这么久没收到任何响应数据才判定为卡死。慢速但持续有数据的下载不会被打断（大包体场景必需）；整体兜底上限为 60 分钟。 |
 | `ETL_USER_AGENT` | `diting/1.0 (+local)` | 抓取 UA，**请改成你自己的联系方式**。 |
 | `ETL_PROXY` | 空 | 抓取代理。 |
 | `ETL_IMPORT_ENABLED` | `true` | 手工导入开关（`diting import cnnvd`）。显式设为 `0`/`false`/`off`/`no` 时拒绝执行；与定时抓取相互独立。 |
@@ -348,7 +348,7 @@ Go 进程只监听一个端口（默认 9191）。反代对外的端口（80/443
 
 ### 8.1 创建令牌
 
-界面（推荐）：`/admin/tokens` → 创建 → **明文只显示这一次**，库里只存 SHA-256 摘要与可公开前缀。
+界面（推荐）：`/admin/mcp` → 下半部分「MCP 令牌」→ 创建 → **明文只显示这一次**，库里只存 SHA-256 摘要与可公开前缀。
 
 命令行（破窗/自动化）：
 
@@ -357,7 +357,9 @@ Go 进程只监听一个端口（默认 9191）。反代对外的端口（80/443
 ./diting mcp-token list --allow-remote
 ```
 
-吊销：界面 `/admin/tokens` → 吊销（写审计 `mcp.token_revoke`），或 `POST /api/v1/mcp-tokens/{id}/revoke`。
+吊销：界面 `/admin/mcp` → 吊销（写审计 `mcp.token_revoke`），或 `POST /api/v1/mcp-tokens/{id}/revoke`。
+
+接入前想确认工具行为：界面 `/admin/mcp` 上半部分「MCP 工具」列出本服务提供的全部工具，填参数后点「运行测试」即可试调（会写审计 `mcp.tool_call`），无需手工拼 JSON-RPC 请求。
 
 ### 8.2 客户端怎么配
 
@@ -504,6 +506,32 @@ MCP 授权规范对 HTTP 传输是 **SHOULD** 遵循 OAuth 2.1 + RFC9728 元数�
 敏感项（API Key）存库用 AES-GCM 加密，接口只回显「是否已配置」与末尾提示，**不回显明文**。
 
 ### 11.2 回填
+
+**服务启动后会自动消费待办队列**：ETL 同步入库的新漏洞会排进 `embedding_jobs`，
+`serve` 启动后常驻消费者会把队列里已有的待办消化掉，不需要再手工跑命令。
+
+- 消费范围**只限队列里已有的待办**（`status='pending'`）。服务启动**不会**把所有还没向量的漏洞批量入队
+  ——那是 `embedding backfill` 命令的职责，全量入队会一次性打爆向量服务。
+- 已判 `failed` 的任务**不自动重排**（避免坏数据无限重试），需要时用 `--retry-failed` 手工捞回。
+- 进程被强杀时卡在 `processing` 的僵尸任务会在服务启动时被重排回 `pending`
+  （超过 10 分钟未更新的才算僵尸），否则它们永远不会被消费，「回填是否完成」的判据（待办+处理中=0）也永远不成立。
+- 队列空时消费者按 `EMBEDDING_BACKFILL_IDLE_INTERVAL`（默认 5 秒）轮询，不忙转。
+
+开关与调参（全部为环境变量）：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `EMBEDDING_AUTO_BACKFILL` | `true` | 设为 `false`（或 `0`）关闭自动消费；关闭后仍可手工 `embedding backfill` |
+| `EMBEDDING_BACKFILL_WORKERS` | `4` | 并发消费数 |
+| `EMBEDDING_BACKFILL_BATCH` | `32` | 单个消费者每轮取的任务条数 |
+| `EMBEDDING_BACKFILL_MAX_ATTEMPTS` | `3` | 单条任务的重试上限，超过记 `failed` |
+| `EMBEDDING_BACKFILL_BACKOFF` | `10s` | 失败重试的退避时长 |
+| `EMBEDDING_BACKFILL_IDLE_INTERVAL` | `5s` | 队列无进展时的轮询间隔 |
+
+> 没配置向量服务（`embedding.base_url` 为空）时自动消费不会启动——没有可用的 Embedder，
+> 语义检索本来就处于降级态；此时启动日志会打印「未配置向量服务，自动消费不启动」。
+
+需要一次性大批量回填（例如首次导入历史数据、或换维度重建后）时，仍用独立命令：
 
 ```bash
 ./diting embedding backfill --allow-remote --batch 32 --workers 4

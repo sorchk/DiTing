@@ -38,7 +38,7 @@ web/
 │       ├── layout.tsx       顶栏 + 用户菜单
 │       ├── search/page.tsx  漏洞检索
 │       ├── profile/page.tsx 个人中心（改密 / OTP / Passkey / 恢复码）
-│       └── admin/           管理页（tokens / etl / settings / audit / export）
+│       └── admin/           管理页（mcp / etl / settings / audit / export）
 ├── components/              自研组件（app-shell / protected / providers / pending-panel …）
 │   └── ui/                  shadcn 生成的组件
 ├── lib/                     api.ts（请求封装）、types.ts（接口类型）、format.ts（枚举文案）
@@ -104,7 +104,7 @@ make web-check      # 前端静态检查全集
 | `/login` | 已实现 | `POST /api/v1/auth/login`（`{password}`，单用户模式不填用户名）；`POST /api/v1/auth/login/otp`、`/auth/login/recovery`、`/auth/login/passkey/options` + `/auth/login/passkey/verify`（二次因子与免密登录）；`GET /api/v1/auth/passkey/status`（决定是否显示 Passkey 入口） |
 | `/search` | 已实现 | `POST /api/v1/vulnerabilities/search` |
 | `/profile` | 已实现 | `POST /api/v1/profile/password`、`PATCH /api/v1/profile`、`GET /api/v1/profile/factors`；`POST /api/v1/profile/otp/setup`、`/otp/confirm`、`/otp/disable`；`POST /api/v1/profile/recovery/regenerate`；`GET /api/v1/profile/passkeys`、`POST /profile/passkeys/options` + `/profile/passkeys/verify`（注册）、`POST /profile/passkeys/reauth` + `DELETE /profile/passkeys/:id`（删除，需密码 + 该 Passkey 验证） |
-| `/admin/tokens` | 已实现 | `GET/POST /api/v1/mcp-tokens`、`POST /api/v1/mcp-tokens/:id/revoke` |
+| `/admin/mcp` | 已实现 | `GET /api/v1/mcp/tools`（MCP 工具清单）、`POST /api/v1/mcp/tools/test`（工具试调，请求体 `{name, arguments}`）、`GET/POST /api/v1/mcp-tokens`、`POST /api/v1/mcp-tokens/:id/revoke`；旧地址 `/admin/tokens` 自动跳转到本页 |
 | `/admin/etl` | 已实现 | `GET /api/v1/etl/sources`、`POST /api/v1/etl/sources/:name/sync`、`POST /api/v1/etl/sources/:name/import`（上传官方 XML 包，当前只有 CNNVD）、`GET /api/v1/etl/backfill` |
 | `/admin/settings` | 已实现 | `GET /api/v1/settings`（按元数据渲染）、`PATCH /api/v1/settings`（保存 / 清除单项）、`POST /api/v1/settings/test`（连通性测试） |
 | `/admin/audit` | 已实现 | `GET /api/v1/audit-logs`（按动作 / 时间 / 用户名只读查询） |

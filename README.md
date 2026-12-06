@@ -22,7 +22,7 @@
 | 语义检索 | pgvector + Embedding（OpenAI 兼容）；未配置/故障/回填未完成时自动降级并标记原因 | ✅ M2 |
 | 结果重排 | Cross-Encoder 重排（OpenAI 兼容 `/v1/rerank`）；未配置/超时/异常时保留原排序并标记原因 | ✅ M3-01 |
 | 运维与审计 | 同步状态、手动触发同步、向量回填进度；审计日志按动作/时间只读查询 | ✅ M3-04 |
-| Web 前端 | Next.js 静态导出，由 Go 内嵌托管；初始化、登录（密码 + OTP / 恢复码 / Passkey 二次因子，Passkey 免密登录）、个人中心（OTP 绑定、恢复码、Passkey 管理）、检索、令牌管理、系统设置、同步运维、审计日志可用 | ✅ |
+| Web 前端 | Next.js 静态导出，由 Go 内嵌托管；初始化、登录（密码 + OTP / 恢复码 / Passkey 二次因子，Passkey 免密登录）、个人中心（OTP 绑定、恢复码、Passkey 管理）、检索、MCP 服务（工具清单与试调、令牌管理）、系统设置、同步运维、审计日志可用 | ✅ |
 
 ## 架构
 
@@ -79,8 +79,9 @@ make build
 2. 打开前端（`http://127.0.0.1:9191`），用初始化令牌完成初始化：设定显示名（默认 **DiTing**）与密码
    （后端 `POST /api/v1/setup`）。本系统是**单用户模式**，没有用户表、没有账号列表，
    登录时也只需要密码。
-3. 创建 MCP 令牌供外部 AI Agent 使用：管理界面「令牌」页（`/admin/tokens`）点「创建令牌」，
+3. 创建 MCP 令牌供外部 AI Agent 使用：管理界面「MCP 服务」页（`/admin/mcp`）点「创建令牌」，
    或用命令行 `diting mcp-token create --name <名称>`（明文只显示一次）。
+   同一页的上半部分还列出了本服务提供的 MCP 工具，可直接填参数试调，确认接入前行为是否符合预期。
    创建后对话框会同时给出**可直接粘贴的客户端配置 JSON**，形如：
 
    ```json
@@ -105,7 +106,7 @@ make build
 | `diting serve [--allow-remote]` | 启动 HTTP 服务（REST + MCP 同端口，含 ETL 调度） |
 | `diting migrate [--allow-remote]` | 执行数据库迁移 |
 | `diting sync [--source <来源>] [--ecosystems <列表>] [--allow-remote]` | 立即触发一次增量同步（与定时调度共用同一适配器与游标） |
-| `diting embedding backfill [--batch <条数>] [--workers <并发>] [--limit <条数>] [--backoff <退避>] [--retry-failed] [--allow-remote]` | 向量回填（补 embedded_at 为空的漏洞，可重入、可中断；`--retry-failed` 把已判失败的记录重新排队） |
+| `diting embedding backfill [--batch <条数>] [--workers <并发>] [--limit <条数>] [--backoff <退避>] [--retry-failed] [--allow-remote]` | 向量回填（补 embedded_at 为空的漏洞，可重入、可中断；`--retry-failed` 把已判失败的记录重新排队）。**服务启动后会自动消费队列里已有的待办**，本命令用于一次性大批量回填 |
 | `diting embedding rebuild [--dim <维度>] [--allow-remote]` | 换维度重建（丢弃已有向量、重置待办队列，需重新回填） |
 | `diting import cvelistv5 [--archive <路径> \| --url <资产地址>]` | 从 cvelistV5 全量归档导入 CVE 记录 |
 | `diting import cnnvd <文件或目录>` | 从官方 XML 包手工导入 CNNVD 记录 |
@@ -131,15 +132,30 @@ make build
 
 「同步中」判定看的是**有没有实例真的在跑**（PostgreSQL advisory lock，跨实例有效），不是数据库里那个 `running` 状态值：进程被重启或杀掉后遗留的 `running` 记录会被判为「已中断」，界面显示失败而不是一直显示「同步中」，手动触发也不再被 409 挡住；服务启动时会把这些残留记录自动收尾（不会误伤其它实例正在跑的同步）。多实例连同一个数据库时，同一来源同一时刻只会有一个实例在同步。详见 `docs/deployment.md` §10.6。
 
+**ETL 抓取超时**：抓取漏洞源的包体很大（NVD 单页 JSON 数十 MB、OSV 生态包最大约 214MB），所以抓取用的不是「整体超时」而是**空闲读超时**——连续 `ETL_HTTP_TIMEOUT`（默认 `60s`）没收到任何响应数据才判定为卡死。慢速但持续有数据的下载不会被误杀（否则会报 `context deadline exceeded (Client.Timeout ... while reading body)`），卡死的连接则会被掐断。读体失败（连接重置、网络抖动）会自动退避重试；响应体超过 64MB 上限时会自动调小分页重试。
+
+**向量回填自动消费**：服务启动后会常驻消费 `embedding_jobs` 里已有的待办（ETL 同步入库的新漏洞自动排队、自动回填），不需要再手工跑 `diting embedding backfill`。消费范围只限队列里已有的待办，启动时不会做全量入队；已判失败的记录不自动重排，仍需 `--retry-failed` 手工捞回。开关与调参（环境变量）：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `EMBEDDING_AUTO_BACKFILL` | `true` | 设为 `false`（或 `0`）关闭自动消费 |
+| `EMBEDDING_BACKFILL_WORKERS` | `4` | 并发消费数 |
+| `EMBEDDING_BACKFILL_BATCH` | `32` | 单个消费者每轮取的任务条数 |
+| `EMBEDDING_BACKFILL_MAX_ATTEMPTS` | `3` | 单条任务的重试上限，超过记 `failed` |
+| `EMBEDDING_BACKFILL_BACKOFF` | `10s` | 失败重试的退避时长 |
+| `EMBEDDING_BACKFILL_IDLE_INTERVAL` | `5s` | 队列无进展时的轮询间隔 |
+
+详见 `docs/deployment.md` §11.2。
+
 ## 管理端
 
 管理端页面与其对应接口（单用户模式下系统只有一个身份，管理端对唯一用户开放）：
 
 | 页面 | 接口 | 说明 |
 | --- | --- | --- |
-| `/admin/tokens` | `/api/v1/mcp-tokens` | MCP 令牌管理：列出、创建（**明文只显示一次**）、吊销 |
+| `/admin/mcp` | `GET /api/v1/mcp/tools`、`POST /api/v1/mcp/tools/test`、`/api/v1/mcp-tokens` | MCP 服务：上半部分列出本服务提供的 MCP 工具并可直接试调（填参数 → 运行测试 → 看结构化结果），下半部分是 MCP 令牌管理：列出、创建（**明文只显示一次**）、吊销；旧地址 `/admin/tokens` 会自动跳转到本页 |
 | `/admin/settings` | `/api/v1/settings`、`/api/v1/settings/test` | 系统设置：分组展示、保存、清除单项、连通性测试 |
-| `/admin/etl` | `/api/v1/etl/*` | 同步运维：数据源状态、手动触发同步、向量回填进度、点「累计条数」查看该来源已入库明细（分页 20 条 / 名称编号模糊搜索 / 按漏洞时间排序）；支持导入的来源（CNNVD）显示「导入」按钮：选官方 XML 包上传即入库，带进度条与逐文件结果 |
+| `/admin/etl` | `/api/v1/etl/*` | 同步运维：数据源状态、手动触发同步、向量回填进度、点「累计条数」查看该来源已入库明细（分页 20 条 / 名称编号模糊搜索 / 按漏洞时间排序）；明细窗口为宽弹窗（1152px），表格列完整显示、窗口更窄时横向滚动；支持导入的来源（CNNVD）显示「导入」按钮：选官方 XML 包上传即入库，带进度条与逐文件结果 |
 | `/admin/audit` | `/api/v1/audit-logs` | 审计日志：按动作与时间范围只读查询 |
 
 系统设置的取值口径是**库中设置优先、环境变量兜底**：`null` 表示清除该项、回到环境变量口径。

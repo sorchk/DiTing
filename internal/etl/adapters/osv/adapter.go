@@ -41,7 +41,11 @@ const SourceName = "osv"
 const DefaultBaseURL = "https://storage.googleapis.com/osv-vulnerabilities"
 
 // DefaultTimeout 是单次 HTTP 请求超时。
-const DefaultTimeout = 60 * time.Second
+//
+// OSV 的生态包是**大 zip**（npm 生态约 214MB），整体超时必须留足余量：
+// 60s 会把慢速下载判死，报
+// "context deadline exceeded (Client.Timeout or context cancellation while reading body)"。
+const DefaultTimeout = 10 * time.Minute
 
 // defaultUserAgent 是缺省 User-Agent。
 const defaultUserAgent = "DiTing-ETL/1.0 (+local)"

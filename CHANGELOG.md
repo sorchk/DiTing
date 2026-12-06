@@ -23,6 +23,99 @@ MCP 检索工具收敛与检索规则升级：只保留 `search_vulnerabilities`
    - **新增池内语义检索**（`semanticSearchInPool`）：语义召回限定在候选池内计算，避免全库向量扫描。
    - **文档同步**：README 的「漏洞检索」章节拆分为「MCP 工具」与「REST 检索接口」两节；`docs/README-dev.md` 的 MCP 验收步骤同步。
 
+### v0.9.2  2026-12-06
+
+修复 NVD 同步的抓取超时：慢速下载不再被误杀，读体失败会自动重试，响应体超限会自动调小分页。
+
+1. 添加了什么功能
+   - 无新增功能。
+
+2. 修复了什么问题
+   - **NVD 抓取被整体超时误杀**（`来源 nvd 抓取失败：读取 NVD 响应失败：context deadline exceeded (Client.Timeout or context cancellation while reading body)`）：ETL 抓取用的是 `http.Client.Timeout`，它覆盖的是"发出请求到读完响应体"的整个过程。NVD 单页 JSON 数十 MB（2000 条/页），慢速但稳定的下载会在读体阶段被判死，报错发生在**上游已经开始回数据、只是回得慢**的时候。同一问题在 OSV（生态包最大约 214MB）与 cvelistv5 上同样存在。
+   - **读体失败直接判死、整轮同步白跑**：NVD 适配器在读响应体失败时立即返回错误，不重试。连接被重置或网络抖动能废掉一整轮同步（前面已抓完的窗口一起作废）。现在读体失败会退避后重发同一个请求，重试耗尽才报错。
+   - **响应体超限被静默截断**：读取上限原先用 `io.LimitReader` 截断，超限时拿到的 JSON 是不完整的，解析报的是"意外的结尾"，看不出真正原因是响应体太大。现在超限会显式报错，并自动把分页减半（下限 200）后重试同一页——这一页记录太密时只有分页调小才抓得完，不会让这个窗口永远抓不完。
+
+3. 修改或优化了那些东西
+   - **新增大体积下载客户端** `settings.NewBulkHTTPClient`（`internal/settings/proxy.go`）：把抓取的超时语义从"整体超时"换成三段式——响应头超时 5 分钟（上游要先算完整页才吐响应头）、**空闲读超时**（连续 `ETL_HTTP_TIMEOUT` 没收到任何数据才算卡死）、整体上限 60 分钟兜底。慢速但持续有数据的下载能通过，卡死的连接会被掐断。`settings.NewHTTPClient` 语义不变，模型 API 调用仍用它。
+   - **ETL 抓取改用大体积客户端**（`cmd/diting/serve.go`）：cvelistv5 / nvd / osv / avd 统一使用。
+   - **各适配器缺省超时放宽到 10 分钟**：NVD（60s → 10m）、OSV（`DefaultTimeout`）、cvelistv5（`defaultTimeout`）。
+   - **`ETL_HTTP_TIMEOUT` 语义变为空闲读超时**（默认仍是 `60s`）：`internal/config/config.go` 字段注释、`cmd/diting/main.go` 的启动输出、`.env.example`、`docs/deployment.md`、README 同步说明。
+   - **版本号**：服务对外版本号由 `0.9.1` 升级到 `0.9.2`（`cmd/diting/serve.go` 的 `appVersion`）。
+
+### v0.9.1  2026-12-06
+
+管理端弹窗宽度修复：下钻明细列表与漏洞详情两个窗口此前被基础组件的窄宽度上限卡死，内容显示不全。
+
+1. 添加了什么功能
+   - 无新增功能。
+
+2. 修复了什么问题
+   - **弹窗宽度被基础样式压成 384px**：弹窗基础组件（`web/components/ui/dialog.tsx`）自带 `sm:max-w-sm`，而调用方传入的 `max-w-5xl` / `max-w-2xl` 属于不带断点前缀的类，tailwind-merge 视为两个不同的变体而同时保留，`sm:max-w-sm` 在桌面端始终胜出——于是「已入库明细」窗口（声明 `max-w-5xl`）和检索页漏洞详情窗口（声明 `max-w-2xl`）实际都只有 384px 宽，表格右侧的等级、状态、发布时间等列直接被裁掉，详情窗口的长标题、描述和参考链接也溢出到弹窗边框之外。
+   - **弹窗内长内容撑破容器**：`DialogContent` 是单列 grid，grid 子项默认 `min-width: auto`，长文本不会收缩换行而是溢出到弹窗外。现在给直接子项加 `min-w-0`，长标题与描述按弹窗宽度正常换行。
+
+3. 修改或优化了那些东西
+   - **弹窗宽度策略改为「调用方说了算」**：基础组件去掉 `sm:max-w-sm`，默认改为 `sm:max-w-lg`；各调用方统一改用带断点前缀的 `sm:max-w-*`（同变体由 tailwind-merge 正常覆盖，不再互相打架）。已入库明细窗口 `sm:max-w-6xl`（1152px）、检索页漏洞详情窗口 `sm:max-w-3xl`（768px）、导入结果窗口 `sm:max-w-3xl`、MCP 令牌弹窗 `sm:max-w-lg`。
+   - **明细表格列宽明确化**：编号、源内编号两列固定 176px，名称列给 224px 下限并保留截断加悬浮提示，表格整体 `min-w-[960px]`，窗口更窄时横向滚动而不挤压列。
+   - **详情窗口文本不再被截断**：漏洞标题、描述加 `break-words`，参考链接由单行截断改为 `break-all` 完整换行显示。
+   - **版本号**：服务对外版本号由 `0.9.0` 升级到 `0.9.1`（`cmd/diting/serve.go` 的 `appVersion`）。
+
+### v0.9.0  2026-12-06
+
+管理端「MCP 令牌」升级为「MCP 服务」页：上半部分列出本服务对外提供的 MCP 工具，可直接填参数试调；下半部分保留原有的 MCP 令牌管理。
+
+1. 添加了什么功能
+   - **MCP 工具清单接口**：`GET /api/v1/mcp/tools` 返回本服务对外提供的全部 MCP 工具（名称、标题、说明、输入/输出 JSON Schema、是否只读）。工具定义以 `internal/mcp.ToolDefinitions()` 为唯一来源，与 MCP 协议 `tools/list` 完全同源，不会出现两处维护漂移。
+   - **MCP 工具试调接口**：`POST /api/v1/mcp/tools/test`（请求体 `{name, arguments}`）直接在服务端调用指定工具，返回 `{ok, is_error, text, structured, duration_ms}`；未知工具、参数不合法返回 400，工具自身报错则以 200 + `is_error=true` 返回，便于界面区分「调用没发出去」与「调用了但结果失败」。
+   - **MCP 服务页**：前端新增 `/admin/mcp`，上方是工具列表与试调表单（按工具 JSON Schema 动态生成字段：布尔 → 开关、枚举 → 下拉、整数 → 数字输入、字符串 → 文本输入；实时预览请求参数；结果区展示成功/失败、耗时、返回文本与结构化 JSON），下方是原有的 MCP 令牌列表（创建/吊销、明文只显示一次、客户端配置 JSON）。
+   - **试调审计**：每次试调写入审计日志，动作 `mcp.tool_call`，详情记录工具名与来源 `admin_console`。
+
+2. 修复了什么问题
+   - **接入前无法验证行为**：此前只能靠手工拼 JSON-RPC 请求或直接查库来判断工具行为，管理员在把 MCP 客户端接进来之前没有可用的验证入口；现在可在界面上直接试调并看到结构化结果。
+   - **工具清单与协议脱节的风险**：工具清单若单独维护，与 `tools/list` 很容易出现偏差；现在两者同源生成。
+
+3. 修改或优化了那些东西
+   - **导航改名**：顶部导航「MCP 令牌」→「MCP 服务」，入口由 `/admin/tokens` 迁到 `/admin/mcp`；旧路径 `/admin/tokens` 保留为兼容页，访问后自动跳转到 `/admin/mcp`（静态导出不支持服务端重定向，故用前端跳转）。
+   - **页面拆分**：令牌逻辑抽到 `web/app/(app)/admin/mcp/token-panel.tsx`，工具试调抽到 `tool-panel.tsx`，页面本身只做组合。
+   - **接口口径**：管理端 REST 字段用下划线（`input_schema` / `output_schema` / `read_only`），与项目其它接口一致；工具入参名保持工具自身语义（`software_name` 等）。
+   - **权限**：工具清单与试调接口与令牌接口一致，均要求登录 + 管理员权限 + 未处于强制改密状态。
+   - **版本号**：服务对外版本号由 `0.8.3` 升级到 `0.9.0`（`cmd/diting/serve.go` 的 `appVersion`）。
+   - **测试**：新增 `internal/api/handlers_mcp_test.go`（工具清单、需登录、检索试调、查无此漏洞、未知工具、缺工具名、参数类型非法）。
+   - **文档**：`README.md` 管理端页面表与初始化步骤、`docs/web-frontend.md` 目录结构与页面接口对应表同步更新。
+
+### v0.8.3  2026-12-06
+
+服务启动后自动处理待处理的向量化回填：ETL 同步入库的新漏洞不再需要管理员手工跑回填命令，向量队列会由服务内的常驻消费者自动消化。
+
+1. 添加了什么功能
+   - **服务内常驻回填消费者**：新增 `internal/vector/consumer.go`（`Consumer` / `NewConsumer` / `ConsumerOptions`），复用既有 `Worker` 的取任务、退避与重试口径；`serve` 启动后拉起消费者，把 `embedding_jobs` 里已有的待办消费掉（并发 4、每批 32 条、失败重试 3 次、失败退避 10 秒、队列空时 5 秒轮询一次）。
+   - **启动时重排僵尸任务**：新增 `vector.RequeueStale`，服务启动时把卡在 `processing` 超过 10 分钟的行重排回 `pending`（`attempts` 清零）——进程被强杀留下的僵尸行原本永远不会被消费，还会让「回填是否完成」的判据（待办+处理中=0）永远不成立。
+   - **开关与调参环境变量**：`EMBEDDING_AUTO_BACKFILL`（默认开启）、`EMBEDDING_BACKFILL_WORKERS`、`EMBEDDING_BACKFILL_BATCH`、`EMBEDDING_BACKFILL_MAX_ATTEMPTS`、`EMBEDDING_BACKFILL_BACKOFF`、`EMBEDDING_BACKFILL_IDLE_INTERVAL`；启动摘要与 `.env.example` 同步列出。
+
+2. 修复了什么问题
+   - **新入库漏洞的向量长期缺失**：此前回填只有 `diting embedding backfill` 一条手工命令，ETL 同步把新漏洞排进队列后没人消费，语义检索长期处于 `degraded=true`（`embedding_rebuilding`）的降级态，管理员不记得跑命令就一直缺向量。现在队列由服务自动消化。
+
+3. 修改或优化了那些东西
+   - **消费范围有意收窄**：服务启动只消费队列里**已有**的待办，**不做**全量入队（`EnqueueAllMissing` 仍是 `embedding backfill` 命令的职责），避免一次性把向量服务打爆；已判 `failed` 的记录**不自动重排**，仍需 `diting embedding backfill --retry-failed` 手工捞回。
+   - **降级不拦启动**：没配置向量服务时自动消费不启动，只在启动日志打印提示，检索仍按纯工程模式降级运行。
+   - **参数容错**：`internal/config` 解析回填参数时，非法整数/布尔/时长仍报错；非正数（0 或负）按「未设置」回落到默认值，而不是让服务起不来。
+   - **版本号**：服务对外版本号由 `0.8.2` 升级到 `0.8.3`（`cmd/diting/serve.go` 的 `appVersion`）。
+   - **测试**：新增 `internal/vector/consumer_test.go`（消费者消费待办、已判失败的任务不被自动重排、重排只动僵尸 `processing` 行）；`internal/config/config_test.go` 新增回填参数的默认值、覆盖、非法值与非正数回落用例。
+   - **文档**：`docs/deployment.md` §1.1 与 §11.2 改写（原写「`serve` 不自动回填」）并补环境变量表；README「命令一览」与「运维与审计」补充自动回填说明与环境变量表。
+
+### v0.8.2  2026-12-06
+
+顶部导航去掉「个人中心」入口，只保留在右上角用户菜单里。
+
+1. 添加了什么功能
+   - 无（本次为界面入口调整，不新增功能）。
+
+2. 修复了什么问题
+   - **顶部导航与用户菜单重复**：同一个「个人中心」既在顶部导航里出现一次，又在右上角用户菜单里出现一次。现在顶部导航不再显示「个人中心」，用户菜单中的入口原样保留。
+
+3. 修改或优化了那些东西
+   - **前端**：`web/components/app-shell.tsx` 的 `NAV_ITEMS` 删除 `{ href: "/profile", label: "个人中心" }`（桌面端导航与移动端横向滚动导航共用同一份配置，两处同时生效）；用户下拉菜单中的「个人中心」项保持不变。
+   - **版本号**：服务对外版本号由 `0.8.1` 升级到 `0.8.2`（`cmd/diting/serve.go` 的 `appVersion`）。
+
 ### v0.8.1  2026-12-06
 
 同步状态自愈：进程被重启/杀掉后遗留的「运行中」不再一直卡在界面上，多实例部署时同一来源也只会有一个实例在同步。

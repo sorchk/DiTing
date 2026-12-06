@@ -43,7 +43,7 @@ export function ImportResultDialog({ result, onClose }: ImportResultDialogProps)
 
   return (
     <Dialog open={result !== null} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-w-3xl">
+      <DialogContent className="sm:max-w-3xl">
         <DialogHeader>
           <DialogTitle>导入结果</DialogTitle>
           <DialogDescription>

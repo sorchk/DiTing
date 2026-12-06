@@ -862,6 +862,14 @@ RERANK_MODEL=
 RERANK_TIMEOUT=3s
 AI_PROXY=                                 # http(s):// 或 socks5(h)://，留空直连；只作用于模型 API 请求
 
+# 向量自动回填（服务启动后消费队列里已有的待办；只从环境变量读，不进系统设置页）
+EMBEDDING_AUTO_BACKFILL=true             # false 关闭自动消费；关闭后仍可用 `diting embedding backfill` 手工回填
+EMBEDDING_BACKFILL_WORKERS=4             # 并发消费数
+EMBEDDING_BACKFILL_BATCH=32              # 单个消费者每轮取的任务条数
+EMBEDDING_BACKFILL_MAX_ATTEMPTS=3        # 单条任务的重试上限，超过记 failed
+EMBEDDING_BACKFILL_BACKOFF=10s           # 失败重试的退避时长
+EMBEDDING_BACKFILL_IDLE_INTERVAL=5s      # 队列无进展时的轮询间隔
+
 # ETL
 ETL_SOURCES=cvelistv5,nvd,osv,cnnvd
 ETL_OSV_ECOSYSTEMS=npm,pypi,go,maven,debian,alpine   # D11
@@ -874,7 +882,7 @@ ETL_AVD_ENABLED=false
 ETL_AVD_CRAWL_INTERVAL=24h
 ```
 
-与 PRD 第 6 节的差异：`MCP_BIND_ADDR` → `BIND_ADDR`；**移除** `AUTH_JWT_SECRET`（不再签发 JWT）与 `AUTH_SESSION_SECRET`（会话用随机 token + DB 哈希，无需签名密钥）；`WEBAUTHN_RP_ORIGIN` 与 `MCP_ALLOWED_ORIGINS` 改为 9191；新增 `PUBLIC_ORIGIN`、`SESSION_*`、`SETUP_TOKEN`、`EMBEDDING_*`、`RERANK_*`、`ETL_*`（除 AVD 外）。`EMBEDDING_DIM` 的语义从"建表维度"改为"M2 建列依据"（D14）。`EMBEDDING_API_KEY` / `RERANK_API_KEY` / `AI_PROXY` / `ETL_PROXY` 为新增默认值；这些以及 Embedding/Rerank 的地址、模型、超时、ETL 的同步间隔与 User-Agent、AVD 开关与间隔，都可在系统设置页覆盖（6.8，D16 / D18 / D20）；`DATABASE_URL`、`OTP_ENCRYPTION_KEY`、`BIND_ADDR`、`PUBLIC_ORIGIN` 只从环境变量读。
+与 PRD 第 6 节的差异：`MCP_BIND_ADDR` → `BIND_ADDR`；**移除** `AUTH_JWT_SECRET`（不再签发 JWT）与 `AUTH_SESSION_SECRET`（会话用随机 token + DB 哈希，无需签名密钥）；`WEBAUTHN_RP_ORIGIN` 与 `MCP_ALLOWED_ORIGINS` 改为 9191；新增 `PUBLIC_ORIGIN`、`SESSION_*`、`SETUP_TOKEN`、`EMBEDDING_*`、`RERANK_*`、`ETL_*`（除 AVD 外）。`EMBEDDING_DIM` 的语义从"建表维度"改为"M2 建列依据"（D14）。`EMBEDDING_API_KEY` / `RERANK_API_KEY` / `AI_PROXY` / `ETL_PROXY` 为新增默认值；这些以及 Embedding/Rerank 的地址、模型、超时、ETL 的同步间隔与 User-Agent、AVD 开关与间隔，都可在系统设置页覆盖（6.8，D16 / D18 / D20）；`DATABASE_URL`、`OTP_ENCRYPTION_KEY`、`BIND_ADDR`、`PUBLIC_ORIGIN` 只从环境变量读。`EMBEDDING_AUTO_BACKFILL` 与 `EMBEDDING_BACKFILL_*`（服务启动后的向量回填消费者开关与调参）同样只从环境变量读。
 
 ## 14. 里程碑与任务拆解
 

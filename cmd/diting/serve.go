@@ -18,6 +18,7 @@ import (
 	"github.com/diting/diting/internal/audit"
 	"github.com/diting/diting/internal/auth"
 	"github.com/diting/diting/internal/config"
+	"github.com/diting/diting/internal/embedding"
 	"github.com/diting/diting/internal/etl"
 	"github.com/diting/diting/internal/etl/adapters/avd"
 	"github.com/diting/diting/internal/etl/adapters/cvelistv5"
@@ -162,6 +163,13 @@ func runServe(allowRemote bool) error {
 
 	go sched.Run(ctx)
 
+	// 自动向量回填：服务进程内常驻消费 embedding_jobs 待办队列。
+	//
+	// 以前回填只有 `diting embedding backfill` 一条手工命令：ETL 同步入库后
+	// 新漏洞排在队列里没人消费，向量一直缺着，语义检索长期处于降级态。
+	// 这里在启动时把队列交给常驻消费者消化掉。
+	startBackfillConsumer(ctx, pool, embedClient, cfg)
+
 	router := api.NewRouter(api.Deps{
 		Pool:     pool,
 		Cfg:      cfg,
@@ -228,6 +236,43 @@ func runServe(allowRemote bool) error {
 	return nil
 }
 
+// startBackfillConsumer 启动服务进程内的向量回填消费者。
+//
+// 三个前置条件，缺一不启动（都只打日志，不拦服务启动）：
+//   - 配置未关闭（EMBEDDING_AUTO_BACKFILL，默认开启）；
+//   - 已配置向量服务——没有它就没有可用的 Embedder，语义检索本来就降级；
+//   - 数据库可用（连接池已建立）。
+//
+// 消费范围只限「队列里已有的待办」：服务启动不会把所有还没向量的漏洞批量入队
+// （那是 backfill 命令的职责，全量入队会一次性打爆向量服务）。
+//
+// 启动时还会把上次进程被强杀时卡在「处理中」的任务重排回待办：那些行永远
+// 不会被消费，又会让「回填是否完成」的判据（pending+processing=0）永远不成立。
+func startBackfillConsumer(ctx context.Context, pool *pgxpool.Pool, embedClient *embedding.Client, cfg *config.Config) {
+	if !cfg.EmbeddingAutoBackfill {
+		logf("向量回填：自动消费已关闭（EMBEDDING_AUTO_BACKFILL=false）")
+		return
+	}
+	if embedClient == nil {
+		logf("向量回填：未配置向量服务，自动消费不启动")
+		return
+	}
+	if n, err := vector.RequeueStale(ctx, pool); err != nil {
+		logf("向量回填：重排卡在处理中的任务失败：%v", err)
+	} else if n > 0 {
+		logf("向量回填：已重排 %d 条卡在处理中的任务", n)
+	}
+	consumer := vector.NewConsumer(pool, embedClient, vector.ConsumerOptions{
+		Workers:      cfg.EmbeddingBackfillWorkers,
+		BatchSize:    cfg.EmbeddingBackfillBatch,
+		MaxAttempts:  cfg.EmbeddingBackfillMaxAttempts,
+		RetryBackoff: cfg.EmbeddingBackfillBackoff,
+		IdleInterval: cfg.EmbeddingBackfillIdleInterval,
+		Logf:         logf,
+	})
+	go consumer.Run(ctx)
+}
+
 // bootstrapSetupToken 在首次启动时准备好初始化令牌。
 //
 // 三种情况：
@@ -282,7 +327,11 @@ func newAdapterFactory(cfg *config.Config, svc *settings.Service, pool *pgxpool.
 			proxyURL = strings.TrimSpace(v)
 		}
 
-		httpClient, err := settings.NewHTTPClient(proxyURL, cfg.ETLHTTPTimeout)
+		// ETL 抓的是大体积包体（NVD 单页 JSON 数十 MB、OSV 生态包最大约 214MB），
+		// 不能用"整体超时"一刀切：Client.Timeout 覆盖到读完响应体，慢速下载会被误杀，
+		// 表现为"读取 NVD 响应失败：context deadline exceeded"。这里改用
+		// 大体积下载客户端（响应头超时 + 空闲读超时 + 宽松整体上限）。
+		httpClient, err := settings.NewBulkHTTPClient(proxyURL, cfg.ETLHTTPTimeout)
 		if err != nil {
 			return nil, fmt.Errorf("构造抓取客户端失败（ETL 代理 %q）：%w", proxyURL, err)
 		}
